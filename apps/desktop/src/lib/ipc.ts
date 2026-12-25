@@ -6,6 +6,8 @@ import type {
   CloneExecutionReport,
   CloneMigrationPlan,
   CloneMode,
+  MultiCloneExecutionReport,
+  MultiCloneMigrationPlan,
   CompatibilityCheck,
   DeploymentPlan,
   DiskInfo,
@@ -783,6 +785,40 @@ export async function runCloneMigration(params: {
     sourceDeviceId: params.sourceDeviceId,
     targetDeviceId: params.targetDeviceId,
     mode: params.mode,
+    dryRun: params.dryRun,
+    typedConfirmation: params.typedConfirmation,
+    approvalId: params.approvalId ?? null,
+  });
+}
+
+export async function planMultiCloneMigration(params: {
+  sourceDeviceId: string;
+  targetDeviceIds: string[];
+  mode: CloneMode;
+  maxConcurrency: number;
+}): Promise<MultiCloneMigrationPlan> {
+  return invoke<MultiCloneMigrationPlan>("plan_multi_clone_migration", {
+    sourceDeviceId: params.sourceDeviceId,
+    targetDeviceIds: params.targetDeviceIds,
+    mode: params.mode,
+    maxConcurrency: params.maxConcurrency,
+  });
+}
+
+export async function runMultiCloneMigration(params: {
+  sourceDeviceId: string;
+  targetDeviceIds: string[];
+  mode: CloneMode;
+  maxConcurrency: number;
+  dryRun: boolean;
+  typedConfirmation: string;
+  approvalId?: string;
+}): Promise<MultiCloneExecutionReport> {
+  return invoke<MultiCloneExecutionReport>("run_multi_clone_migration", {
+    sourceDeviceId: params.sourceDeviceId,
+    targetDeviceIds: params.targetDeviceIds,
+    mode: params.mode,
+    maxConcurrency: params.maxConcurrency,
     dryRun: params.dryRun,
     typedConfirmation: params.typedConfirmation,
     approvalId: params.approvalId ?? null,

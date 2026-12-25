@@ -5,10 +5,29 @@ use serde::Serialize;
 /// Event name emitted to the frontend during dry-run or real deployment/clone operations.
 pub const PROGRESS_EVENT: &str = "deployment-progress";
 
+/// Event name emitted per destination disk during concurrent multi-disk clone/migration batches.
+pub const MULTI_CLONE_PROGRESS_EVENT: &str = "multi-clone-progress";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentProgressEvent {
     pub job_id: String,
+    pub stage: String,
+    pub stage_label: String,
+    pub percent: f32,
+    pub active_program: String,
+    pub message: String,
+    pub elapsed_seconds: u64,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiCloneProgressEvent {
+    pub batch_id: String,
+    pub plan_id: String,
+    pub disk_number: u32,
     pub stage: String,
     pub stage_label: String,
     pub percent: f32,

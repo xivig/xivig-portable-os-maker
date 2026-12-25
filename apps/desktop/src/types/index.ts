@@ -238,6 +238,7 @@ export interface CloneMigrationPlan {
   sourceOsDrive: string;
   sourceUsedBytes: number;
   requiredTargetBytes: number;
+  allocatedLetters?: [string, string, string];
   compatible: boolean;
   warnings: string[];
   errors: string[];
@@ -245,6 +246,60 @@ export interface CloneMigrationPlan {
   commands: PlannedCommand[];
   requiresExternalCaveatAck: boolean;
   confirmationPhrase: string;
+}
+
+export interface MultiCloneMigrationPlan {
+  batchId: string;
+  mode: CloneMode;
+  sourceFingerprint: DiskFingerprint;
+  sourceOsDrive: string;
+  sourceUsedBytes: number;
+  maxConcurrency: number;
+  allCompatible: boolean;
+  allocatedLetters: [string, string, string][];
+  targets: CloneMigrationPlan[];
+  warnings: string[];
+  errors: string[];
+  requiresExternalCaveatAck: boolean;
+  confirmationPhrase: string;
+}
+
+export interface MultiTargetOutcome {
+  planId: string;
+  targetFingerprint: DiskFingerprint;
+  allocatedLetters: [string, string, string];
+  status: string;
+  dryRun: boolean;
+  identityRevalidated: boolean;
+  commandsRun: PlannedCommand[];
+  outputs: string[];
+  error: string | null;
+  elapsedSeconds: number;
+}
+
+export interface MultiCloneExecutionReport {
+  batchId: string;
+  mode: CloneMode;
+  dryRun: boolean;
+  maxConcurrency: number;
+  completedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  outcomes: MultiTargetOutcome[];
+}
+
+export interface MultiCloneProgressEvent {
+  batchId: string;
+  planId: string;
+  diskNumber: number;
+  stage: string;
+  stageLabel: string;
+  percent: number;
+  activeProgram: string;
+  message: string;
+  elapsedSeconds: number;
+  done: boolean;
+  error: string | null;
 }
 
 export interface CloneExecutionReport {
@@ -351,6 +406,13 @@ export type ApprovalPlanRequest =
       source_device_id: string;
       target_device_id: string;
       mode: CloneMode;
+    }
+  | {
+      kind: "multi-clone-migrate";
+      source_device_id: string;
+      target_device_ids: string[];
+      mode: CloneMode;
+      max_concurrency: number;
     }
   | {
       kind: "partition-op";

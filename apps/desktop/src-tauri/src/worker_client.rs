@@ -65,6 +65,14 @@ pub enum WorkerOperationPayload {
         typed_confirmation: String,
     },
     #[cfg(feature = "experimental-destructive-tools")]
+    MultiCloneMigrate {
+        source_fingerprint: DiskFingerprint,
+        target_fingerprints: Vec<DiskFingerprint>,
+        mode: CloneMode,
+        max_concurrency: usize,
+        typed_confirmation: String,
+    },
+    #[cfg(feature = "experimental-destructive-tools")]
     PartitionOp {
         target_fingerprint: DiskFingerprint,
         action: PartitionAction,
@@ -78,6 +86,8 @@ impl WorkerOperationPayload {
             WorkerOperationPayload::WindowsDeploy { .. } => "windows-deploy",
             #[cfg(feature = "experimental-destructive-tools")]
             WorkerOperationPayload::CloneMigrate { .. } => "clone-migrate",
+            #[cfg(feature = "experimental-destructive-tools")]
+            WorkerOperationPayload::MultiCloneMigrate { .. } => "multi-clone-migrate",
             #[cfg(feature = "experimental-destructive-tools")]
             WorkerOperationPayload::PartitionOp { .. } => "partition-op",
         }

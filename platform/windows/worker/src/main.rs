@@ -39,8 +39,9 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{
-    build_clone_migration_plan, build_partition_operation_plan,
-    execute_clone_migration_real_streaming, execute_partition_operation_streaming,
+    build_clone_migration_plan, build_multi_clone_migration_plan, build_partition_operation_plan,
+    execute_clone_migration_real_streaming, execute_multi_clone_migration_real_streaming,
+    execute_partition_operation_streaming, validate_diskpart_script,
 };
 use windows_engine::{
     collect_used_drive_letters, execute_windows_deployment_real_streaming,
@@ -482,6 +483,89 @@ fn run_request(
                 &typed_confirmation,
                 &mut runner,
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
+            )?;
+            serde_json::to_string(&report)
+                .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
+        }
+        #[cfg(feature = "experimental-destructive-tools")]
+        WorkerOperation::MultiCloneMigrate {
+            source_fingerprint,
+            target_fingerprints,
+            mode,
+            max_concurrency,
+            typed_confirmation,
+        } => {
+            let source = storage.revalidate_identity(&source_fingerprint)?;
+            let mut targets = Vec::with_capacity(target_fingerprints.len());
+            for fp in &target_fingerprints {
+                targets.push(storage.revalidate_identity(fp)?);
+            }
+            let used_letters = collect_used_drive_letters(&storage);
+            let plan = build_multi_clone_migration_plan(
+                &source,
+                &targets,
+                mode,
+                &used_letters,
+                max_concurrency,
+            )?;
+            let canonical = serde_json::to_string(&plan).map_err(|e| {
+                PortableOsError::ParseError(format!("canonical multi-clone json: {e}"))
+            })?;
+            let first_fp = plan
+                .targets
+                .first()
+                .map(|t| &t.target_fingerprint)
+                .ok_or_else(|| {
+                    PortableOsError::SafetyViolation("Empty multi-clone batch".to_string())
+                })?;
+            let actual_digest = compute_canonical_plan_digest(
+                "multi-clone-migrate",
+                &plan.batch_id,
+                first_fp,
+                &plan.confirmation_phrase,
+                &canonical,
+            );
+            verify_digest(&req.expected_plan_digest, &actual_digest)?;
+
+            let mut target_lines = Vec::new();
+            for tp in &plan.targets {
+                target_lines.push(format!(
+                    "• Disk {}: {} (Serial: {}, {:.2} GiB, letters {}:/{}:/{}:)",
+                    tp.target_fingerprint.disk_number,
+                    tp.target_fingerprint.model,
+                    tp.target_fingerprint.serial.as_deref().unwrap_or("N/A"),
+                    tp.target_fingerprint.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    tp.allocated_letters[0],
+                    tp.allocated_letters[1],
+                    tp.allocated_letters[2]
+                ));
+            }
+            let details = format!(
+                "Xivig PortableOS Privileged Worker\n\nERASE ALL DATA on {} target disk(s):\n{}\n\nOperation: {:?} (max concurrency: {})\nProceed with multi-disk real clone/migration?",
+                plan.targets.len(),
+                target_lines.join("\n"),
+                mode,
+                plan.max_concurrency
+            );
+            confirm_elevated_destructive_op("Confirm Multi-Disk Real Clone / Migration", &details)?;
+
+            let pipe_lock = std::sync::Mutex::new(&mut *pipe);
+            let report = execute_multi_clone_migration_real_streaming(
+                &storage,
+                &plan,
+                &req.approval_token,
+                &typed_confirmation,
+                |u| {
+                    let wrapped = ProgressUpdate {
+                        stage: format!("{}|{}|{}", u.disk_number, u.plan_id, u.stage),
+                        program: u.program,
+                        stage_percent: u.stage_percent,
+                        message: u.message,
+                    };
+                    if let Ok(mut guard) = pipe_lock.lock() {
+                        send_signed_progress(*guard, key, request_id, plan_digest, &wrapped);
+                    }
+                },
             )?;
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
