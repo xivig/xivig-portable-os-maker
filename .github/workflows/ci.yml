@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend:
+    name: Desktop Frontend (Typecheck, Test, Build)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+  rust:
+    name: Rust Core Workspace (Fmt, Clippy, Test)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo test --workspace --exclude xivig-portableos-desktop
+      - run: cargo clippy --workspace --exclude xivig-portableos-desktop --all-targets -- -D warnings
+
+  rust-desktop-windows:
+    name: Desktop Tauri Backend & Worker (Clippy, Test, Build)
+    runs-on: windows-latest
+    needs: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: cargo build --release -p portableos-worker
+      - run: pwsh -NoProfile -Command "if (-not (Select-String -Path 'apps/desktop/src-tauri/tauri.conf.json' -Pattern 'portableos-worker.exe' -Quiet)) { throw 'Missing portableos-worker.exe in bundle.resources' }"
+      - run: cargo clippy -p portableos-worker -p xivig-portableos-desktop --all-targets -- -D warnings
+      - run: cargo check -p xivig-portableos-desktop --features require-signed-worker
+      - run: cargo test -p portableos-worker -p xivig-portableos-desktop

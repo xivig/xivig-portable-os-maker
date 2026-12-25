@@ -1,0 +1,77 @@
+pub mod commands;
+pub mod events;
+pub mod permissions;
+pub mod security;
+pub mod worker_client;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    portableos_logging::init_tracing();
+    portableos_win_storage::cleanup_abandoned_iso_mounts();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "Starting Xivig PortableOS desktop shell (unelevated UI + scoped worker)"
+    );
+
+    let builder = tauri::Builder::default()
+        .manage(windows_engine::ActiveJobCancel::default())
+        .manage(portableos_security::ApprovalStore::new());
+
+    #[cfg(not(feature = "experimental-destructive-tools"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        commands::get_app_info,
+        commands::is_experimental_tools_enabled,
+        commands::get_worker_diagnostics,
+        commands::get_system_telemetry,
+        commands::list_disks,
+        commands::inspect_disk,
+        commands::list_images,
+        commands::pick_iso_file,
+        commands::inspect_iso_file,
+        commands::compute_image_sha256,
+        commands::dismount_iso,
+        commands::generate_deployment_plan,
+        commands::issue_destructive_approval,
+        commands::run_windows_dry_run,
+        commands::run_windows_real,
+        commands::run_linux_dry_run,
+        commands::plan_clone_migration,
+        commands::plan_partition_action,
+        commands::cancel_active_job,
+        commands::get_job_history,
+        commands::get_audit_chain_status,
+        commands::get_recovery_diagnoses
+    ]);
+
+    #[cfg(feature = "experimental-destructive-tools")]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        commands::get_app_info,
+        commands::is_experimental_tools_enabled,
+        commands::get_worker_diagnostics,
+        commands::get_system_telemetry,
+        commands::list_disks,
+        commands::inspect_disk,
+        commands::list_images,
+        commands::pick_iso_file,
+        commands::inspect_iso_file,
+        commands::compute_image_sha256,
+        commands::dismount_iso,
+        commands::generate_deployment_plan,
+        commands::issue_destructive_approval,
+        commands::run_windows_dry_run,
+        commands::run_windows_real,
+        commands::run_linux_dry_run,
+        commands::plan_clone_migration,
+        commands::run_clone_migration,
+        commands::plan_partition_action,
+        commands::execute_partition_action,
+        commands::cancel_active_job,
+        commands::get_job_history,
+        commands::get_audit_chain_status,
+        commands::get_recovery_diagnoses
+    ]);
+
+    builder
+        .run(tauri::generate_context!())
+        .expect("failed to run Xivig PortableOS application");
+}

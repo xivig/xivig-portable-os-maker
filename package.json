@@ -1,0 +1,14 @@
+{
+  "name": "xivig-portableos-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Xivig PortableOS monorepo workspace",
+  "scripts": {
+    "dev": "pnpm --filter @xivig/desktop dev",
+    "build": "pnpm --filter @xivig/desktop build",
+    "preview": "pnpm --filter @xivig/desktop preview",
+    "typecheck": "pnpm --filter @xivig/desktop typecheck",
+    "test": "pnpm --filter @xivig/desktop test",
+    "tauri": "pnpm --filter @xivig/desktop tauri"
+  }
+}

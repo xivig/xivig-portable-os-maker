@@ -1,0 +1,521 @@
+//! Native Windows ISO / WIM / ESD / SWM file picker, honest SHA-256 verification,
+//! managed ISO mount/dismount lifecycle, and read-only media inspector (HIGH-02 & HIGH-03).
+
+use crate::ps::run_readonly_powershell;
+use image_inspector::parse_dism_wim_info;
+use portableos_core::{constant_time_eq, sha256_bytes};
+use portableos_errors::PortableOsError;
+use portableos_models::{CpuArchitecture, ImageEdition, ImageFormat, ImageMetadata, OsFamily};
+use portableos_security::{reject_reparse_ancestors, validate_safe_input_path};
+use serde::Deserialize;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Opens a native Windows file dialog restricted to OS image containers.
+pub fn pick_local_image_file() -> Result<Option<String>, PortableOsError> {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Select Windows or Linux Installation Image'
+$dlg.Filter = 'OS Images (*.iso;*.wim;*.esd;*.swm)|*.iso;*.wim;*.esd;*.swm|All files (*.*)|*.*'
+$dlg.Multiselect = $false
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write($dlg.FileName)
+}
+"#;
+    let out = run_readonly_powershell(script, "file-picker")?;
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+/// Separates cryptographic file integrity from trusted publisher/source provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageProvenanceStatus {
+    UnverifiedOrigin,
+    UserChecksumMatched,
+    TrustedCatalogMatched,
+    Mismatch,
+}
+
+/// Evaluates whether `actual_sha256` matches a trusted local catalog entry, a user-supplied
+/// checksum (integrity only, origin unverified), neither, or mismatches.
+pub fn classify_image_provenance(
+    actual_sha256: &str,
+    user_expected_sha256: Option<&str>,
+    trusted_catalog_hashes: &[String],
+) -> ImageProvenanceStatus {
+    let act = actual_sha256.trim().to_ascii_lowercase();
+    if let Some(exp) = user_expected_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !constant_time_eq(&exp.to_ascii_lowercase(), &act) {
+            return ImageProvenanceStatus::Mismatch;
+        }
+        if trusted_catalog_hashes
+            .iter()
+            .any(|t| constant_time_eq(&t.trim().to_ascii_lowercase(), &act))
+        {
+            return ImageProvenanceStatus::TrustedCatalogMatched;
+        }
+        return ImageProvenanceStatus::UserChecksumMatched;
+    }
+    if trusted_catalog_hashes
+        .iter()
+        .any(|t| constant_time_eq(&t.trim().to_ascii_lowercase(), &act))
+    {
+        return ImageProvenanceStatus::TrustedCatalogMatched;
+    }
+    ImageProvenanceStatus::UnverifiedOrigin
+}
+
+/// Verifies that `actual_hex` matches `expected_hex` (case-insensitive, constant-time).
+pub fn verify_sha256_match(expected_hex: &str, actual_hex: &str) -> Result<(), PortableOsError> {
+    let exp = expected_hex.trim().to_ascii_lowercase();
+    let act = actual_hex.trim().to_ascii_lowercase();
+    if exp.len() != 64 || !exp.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(PortableOsError::InvalidInput(
+            "Expected SHA-256 must be a valid 64-character hex digest".to_string(),
+        ));
+    }
+    if !constant_time_eq(&exp, &act) {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "ISO/Image SHA-256 mismatch! Expected `{exp}`, computed `{act}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Computes the real streaming SHA-256 digest of a local file without loading it into RAM.
+pub fn compute_file_sha256(raw_path: &str) -> Result<String, PortableOsError> {
+    let clean_path = validate_safe_input_path(raw_path)?;
+    let escaped = clean_path.replace('\'', "''");
+    let script = format!(
+        "(Get-FileHash -Algorithm SHA256 -LiteralPath '{escaped}').Hash.ToLowerInvariant()"
+    );
+    let digest = run_readonly_powershell(&script, "image-sha256")?;
+    let trimmed = digest.trim().to_ascii_lowercase();
+    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(PortableOsError::ParseError(format!(
+            "Invalid SHA-256 output for `{clean_path}`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Dismounts a previously mounted local ISO image safely and removes it from the tracker.
+pub fn dismount_local_image(raw_iso_path: &str) -> Result<(), PortableOsError> {
+    let clean_path = validate_safe_input_path(raw_iso_path)?;
+    let escaped = clean_path.replace('\'', "''");
+    let script = format!(
+        "Dismount-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue | Out-Null"
+    );
+    let _ = run_readonly_powershell(&script, "iso-dismount")?;
+    untrack_mounted_iso(clean_path)?;
+    Ok(())
+}
+
+fn mounted_manifest_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("XivigPortableOS").join("mounted-isos.json")
+}
+
+fn read_mounted_manifest() -> Vec<String> {
+    let path = mounted_manifest_path();
+    if reject_reparse_ancestors(&path).is_err() {
+        return Vec::new();
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| validate_safe_input_path(entry).is_ok())
+        .collect()
+}
+
+fn write_mounted_manifest(items: &[String]) -> Result<(), PortableOsError> {
+    let path = mounted_manifest_path();
+    if let Some(parent) = path.parent() {
+        reject_reparse_ancestors(parent)?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "failed to create ISO manifest dir `{}`: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    reject_reparse_ancestors(&path)?;
+    let json = serde_json::to_string(items).map_err(|e| {
+        PortableOsError::ParseError(format!("failed to serialize ISO mount manifest: {e}"))
+    })?;
+    std::fs::write(&path, json).map_err(|e| {
+        PortableOsError::StorageReadError(format!(
+            "failed to persist ISO mount manifest `{}`: {e}",
+            path.display()
+        ))
+    })
+}
+
+fn track_mounted_iso(clean_path: &str) -> Result<(), PortableOsError> {
+    let mut items = read_mounted_manifest();
+    if !items.iter().any(|p| p.eq_ignore_ascii_case(clean_path)) {
+        items.push(clean_path.to_string());
+        write_mounted_manifest(&items)?;
+    }
+    Ok(())
+}
+
+fn untrack_mounted_iso(clean_path: &str) -> Result<(), PortableOsError> {
+    let mut items = read_mounted_manifest();
+    let before = items.len();
+    items.retain(|p| !p.eq_ignore_ascii_case(clean_path));
+    if items.len() != before {
+        write_mounted_manifest(&items)?;
+    }
+    Ok(())
+}
+
+/// Cleans up any ISO mounts left behind after an earlier crash or forced exit (HIGH-04).
+/// Retains entries that fail to dismount so they can be retried on the next startup.
+pub fn cleanup_abandoned_iso_mounts() {
+    let items = read_mounted_manifest();
+    if items.is_empty() {
+        return;
+    }
+    let mut remaining = Vec::new();
+    for iso in items {
+        if dismount_local_image(&iso).is_err() {
+            remaining.push(iso);
+        }
+    }
+    if let Err(err) = write_mounted_manifest(&remaining) {
+        eprintln!("Warning: failed to update ISO mount manifest during cleanup: {err}");
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IsoProbeResult {
+    drive_letter: Option<String>,
+    os_family: String,
+    image_rel_path: Option<String>,
+    image_format: String,
+    split_count: u32,
+    has_efi: bool,
+    has_boot_wim: bool,
+}
+
+fn run_dism_get_wim_info(wim_path: &str) -> Result<Vec<ImageEdition>, PortableOsError> {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let dism_exe = Path::new(&system_root).join("System32").join("Dism.exe");
+
+    let mut cmd = Command::new(dism_exe);
+    cmd.args(["/Get-WimInfo", &format!("/WimFile:{wim_path}")]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd.output().map_err(|e| {
+        PortableOsError::StorageReadError(format!("failed to invoke Dism.exe /Get-WimInfo: {e}"))
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(PortableOsError::StorageReadError(format!(
+            "Dism.exe /Get-WimInfo failed: {} {}",
+            stderr.trim(),
+            stdout.trim()
+        )));
+    }
+
+    parse_dism_wim_info(&stdout)
+}
+
+/// Produces a fast, content-sensitive image ID by hashing exact file size + first 1 MiB +
+/// last 1 MiB (never claims full SHA-256 verification; full streaming SHA-256 stays explicit).
+fn make_content_fingerprint_id(path: &Path, size_bytes: u64) -> String {
+    const SAMPLE_LEN: usize = 1024 * 1024;
+    let mut buf = Vec::with_capacity(16 + SAMPLE_LEN * 2);
+    buf.extend_from_slice(&size_bytes.to_le_bytes());
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut head = vec![0u8; SAMPLE_LEN.min(size_bytes as usize)];
+        if f.read_exact(&mut head).is_ok() {
+            buf.extend_from_slice(&head);
+        }
+        if size_bytes > SAMPLE_LEN as u64 {
+            let tail_len = SAMPLE_LEN.min((size_bytes - SAMPLE_LEN as u64) as usize);
+            let mut tail = vec![0u8; tail_len];
+            if f.seek(SeekFrom::End(-(tail_len as i64))).is_ok() && f.read_exact(&mut tail).is_ok()
+            {
+                buf.extend_from_slice(&tail);
+            }
+        }
+    }
+    let digest = sha256_bytes(&buf);
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    format!("local-{hex}")
+}
+
+/// Inspects a real local `.iso`, `.wim`, `.esd`, or `.swm` file strictly read-only.
+///
+/// Honest integrity policy (HIGH-02):
+/// - Never sets `sha256_verified = true` without comparing against a verified expected checksum.
+/// - Rejects unrecognized ISO layouts instead of silently assuming Windows.
+/// - Uses `CpuArchitecture::Unknown` when architecture cannot be confirmed.
+pub fn inspect_local_image(raw_path: &str) -> Result<(ImageMetadata, String), PortableOsError> {
+    let clean_path = validate_safe_input_path(raw_path)?;
+    let path = Path::new(clean_path);
+    if !path.is_file() {
+        return Err(PortableOsError::InvalidInput(format!(
+            "Image file does not exist: `{clean_path}`"
+        )));
+    }
+
+    let size_bytes = std::fs::metadata(path)
+        .map_err(|e| PortableOsError::StorageReadError(format!("failed to stat image file: {e}")))?
+        .len();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| clean_path.to_string());
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let id = make_content_fingerprint_id(path, size_bytes);
+
+    if matches!(ext.as_str(), "wim" | "esd" | "swm") {
+        let format = match ext.as_str() {
+            "wim" => ImageFormat::Wim,
+            "esd" => ImageFormat::Esd,
+            _ => ImageFormat::Swm,
+        };
+        let editions = run_dism_get_wim_info(clean_path)?;
+        return Ok((
+            ImageMetadata {
+                id,
+                file_name: file_name.clone(),
+                os_family: OsFamily::Windows,
+                display_name: file_name,
+                format,
+                split_part_count: 1,
+                size_bytes,
+                sha256: "not-checked".to_string(),
+                sha256_verified: false,
+                has_efi_boot_loader: false,
+                has_boot_wim: false,
+                editions,
+            },
+            clean_path.to_string(),
+        ));
+    }
+
+    if ext != "iso" {
+        return Err(PortableOsError::InvalidInput(format!(
+            "Unsupported image extension `.{ext}` (expected .iso, .wim, .esd, or .swm)"
+        )));
+    }
+
+    let escaped = clean_path.replace('\'', "''");
+    let mount_script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$img = Mount-DiskImage -ImagePath '{escaped}' -Access ReadOnly -PassThru
+$vol = $img | Get-Volume | Select-Object -First 1
+$dl = if ($vol -and $vol.DriveLetter) {{ "$($vol.DriveLetter):" }} else {{ $null }}
+$res = [ordered]@{{
+  driveLetter = $dl
+  osFamily = 'unknown'
+  imageRelPath = $null
+  imageFormat = 'ISO'
+  splitCount = 1
+  hasEfi = $false
+  hasBootWim = $false
+}}
+if ($dl) {{
+  $res.hasEfi = [bool](Test-Path "$dl\efi\boot\bootx64.efi")
+  $res.hasBootWim = [bool](Test-Path "$dl\sources\boot.wim")
+  if (Test-Path "$dl\sources\install.wim") {{
+    $res.osFamily = 'windows'; $res.imageRelPath = 'sources\install.wim'; $res.imageFormat = 'WIM'
+  }} elseif (Test-Path "$dl\sources\install.esd") {{
+    $res.osFamily = 'windows'; $res.imageRelPath = 'sources\install.esd'; $res.imageFormat = 'ESD'
+  }} elseif (Test-Path "$dl\sources\install.swm") {{
+    $swmCount = @(Get-ChildItem "$dl\sources\install*.swm" -ErrorAction SilentlyContinue).Count
+    $res.osFamily = 'windows'; $res.imageRelPath = 'sources\install.swm'; $res.imageFormat = 'SWM'; $res.splitCount = [Math]::Max(1, $swmCount)
+  }} elseif (Test-Path "$dl\casper\filesystem.squashfs") {{
+    $res.osFamily = 'linux'; $res.imageRelPath = 'casper\filesystem.squashfs'; $res.imageFormat = 'ISO'
+  }} elseif (Test-Path "$dl\live\filesystem.squashfs") {{
+    $res.osFamily = 'linux'; $res.imageRelPath = 'live\filesystem.squashfs'; $res.imageFormat = 'ISO'
+  }} elseif (Test-Path "$dl\LiveOS\squashfs.img") {{
+    $res.osFamily = 'linux'; $res.imageRelPath = 'LiveOS\squashfs.img'; $res.imageFormat = 'ISO'
+  }}
+}}
+$res | ConvertTo-Json -Compress
+"#
+    );
+
+    let probe_json = run_readonly_powershell(&mount_script, "iso-mount-inspect")?;
+    if let Err(err) = track_mounted_iso(clean_path) {
+        let _ = dismount_local_image(clean_path);
+        return Err(err);
+    }
+    let probe: IsoProbeResult = match serde_json::from_str(&probe_json) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = dismount_local_image(clean_path);
+            return Err(PortableOsError::ParseError(format!(
+                "invalid ISO probe JSON: {e}"
+            )));
+        }
+    };
+
+    if probe.os_family == "unknown" {
+        let _ = dismount_local_image(clean_path);
+        return Err(PortableOsError::InvalidInput(
+            "Unrecognized ISO structure (no Windows install.wim/esd/swm or Linux squashfs found)"
+                .to_string(),
+        ));
+    }
+
+    let mut editions = Vec::new();
+    let mut resolved_source = clean_path.to_string();
+    let mut dism_error: Option<String> = None;
+
+    if probe.os_family == "windows" {
+        if let (Some(dl), Some(rel)) = (&probe.drive_letter, &probe.image_rel_path) {
+            let full_wim = format!("{dl}\\{rel}");
+            resolved_source = full_wim.clone();
+            match run_dism_get_wim_info(&full_wim) {
+                Ok(list) => editions = list,
+                Err(err) => dism_error = Some(err.to_string()),
+            }
+        }
+    }
+
+    if editions.is_empty() {
+        let fallback_name = if probe.os_family == "linux" {
+            file_name.replace(".iso", "")
+        } else {
+            format!(
+                "{} (index 1)",
+                dism_error
+                    .as_deref()
+                    .map(|_| "Windows Image")
+                    .unwrap_or("OS Image")
+            )
+        };
+        editions.push(ImageEdition {
+            index: 1,
+            name: fallback_name,
+            description: dism_error.unwrap_or_else(|| "Detected from mounted ISO".to_string()),
+            architecture: CpuArchitecture::Unknown,
+            expanded_size_bytes: size_bytes.saturating_mul(3),
+            version: None,
+        });
+    }
+
+    let os_family = if probe.os_family == "linux" {
+        OsFamily::Linux
+    } else {
+        OsFamily::Windows
+    };
+    let format = match probe.image_format.as_str() {
+        "WIM" => ImageFormat::Wim,
+        "ESD" => ImageFormat::Esd,
+        "SWM" => ImageFormat::Swm,
+        _ => ImageFormat::Iso,
+    };
+
+    Ok((
+        ImageMetadata {
+            id,
+            file_name: file_name.clone(),
+            os_family,
+            display_name: file_name.replace(".iso", ""),
+            format,
+            split_part_count: probe.split_count,
+            size_bytes,
+            sha256: "not-checked".to_string(),
+            sha256_verified: false,
+            has_efi_boot_loader: probe.has_efi,
+            has_boot_wim: probe.has_boot_wim,
+            editions,
+        },
+        resolved_source,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_sha256_match_and_rejects_mismatch() {
+        let h = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert!(verify_sha256_match(&h.to_ascii_uppercase(), h).is_ok());
+        assert!(verify_sha256_match(
+            "0000c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            h
+        )
+        .is_err());
+        assert!(verify_sha256_match("short", h).is_err());
+    }
+
+    #[test]
+    fn content_fingerprint_id_changes_when_file_content_changes() {
+        let dir = std::env::temp_dir().join(format!("xivig-imgfp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.wim");
+
+        std::fs::write(&file, b"AAAA-same-size-1").unwrap();
+        let id1 = make_content_fingerprint_id(&file, 16);
+
+        std::fs::write(&file, b"BBBB-same-size-2").unwrap();
+        let id2 = make_content_fingerprint_id(&file, 16);
+
+        assert_ne!(id1, id2);
+        assert!(id1.starts_with("local-"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distinguishes_integrity_from_trusted_origin_provenance() {
+        let h = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let other = "0000c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(
+            classify_image_provenance(h, None, &[]),
+            ImageProvenanceStatus::UnverifiedOrigin
+        );
+        assert_eq!(
+            classify_image_provenance(h, Some(h), &[]),
+            ImageProvenanceStatus::UserChecksumMatched
+        );
+        assert_eq!(
+            classify_image_provenance(h, Some(h), &[h.to_string()]),
+            ImageProvenanceStatus::TrustedCatalogMatched
+        );
+        assert_eq!(
+            classify_image_provenance(h, Some(other), &[h.to_string()]),
+            ImageProvenanceStatus::Mismatch
+        );
+    }
+}

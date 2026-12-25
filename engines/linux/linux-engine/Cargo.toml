@@ -1,0 +1,26 @@
+[package]
+name = "linux-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+portableos-errors = { path = "../../../crates/portableos-errors" }
+portableos-models = { path = "../../../crates/portableos-models" }
+portableos-storage = { path = "../../../crates/portableos-storage" }
+portableos-executor = { path = "../../../crates/portableos-executor" }
+portableos-verification = { path = "../../../crates/portableos-verification" }
+ubuntu-adapter = { path = "../ubuntu-adapter" }
+debian-adapter = { path = "../debian-adapter" }
+fedora-adapter = { path = "../fedora-adapter" }
+filesystem-manager = { path = "../filesystem-manager" }
+grub-manager = { path = "../grub-manager" }
+initramfs-manager = { path = "../initramfs-manager" }
+serde.workspace = true
+
+[dev-dependencies]
+portableos-iso = { path = "../../../crates/portableos-iso" }
+portableos-planner = { path = "../../../crates/portableos-planner" }

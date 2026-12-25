@@ -1,0 +1,624 @@
+//! Safe, allowlisted DiskPart-backed Partition Utility (Phase 2 & 7).
+//!
+//! Enforces strict safety rules:
+//! - Hard-blocks any system, boot, or read-only disk.
+//! - Rejects `C:` as an assigned/removed drive letter.
+//! - Sanitizes volume labels and generates `REM`-commented CRLF DiskPart scripts.
+//! - Uses VDS-safe `primary` partitions on removable USB flash media.
+//! - Requires explicit typed confirmation (`CLEAN DISK N` / `MODIFY DISK N`) and
+//!   identity revalidation before executing any real write.
+
+use crate::real_runner::{ActiveJobCancel, ProgressUpdate, RealWindowsCommandRunner};
+use portableos_errors::PortableOsError;
+use portableos_executor::PlannedCommand;
+use portableos_models::{DiskFingerprint, DiskInfo, PartitionStyle};
+use portableos_security::{enforce_pre_write_guard, DestructiveApprovalToken};
+use portableos_storage::StorageProvider;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartitionFs {
+    Ntfs,
+    Fat32,
+    Exfat,
+}
+
+impl PartitionFs {
+    fn as_diskpart(self) -> &'static str {
+        match self {
+            PartitionFs::Ntfs => "ntfs",
+            PartitionFs::Fat32 => "fat32",
+            PartitionFs::Exfat => "exfat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartitionCreateKind {
+    Primary,
+    Efi,
+    Msr,
+    Recovery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum PartitionAction {
+    ConvertStyle {
+        style: PartitionStyle,
+    },
+    CleanDisk,
+    CreatePartition {
+        kind: PartitionCreateKind,
+        size_mb: Option<u64>,
+        filesystem: Option<PartitionFs>,
+        label: Option<String>,
+        drive_letter: Option<char>,
+    },
+    FormatPartition {
+        partition_number: u32,
+        filesystem: PartitionFs,
+        label: Option<String>,
+        quick: bool,
+    },
+    DeletePartition {
+        partition_number: u32,
+    },
+    ResizePartition {
+        partition_number: u32,
+        shrink_mb: Option<u64>,
+        extend: bool,
+    },
+    AssignDriveLetter {
+        partition_number: u32,
+        drive_letter: char,
+    },
+    RemoveDriveLetter {
+        partition_number: u32,
+        drive_letter: char,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionOperationPlan {
+    pub plan_id: String,
+    pub target_fingerprint: DiskFingerprint,
+    pub summary: String,
+    pub destructive: bool,
+    pub confirmation_phrase: String,
+    pub warnings: Vec<String>,
+    pub diskpart_script: String,
+    pub command: PlannedCommand,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionOperationResult {
+    pub plan_id: String,
+    pub dry_run: bool,
+    pub summary: String,
+    pub output: String,
+    pub diskpart_script: String,
+}
+
+fn sanitize_label(raw: Option<&str>) -> Result<Option<String>, PortableOsError> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if text.len() > 32
+        || !text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(PortableOsError::InvalidInput(
+            "Volume label must be 1–32 ASCII letters, digits, '-' or '_' (no spaces or quotes)."
+                .to_string(),
+        ));
+    }
+    Ok(Some(text.to_string()))
+}
+
+fn validate_drive_letter(letter: char) -> Result<char, PortableOsError> {
+    let upper = letter.to_ascii_uppercase();
+    if !upper.is_ascii_uppercase() || upper == 'A' || upper == 'B' || upper == 'C' {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Drive letter `{letter}:` is protected or invalid (allowed: D–Z)."
+        )));
+    }
+    Ok(upper)
+}
+
+fn validate_partition_number(disk: &DiskInfo, num: u32) -> Result<(), PortableOsError> {
+    if num == 0 {
+        return Err(PortableOsError::InvalidInput(
+            "Partition number must be >= 1.".to_string(),
+        ));
+    }
+    if !disk.partitions.is_empty() && !disk.partitions.iter().any(|p| p.index == Some(num)) {
+        return Err(PortableOsError::InvalidInput(format!(
+            "Partition {num} does not exist on Disk {} ({}).",
+            disk.fingerprint.disk_number, disk.fingerprint.model
+        )));
+    }
+    Ok(())
+}
+
+/// Generates a validated, safe DiskPart script plan for a single partition utility action.
+pub fn build_partition_operation_plan(
+    disk: &DiskInfo,
+    action: &PartitionAction,
+) -> Result<PartitionOperationPlan, PortableOsError> {
+    if disk.is_system_disk || disk.is_boot_disk || disk.is_read_only {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Disk {} ({}) is protected (system/boot/read-only) and cannot be modified.",
+            disk.fingerprint.disk_number, disk.fingerprint.model
+        )));
+    }
+
+    let disk_num = disk.fingerprint.disk_number;
+    let is_removable = disk.is_removable;
+    let mut warnings = Vec::new();
+    let mut lines = vec![
+        format!("REM Xivig PortableOS Partition Utility (Disk {disk_num})"),
+        format!(
+            "REM Verified Target: {} | serial={} | unique_id={}",
+            disk.fingerprint.model,
+            disk.fingerprint.serial.as_deref().unwrap_or("N/A"),
+            disk.fingerprint.unique_id
+        ),
+        format!("select disk {disk_num}"),
+    ];
+
+    let (summary, destructive, confirm_verb, op_tag) = match action {
+        PartitionAction::ConvertStyle { style } => {
+            match style {
+                PartitionStyle::Gpt => {
+                    if disk.partition_style == PartitionStyle::Gpt {
+                        warnings.push("Disk is already GPT; DiskPart may reject converting an already-GPT disk.".to_string());
+                    }
+                    if !disk.partitions.is_empty() {
+                        warnings.push("Disk must be empty before converting. Clean the disk first if DiskPart reports existing partitions.".to_string());
+                    }
+                    lines.push("convert gpt".to_string());
+                    (
+                        format!("Convert Disk {disk_num} partition table to GPT"),
+                        true,
+                        "MODIFY",
+                        "convert-gpt",
+                    )
+                }
+                PartitionStyle::Mbr => {
+                    if disk.partition_style == PartitionStyle::Mbr {
+                        warnings.push("Disk is already MBR.".to_string());
+                    }
+                    if !disk.partitions.is_empty() {
+                        warnings.push("Disk must be empty before converting. Clean the disk first if DiskPart reports existing partitions.".to_string());
+                    }
+                    lines.push("convert mbr".to_string());
+                    (
+                        format!("Convert Disk {disk_num} partition table to MBR"),
+                        true,
+                        "MODIFY",
+                        "convert-mbr",
+                    )
+                }
+                _ => {
+                    return Err(PortableOsError::InvalidInput(
+                        "Target partition style must be GPT or MBR.".to_string(),
+                    ));
+                }
+            }
+        }
+        PartitionAction::CleanDisk => {
+            warnings.push(
+                "ALL partitions and data on this disk will be permanently erased.".to_string(),
+            );
+            lines.push("clean".to_string());
+            (
+                format!(
+                    "Erase all partitions on Disk {disk_num} ({})",
+                    disk.fingerprint.model
+                ),
+                true,
+                "CLEAN",
+                "clean",
+            )
+        }
+        PartitionAction::CreatePartition {
+            kind,
+            size_mb,
+            filesystem,
+            label,
+            drive_letter,
+        } => {
+            let safe_label = sanitize_label(label.as_deref())?;
+            let safe_letter = drive_letter.map(validate_drive_letter).transpose()?;
+            let mut effective_kind = *kind;
+            if is_removable
+                && matches!(
+                    effective_kind,
+                    PartitionCreateKind::Efi | PartitionCreateKind::Msr
+                )
+            {
+                warnings.push(
+                    "Removable USB media: Windows VDS rejects EFI/MSR types, so using VDS-safe `primary`."
+                        .to_string(),
+                );
+                effective_kind = PartitionCreateKind::Primary;
+            }
+            let type_kw = match effective_kind {
+                PartitionCreateKind::Primary | PartitionCreateKind::Recovery => "primary",
+                PartitionCreateKind::Efi => "efi",
+                PartitionCreateKind::Msr => "msr",
+            };
+            if let Some(mb) = size_mb {
+                if *mb < 16 {
+                    return Err(PortableOsError::InvalidInput(
+                        "Partition size must be at least 16 MiB.".to_string(),
+                    ));
+                }
+                lines.push(format!("create partition {type_kw} size={mb}"));
+            } else {
+                lines.push(format!("create partition {type_kw}"));
+            }
+
+            if effective_kind != PartitionCreateKind::Msr {
+                if let Some(fs) = filesystem {
+                    let mut fmt_line = format!("format quick fs={}", fs.as_diskpart());
+                    if let Some(lbl) = &safe_label {
+                        fmt_line.push_str(&format!(" label={lbl}"));
+                    }
+                    lines.push(fmt_line);
+                }
+                if let Some(ch) = safe_letter {
+                    lines.push(format!("assign letter={ch}"));
+                }
+            }
+            (
+                format!(
+                    "Create {} partition on Disk {disk_num} ({})",
+                    type_kw.to_uppercase(),
+                    size_mb
+                        .map(|m| format!("{m} MiB"))
+                        .unwrap_or_else(|| "max remaining".to_string())
+                ),
+                true,
+                "MODIFY",
+                "create-part",
+            )
+        }
+        PartitionAction::FormatPartition {
+            partition_number,
+            filesystem,
+            label,
+            quick,
+        } => {
+            validate_partition_number(disk, *partition_number)?;
+            let safe_label = sanitize_label(label.as_deref())?;
+            lines.push(format!("select partition {partition_number}"));
+            let mut fmt_line = if *quick {
+                format!("format quick fs={}", filesystem.as_diskpart())
+            } else {
+                format!("format fs={}", filesystem.as_diskpart())
+            };
+            if let Some(lbl) = &safe_label {
+                fmt_line.push_str(&format!(" label={lbl}"));
+            }
+            lines.push(fmt_line);
+            warnings.push(format!(
+                "All files on Disk {disk_num}, Partition {partition_number} will be erased."
+            ));
+            (
+                format!(
+                    "Format Disk {disk_num} Partition {partition_number} as {}",
+                    filesystem.as_diskpart().to_uppercase()
+                ),
+                true,
+                "MODIFY",
+                "format-part",
+            )
+        }
+        PartitionAction::DeletePartition { partition_number } => {
+            validate_partition_number(disk, *partition_number)?;
+            lines.push(format!("select partition {partition_number}"));
+            lines.push("delete partition override".to_string());
+            warnings.push(format!(
+                "Disk {disk_num}, Partition {partition_number} will be deleted permanently."
+            ));
+            (
+                format!("Delete Disk {disk_num} Partition {partition_number}"),
+                true,
+                "MODIFY",
+                "delete-part",
+            )
+        }
+        PartitionAction::ResizePartition {
+            partition_number,
+            shrink_mb,
+            extend,
+        } => {
+            validate_partition_number(disk, *partition_number)?;
+            lines.push(format!("select partition {partition_number}"));
+            if *extend {
+                lines.push("extend".to_string());
+                (
+                    format!("Extend Disk {disk_num} Partition {partition_number} into adjacent free space"),
+                    false,
+                    "MODIFY",
+                    "extend-part",
+                )
+            } else if let Some(mb) = shrink_mb {
+                if *mb < 16 {
+                    return Err(PortableOsError::InvalidInput(
+                        "Shrink amount must be at least 16 MiB.".to_string(),
+                    ));
+                }
+                lines.push(format!("shrink desired={mb}"));
+                (
+                    format!("Shrink Disk {disk_num} Partition {partition_number} by {mb} MiB"),
+                    false,
+                    "MODIFY",
+                    "shrink-part",
+                )
+            } else {
+                return Err(PortableOsError::InvalidInput(
+                    "Specify either `shrink_mb` or `extend = true`.".to_string(),
+                ));
+            }
+        }
+        PartitionAction::AssignDriveLetter {
+            partition_number,
+            drive_letter,
+        } => {
+            validate_partition_number(disk, *partition_number)?;
+            let ch = validate_drive_letter(*drive_letter)?;
+            lines.push(format!("select partition {partition_number}"));
+            lines.push(format!("assign letter={ch}"));
+            (
+                format!(
+                    "Assign drive letter {ch}: to Disk {disk_num} Partition {partition_number}"
+                ),
+                false,
+                "MODIFY",
+                "assign-letter",
+            )
+        }
+        PartitionAction::RemoveDriveLetter {
+            partition_number,
+            drive_letter,
+        } => {
+            validate_partition_number(disk, *partition_number)?;
+            let ch = validate_drive_letter(*drive_letter)?;
+            lines.push(format!("select partition {partition_number}"));
+            lines.push(format!("remove letter={ch}"));
+            (
+                format!(
+                    "Remove drive letter {ch}: from Disk {disk_num} Partition {partition_number}"
+                ),
+                false,
+                "MODIFY",
+                "remove-letter",
+            )
+        }
+    };
+
+    lines.push("exit".to_string());
+    let plan_id = format!("part-d{disk_num}-{op_tag}");
+    let diskpart_script = lines.join("\r\n") + "\r\n";
+    let command = PlannedCommand {
+        program: "diskpart.exe".to_string(),
+        args: vec!["/s".to_string(), format!("<temp>\\{plan_id}.txt")],
+        stage: "partition-utility".to_string(),
+        destructive,
+    };
+
+    Ok(PartitionOperationPlan {
+        plan_id,
+        target_fingerprint: disk.fingerprint.clone(),
+        summary,
+        destructive,
+        confirmation_phrase: format!("{confirm_verb} DISK {disk_num}"),
+        warnings,
+        diskpart_script,
+        command,
+    })
+}
+
+/// Executes a dry-run or REAL partition operation with an externally verified approval token,
+/// identity revalidation, and cancellation.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_partition_operation_streaming<S, F>(
+    storage: &S,
+    plan: &PartitionOperationPlan,
+    dry_run: bool,
+    approval: Option<&DestructiveApprovalToken>,
+    typed_confirmation: &str,
+    cancel: Option<&ActiveJobCancel>,
+    mut on_progress: F,
+) -> Result<PartitionOperationResult, PortableOsError>
+where
+    S: StorageProvider,
+    F: FnMut(ProgressUpdate),
+{
+    if dry_run {
+        let _ = storage.revalidate_identity(&plan.target_fingerprint)?;
+        on_progress(ProgressUpdate {
+            stage: "partition-utility".to_string(),
+            program: "simulator".to_string(),
+            stage_percent: Some(100.0),
+            message: "Dry-run validated — zero bytes written.".to_string(),
+        });
+        return Ok(PartitionOperationResult {
+            plan_id: plan.plan_id.clone(),
+            dry_run: true,
+            summary: plan.summary.clone(),
+            output:
+                "Dry-run complete. Inspect the exact DiskPart script before enabling Real Mode."
+                    .to_string(),
+            diskpart_script: plan.diskpart_script.clone(),
+        });
+    }
+
+    if typed_confirmation.trim() != plan.confirmation_phrase {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Confirmation phrase mismatch (expected `{}`)",
+            plan.confirmation_phrase
+        )));
+    }
+
+    let verified_token = approval.ok_or_else(|| {
+        PortableOsError::SafetyViolation(
+            "Verified backend approval token is required for real partition operations".to_string(),
+        )
+    })?;
+    let _ = enforce_pre_write_guard(
+        storage,
+        &portableos_models::DeploymentPlan {
+            plan_id: plan.plan_id.clone(),
+            profile_id: "partition-utility".to_string(),
+            image_id: "partition-utility".to_string(),
+            edition_index: 1,
+            edition_name: plan.summary.clone(),
+            install_method: portableos_models::InstallMethod::ManualPartition,
+            target_fingerprint: plan.target_fingerprint.clone(),
+            compatibility: portableos_models::CompatibilityReport {
+                compatible: true,
+                checks: vec![],
+            },
+            before_partitions: vec![],
+            after_partitions: vec![],
+            steps: vec![],
+            destructive_summary: vec![plan.summary.clone()],
+            requires_external_caveat_ack: false,
+            dry_run_only: false,
+        },
+        verified_token,
+    )?;
+
+    let mut runner = RealWindowsCommandRunner::new(&plan.plan_id, &plan.diskpart_script)?;
+    let output = runner.execute_streaming_cancellable(&plan.command, cancel, &mut on_progress)?;
+
+    Ok(PartitionOperationResult {
+        plan_id: plan.plan_id.clone(),
+        dry_run: false,
+        summary: plan.summary.clone(),
+        output,
+        diskpart_script: plan.diskpart_script.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portableos_models::{
+        BusType, FilesystemType, HealthStatus, MediaType, PartitionInfo, PartitionRole,
+    };
+
+    fn sample_usb() -> DiskInfo {
+        DiskInfo {
+            fingerprint: DiskFingerprint {
+                disk_number: 6,
+                device_id: r"\\.\PHYSICALDRIVE6".to_string(),
+                model: "USB DISK 2.0".to_string(),
+                serial: Some("ABC123".to_string()),
+                capacity_bytes: 64 * 1024 * 1024 * 1024,
+                bus_type: BusType::Usb,
+                unique_id: "usb-6".to_string(),
+            },
+            media_type: MediaType::Unknown,
+            health_status: HealthStatus::Healthy,
+            temp_celsius: None,
+            wear_percent: None,
+            partition_style: PartitionStyle::Gpt,
+            is_system_disk: false,
+            is_boot_disk: false,
+            is_external: true,
+            is_removable: true,
+            is_read_only: false,
+            partitions: vec![PartitionInfo {
+                id: "p1".to_string(),
+                index: Some(1),
+                label: "Data".to_string(),
+                filesystem: FilesystemType::Ntfs,
+                role: PartitionRole::Data,
+                offset_bytes: 1024 * 1024,
+                size_bytes: 10 * 1024 * 1024 * 1024,
+                used_bytes: 0,
+                drive_letter: Some("W:".to_string()),
+                partition_guid: None,
+                is_boot: false,
+                is_system: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn blocks_system_disk_and_c_drive_letter() {
+        let mut sys = sample_usb();
+        sys.is_system_disk = true;
+        assert!(build_partition_operation_plan(&sys, &PartitionAction::CleanDisk).is_err());
+
+        let usb = sample_usb();
+        let bad_letter = build_partition_operation_plan(
+            &usb,
+            &PartitionAction::AssignDriveLetter {
+                partition_number: 1,
+                drive_letter: 'C',
+            },
+        );
+        assert!(bad_letter.is_err());
+    }
+
+    #[test]
+    fn uses_vds_safe_primary_on_removable_usb() {
+        let usb = sample_usb();
+        let plan = build_partition_operation_plan(
+            &usb,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Efi,
+                size_mb: Some(100),
+                filesystem: Some(PartitionFs::Fat32),
+                label: Some("System".to_string()),
+                drive_letter: Some('S'),
+            },
+        )
+        .expect("plan should build");
+
+        assert!(plan
+            .diskpart_script
+            .contains("create partition primary size=100"));
+        assert!(plan
+            .diskpart_script
+            .contains("format quick fs=fat32 label=System"));
+        assert!(plan.diskpart_script.contains("assign letter=S"));
+        assert!(!plan.diskpart_script.contains('#'));
+        assert!(plan.diskpart_script.contains("\r\n"));
+        assert_eq!(plan.confirmation_phrase, "MODIFY DISK 6");
+    }
+
+    #[test]
+    fn builds_clean_and_format_scripts() {
+        let usb = sample_usb();
+        let clean = build_partition_operation_plan(&usb, &PartitionAction::CleanDisk).unwrap();
+        assert_eq!(clean.confirmation_phrase, "CLEAN DISK 6");
+        assert!(clean.diskpart_script.contains("clean\r\n"));
+
+        let fmt = build_partition_operation_plan(
+            &usb,
+            &PartitionAction::FormatPartition {
+                partition_number: 1,
+                filesystem: PartitionFs::Exfat,
+                label: Some("FastUSB".to_string()),
+                quick: true,
+            },
+        )
+        .unwrap();
+        assert!(fmt.diskpart_script.contains("select partition 1"));
+        assert!(fmt
+            .diskpart_script
+            .contains("format quick fs=exfat label=FastUSB"));
+    }
+}

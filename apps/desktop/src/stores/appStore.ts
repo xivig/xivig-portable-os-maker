@@ -1,0 +1,256 @@
+import { create } from "zustand";
+import {
+  formatIpcError,
+  getJobHistory,
+  getRecoveryDiagnoses,
+  getSystemTelemetry,
+  isTauriRuntime,
+  listDisks,
+  listImages,
+} from "../lib/ipc";
+import type {
+  DiskInfo,
+  ImageMetadata,
+  InstallMethod,
+  JobHistoryRecord,
+  NavSection,
+  RecoveryDiagnosis,
+  SystemTelemetry,
+} from "../types";
+
+export const DEPLOYMENT_WORKFLOW_STEPS = [
+  "Select image",
+  "Inspect image",
+  "Select disk",
+  "Inspect disk",
+  "Compatibility",
+  "Generate plan",
+  "Approve changes",
+  "Revalidate disk",
+  "Execute",
+  "Verify",
+] as const;
+
+export type ThemeMode = "dark" | "light";
+
+interface AppStoreState {
+  activeSection: NavSection;
+  theme: ThemeMode;
+  tauriAvailable: boolean;
+  telemetry: SystemTelemetry | null;
+  telemetryError: string | null;
+  isPollingTelemetry: boolean;
+  disks: DiskInfo[];
+  images: ImageMetadata[];
+  localImagePaths: Record<string, string>;
+  mountedIsoPaths: Record<string, string>;
+  history: JobHistoryRecord[];
+  recoveryItems: RecoveryDiagnosis[];
+  isScanningDisks: boolean;
+  lastScanError: string | null;
+  selectedDeviceId: string;
+  selectedImageId: string;
+  selectedEditionIndex: number;
+  selectedPartitionId: string | null;
+  installMethod: InstallMethod;
+  planApproved: boolean;
+  readOnlyGuardEnabled: boolean;
+  setActiveSection: (section: NavSection) => void;
+  setTheme: (theme: ThemeMode) => void;
+  toggleTheme: () => void;
+  refreshTelemetry: () => Promise<void>;
+  refreshDisks: () => Promise<void>;
+  refreshImages: () => Promise<void>;
+  refreshAuditData: () => Promise<void>;
+  setSelectedDeviceId: (deviceId: string) => void;
+  setSelectedImageId: (imageId: string) => void;
+  addLocalImage: (
+    metadata: ImageMetadata,
+    sourceImagePath: string,
+    mountedIsoPath?: string | null
+  ) => void;
+  setSelectedEditionIndex: (editionIndex: number) => void;
+  setSelectedPartitionId: (partitionId: string | null) => void;
+  setInstallMethod: (method: InstallMethod) => void;
+  setPlanApproved: (approved: boolean) => void;
+}
+
+function loadInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem("xivig-theme");
+    return saved === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+function persistTheme(theme: ThemeMode): void {
+  try {
+    window.localStorage.setItem("xivig-theme", theme);
+  } catch {
+    // Ignore storage errors in restricted previews.
+  }
+}
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  activeSection: "dashboard",
+  theme: loadInitialTheme(),
+  tauriAvailable: isTauriRuntime(),
+  telemetry: null,
+  telemetryError: null,
+  isPollingTelemetry: false,
+  disks: [],
+  images: [],
+  localImagePaths: {},
+  mountedIsoPaths: {},
+  history: [],
+  recoveryItems: [],
+  isScanningDisks: false,
+  lastScanError: null,
+  selectedDeviceId: "",
+  selectedImageId: "",
+  selectedEditionIndex: 1,
+  selectedPartitionId: null,
+  installMethod: "manual_partition",
+  planApproved: false,
+  readOnlyGuardEnabled: true,
+  setActiveSection: (activeSection) => set({ activeSection }),
+  setTheme: (theme) => {
+    persistTheme(theme);
+    set({ theme });
+  },
+  toggleTheme: () =>
+    set((state) => {
+      const next: ThemeMode = state.theme === "dark" ? "light" : "dark";
+      persistTheme(next);
+      return { theme: next };
+    }),
+  refreshTelemetry: async () => {
+    if (!isTauriRuntime() || get().isPollingTelemetry) {
+      return;
+    }
+    set({ isPollingTelemetry: true, tauriAvailable: true });
+    try {
+      const telemetry = await getSystemTelemetry();
+      set({ telemetry, telemetryError: null, isPollingTelemetry: false });
+    } catch (err) {
+      set({
+        telemetryError: formatIpcError(err),
+        isPollingTelemetry: false,
+      });
+    }
+  },
+  refreshDisks: async () => {
+    if (!isTauriRuntime() || get().isScanningDisks) {
+      return;
+    }
+    set({ isScanningDisks: true, lastScanError: null });
+    try {
+      const disks = await listDisks();
+      const currentSelected = get().selectedDeviceId;
+      const stillExists = disks.some(
+        (d) => d.fingerprint.deviceId === currentSelected
+      );
+      const fallbackDisk =
+        disks.find((d) => !d.isSystemDisk && !d.isBootDisk) ?? disks[0];
+      set({
+        disks,
+        isScanningDisks: false,
+        selectedDeviceId: stillExists
+          ? currentSelected
+          : (fallbackDisk?.fingerprint.deviceId ?? ""),
+        selectedPartitionId: stillExists
+          ? get().selectedPartitionId
+          : (fallbackDisk?.partitions[0]?.id ?? null),
+      });
+    } catch (err) {
+      set({
+        disks: [],
+        isScanningDisks: false,
+        lastScanError: formatIpcError(err),
+      });
+    }
+  },
+  refreshImages: async () => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    try {
+      const images = await listImages();
+      const currentId = get().selectedImageId;
+      const first = images[0];
+      const exists = images.some((i) => i.id === currentId);
+      set({
+        images,
+        selectedImageId: exists ? currentId : (first?.id ?? ""),
+        selectedEditionIndex: exists
+          ? get().selectedEditionIndex
+          : (first?.editions[0]?.index ?? 1),
+      });
+    } catch {
+      set({ images: [] });
+    }
+  },
+  refreshAuditData: async () => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    try {
+      const [history, recoveryItems] = await Promise.all([
+        getJobHistory(),
+        getRecoveryDiagnoses(),
+      ]);
+      set({ history, recoveryItems });
+    } catch {
+      // Preserve last loaded real audit records on transient error.
+    }
+  },
+  setSelectedDeviceId: (selectedDeviceId) => {
+    set((state) => {
+      const disk = state.disks.find(
+        (d) => d.fingerprint.deviceId === selectedDeviceId
+      );
+      return {
+        selectedDeviceId,
+        selectedPartitionId: disk?.partitions[0]?.id ?? null,
+        planApproved: false,
+      };
+    });
+  },
+  setSelectedImageId: (selectedImageId) => {
+    set((state) => {
+      const image = state.images.find((i) => i.id === selectedImageId);
+      const firstEdition = image?.editions[0]?.index ?? 1;
+      return {
+        selectedImageId,
+        selectedEditionIndex: firstEdition,
+        planApproved: false,
+      };
+    });
+  },
+  addLocalImage: (metadata, sourceImagePath, mountedIsoPath) => {
+    set((state) => {
+      const filtered = state.images.filter((i) => i.id !== metadata.id);
+      const nextMounted = { ...state.mountedIsoPaths };
+      if (mountedIsoPath) {
+        nextMounted[metadata.id] = mountedIsoPath;
+      }
+      return {
+        images: [metadata, ...filtered],
+        localImagePaths: {
+          ...state.localImagePaths,
+          [metadata.id]: sourceImagePath,
+        },
+        mountedIsoPaths: nextMounted,
+        selectedImageId: metadata.id,
+        selectedEditionIndex: metadata.editions[0]?.index ?? 1,
+        planApproved: false,
+      };
+    });
+  },
+  setSelectedEditionIndex: (selectedEditionIndex) =>
+    set({ selectedEditionIndex, planApproved: false }),
+  setSelectedPartitionId: (selectedPartitionId) => set({ selectedPartitionId }),
+  setInstallMethod: (installMethod) => set({ installMethod, planApproved: false }),
+  setPlanApproved: (planApproved) => set({ planApproved }),
+}));

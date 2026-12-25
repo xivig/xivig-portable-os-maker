@@ -1,0 +1,802 @@
+//! Narrowly scoped privileged worker for Xivig PortableOS (strict 1.0 security boundary).
+//!
+//! Security layers (zero `unsafe`):
+//! - Refuses execution unless running elevated as Administrator.
+//! - Accepts ONLY `--request-id <strict-alnum-id> --key-pipe xivig-key-<id>`.
+//! - Receives BOTH the ephemeral 256-bit CSPRNG HMAC key AND the complete signed request JSON
+//!   strictly in memory over a single-instance, Admin/SYSTEM-only bidirectional Windows Named Pipe
+//!   (`\\.\pipe\xivig-key-<id>`), and streams HMAC-signed `progress` (`xv-prog-v1`) and `result`
+//!   (`xv-result-v1`) frames back over the exact same handle — ZERO IPC files on disk.
+//! - Locks source WIM/ESD/SWM read-only (`FILE_SHARE_READ`) across SHA-256 verification and DISM.
+//! - Verifies `xv-auth-v2` HMAC-SHA256 over `(approval_token, operation)` (60s TTL, constant-time).
+//! - Independently verifies live target disk, live image edition/format, AND optional
+//!   streaming `expected_sha256` immediately before DISM runs.
+//! - Reconstructs canonical plan, verifies full SHA-256 digest, validates DiskPart script,
+//!   and displays an elevated `TopMost` confirmation dialog with live hardware identity.
+//! - Compiles out `CloneMigrate` and `PartitionOp` in the default 1.0 build.
+
+mod protocol;
+
+use portableos_core::sha256_str;
+use portableos_errors::PortableOsError;
+use portableos_planner::build_deployment_plan;
+use portableos_security::{
+    compute_canonical_plan_digest, compute_progress_mac_hex, compute_result_mac_hex,
+    validate_safe_input_path,
+};
+use portableos_storage::StorageProvider;
+use portableos_win_storage::{
+    check_v1_target_media_policy, classify_image_provenance, compute_file_sha256,
+    inspect_local_image, sample_system_telemetry, verify_sha256_match, ImageProvenanceStatus,
+    WindowsReadOnlyStorageBackend,
+};
+use protocol::{
+    WorkerJobRequest, WorkerJobResult, WorkerOperation, WorkerPipeMessage, WorkerProgressLine,
+};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(feature = "experimental-destructive-tools")]
+use windows_engine::{
+    build_clone_migration_plan, build_partition_operation_plan,
+    execute_clone_migration_real_streaming, execute_partition_operation_streaming,
+};
+use windows_engine::{
+    execute_windows_deployment_real_streaming, generate_gpt_diskpart_script_for_disk_with_letters,
+    validate_windows_deploy_script_against_plan, ProgressUpdate, RealWindowsCommandRunner,
+};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn validate_request_id(id: &str) -> Result<&str, PortableOsError> {
+    if id.len() < 8
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(PortableOsError::SafetyViolation(
+            "Rejected invalid worker request_id".to_string(),
+        ));
+    }
+    Ok(id)
+}
+
+fn ensure_elevated() -> Result<(), PortableOsError> {
+    let t = sample_system_telemetry()?;
+    if !t.is_elevated {
+        return Err(PortableOsError::SafetyViolation(
+            "portableos-worker.exe must run elevated (refusing direct unelevated invocation)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn confirm_elevated_destructive_op(title: &str, details: &str) -> Result<(), PortableOsError> {
+    let t = title.replace('\'', "''");
+    let d = details.replace('\'', "''");
+    let script = format!(
+        r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object System.Windows.Forms.Form
+$form.TopMost = $true
+$res = [System.Windows.Forms.MessageBox]::Show($form, '{d}', '{t}', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+if ($res -eq [System.Windows.Forms.DialogResult]::Yes) {{ exit 0 }} else {{ exit 1 }}
+"#
+    );
+    let mut cmd = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let status = cmd.status().map_err(|e| {
+        PortableOsError::SafetyViolation(format!("failed to show elevated confirmation: {e}"))
+    })?;
+    if !status.success() {
+        return Err(PortableOsError::SafetyViolation(
+            "Destructive operation cancelled at elevated worker confirmation dialog.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn confirm_elevated_destructive_op(_title: &str, _details: &str) -> Result<(), PortableOsError> {
+    Ok(())
+}
+
+fn send_pipe_frame(pipe: &mut File, msg: &WorkerPipeMessage) {
+    if let Ok(mut json) = serde_json::to_string(msg) {
+        json.push('\n');
+        let _ = pipe.write_all(json.as_bytes());
+        let _ = pipe.flush();
+    }
+}
+
+fn send_signed_progress(
+    pipe: &mut File,
+    key: &[u8],
+    request_id: &str,
+    plan_digest: &str,
+    u: &ProgressUpdate,
+) {
+    let mac_hex = compute_progress_mac_hex(
+        key,
+        request_id,
+        plan_digest,
+        &u.stage,
+        &u.program,
+        u.stage_percent,
+        &u.message,
+    );
+    send_pipe_frame(
+        pipe,
+        &WorkerPipeMessage::Progress(WorkerProgressLine {
+            stage: u.stage.clone(),
+            program: u.program.clone(),
+            stage_percent: u.stage_percent,
+            message: u.message.clone(),
+            mac_hex,
+        }),
+    );
+}
+
+fn build_signed_result(
+    key: &[u8],
+    request_id: String,
+    plan_digest: &str,
+    ok: bool,
+    output_json: Option<String>,
+    error: Option<String>,
+) -> WorkerJobResult {
+    let result_mac_hex = compute_result_mac_hex(
+        key,
+        &request_id,
+        plan_digest,
+        ok,
+        output_json.as_deref(),
+        error.as_deref(),
+    );
+    WorkerJobResult {
+        request_id,
+        ok,
+        output_json,
+        error,
+        result_mac_hex,
+    }
+}
+
+fn load_trusted_checksums() -> Vec<String> {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let path = std::path::PathBuf::from(base)
+        .join("XivigPortableOS")
+        .join("trusted-checksums.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("sha256").and_then(|s| s.as_str()))
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect()
+}
+
+fn verify_digest(expected: &str, actual: &str) -> Result<(), PortableOsError> {
+    if expected.is_empty() || !portableos_core::constant_time_eq(expected, actual) {
+        return Err(PortableOsError::DiskIdentityMismatch(
+            "Worker-reconstructed canonical plan digest does not match approved digest".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn run_request(
+    req: WorkerJobRequest,
+    pipe: &mut File,
+    key: &[u8],
+    request_id: &str,
+    plan_digest: &str,
+) -> Result<String, PortableOsError> {
+    let storage = WindowsReadOnlyStorageBackend;
+
+    match req.operation {
+        WorkerOperation::WindowsDeploy {
+            target_fingerprint,
+            image_metadata,
+            edition_index,
+            source_image_path,
+            expected_sha256,
+            install_method,
+            compact_os,
+            scratch_dir,
+            typed_confirmation,
+        } => {
+            if image_metadata.id.starts_with("img-")
+                || image_metadata.sha256.eq_ignore_ascii_case("simulated")
+                || image_metadata
+                    .display_name
+                    .to_ascii_lowercase()
+                    .contains("simulated")
+            {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Worker refused simulated fixture image `{}` for real deployment",
+                    image_metadata.id
+                )));
+            }
+            let _ = validate_safe_input_path(&source_image_path)?;
+            if !std::path::Path::new(&source_image_path).is_file() {
+                return Err(PortableOsError::InvalidInput(format!(
+                    "Source image path does not exist or is not a file: `{source_image_path}`"
+                )));
+            }
+            if let Some(ref s) = scratch_dir {
+                let _ = validate_safe_input_path(s)?;
+            }
+
+            // HIGH-06: Hold a read-only share lock (`FILE_SHARE_READ` only — denies write/delete)
+            // on the source image file from pre-write SHA-256 check through DISM completion so
+            // no other process can modify, replace, or delete it mid-deployment.
+            #[cfg(windows)]
+            let _source_lock = {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_SHARE_READ: u32 = 0x0000_0001;
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(&source_image_path)
+                    .map_err(|e| {
+                        PortableOsError::SafetyViolation(format!(
+                            "Failed to acquire read-only lock on source image `{source_image_path}`: {e}"
+                        ))
+                    })?
+            };
+
+            // Re-verify expected SHA-256 and optional local trusted-checksums.json directly on the
+            // live locked source image before ANY disk write!
+            let trusted_checksums = load_trusted_checksums();
+            let trimmed_expected = expected_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (provenance_status, verified_actual_hash) = if trimmed_expected.is_some()
+                || !trusted_checksums.is_empty()
+            {
+                let actual_hash = compute_file_sha256(&source_image_path)?;
+                if let Some(exp_hash) = trimmed_expected {
+                    verify_sha256_match(exp_hash, &actual_hash)?;
+                }
+                let status =
+                    classify_image_provenance(&actual_hash, trimmed_expected, &trusted_checksums);
+                if status == ImageProvenanceStatus::Mismatch {
+                    return Err(PortableOsError::SafetyViolation(
+                        "Source image SHA-256 mismatch against expected checksum".to_string(),
+                    ));
+                }
+                (status, Some(actual_hash))
+            } else {
+                (ImageProvenanceStatus::UnverifiedOrigin, None)
+            };
+
+            let disk = storage.revalidate_identity(&target_fingerprint)?;
+
+            // CRITICAL-02 (v1.0 support matrix): Conservative multi-signal media check
+            // (bus type + removable flag + media type + flash/card-reader model signatures).
+            check_v1_target_media_policy(&disk)?;
+
+            let verified_image = if source_image_path.to_ascii_lowercase().ends_with(".wim")
+                || source_image_path.to_ascii_lowercase().ends_with(".esd")
+                || source_image_path.to_ascii_lowercase().ends_with(".swm")
+            {
+                let (mut live_meta, _) = inspect_local_image(&source_image_path)?;
+                if live_meta.format != image_metadata.format {
+                    return Err(PortableOsError::SafetyViolation(
+                        "Live image format does not match approved image metadata".to_string(),
+                    ));
+                }
+                if live_meta.os_family != image_metadata.os_family {
+                    return Err(PortableOsError::SafetyViolation(
+                        "Live image OS family does not match approved image metadata".to_string(),
+                    ));
+                }
+                let live_ed = live_meta
+                    .editions
+                    .iter()
+                    .find(|e| e.index == edition_index)
+                    .ok_or_else(|| {
+                        PortableOsError::InvalidInput(format!(
+                            "Edition index {edition_index} does not exist in live image `{source_image_path}`"
+                        ))
+                    })?;
+                let approved_ed = image_metadata
+                    .editions
+                    .iter()
+                    .find(|e| e.index == edition_index)
+                    .ok_or_else(|| {
+                        PortableOsError::SafetyViolation(
+                            "Approved image metadata is missing the selected edition index"
+                                .to_string(),
+                        )
+                    })?;
+                if live_ed.name != approved_ed.name
+                    || live_ed.architecture != approved_ed.architecture
+                {
+                    return Err(PortableOsError::SafetyViolation(format!(
+                        "Live image edition mismatch (live='{}'/{:?}, approved='{}'/{:?})",
+                        live_ed.name,
+                        live_ed.architecture,
+                        approved_ed.name,
+                        approved_ed.architecture
+                    )));
+                }
+                // HIGH-03: Authoritatively use live_meta (editions, format, os_family, size_bytes)
+                // while retaining approved container-level attributes not visible inside a standalone WIM/ESD.
+                live_meta.id = image_metadata.id;
+                live_meta.has_efi_boot_loader = image_metadata.has_efi_boot_loader;
+                live_meta.has_boot_wim = image_metadata.has_boot_wim;
+                live_meta.split_part_count = image_metadata.split_part_count;
+                live_meta.sha256_verified = image_metadata.sha256_verified;
+                live_meta.sha256 = image_metadata.sha256;
+                live_meta
+            } else {
+                image_metadata
+            };
+
+            let plan =
+                build_deployment_plan(&verified_image, edition_index, &disk, install_method)?;
+            let expected_phrase = format!("ERASE DISK {}", disk.fingerprint.disk_number);
+            let canonical = serde_json::to_string(&plan)
+                .map_err(|e| PortableOsError::ParseError(format!("canonical plan json: {e}")))?;
+            let actual_digest = compute_canonical_plan_digest(
+                "windows-deploy",
+                &plan.plan_id,
+                &disk.fingerprint,
+                &expected_phrase,
+                &canonical,
+            );
+            verify_digest(&req.expected_plan_digest, &actual_digest)?;
+
+            let used_letters: Vec<char> = storage
+                .list_disks()
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|d| d.partitions)
+                .filter_map(|p| {
+                    p.drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                        .map(|c| c.to_ascii_uppercase())
+                })
+                .collect();
+            let (script, [esp_l, os_l, winre_l]) =
+                generate_gpt_diskpart_script_for_disk_with_letters(&plan, &disk, &used_letters)?;
+            validate_windows_deploy_script_against_plan(
+                &script,
+                &plan,
+                [esp_l, os_l, winre_l],
+                disk.is_removable,
+            )?;
+
+            let hash_prefix = verified_actual_hash
+                .as_deref()
+                .map(|h| &h[..h.len().min(16)])
+                .unwrap_or("");
+            let sha_status_line = match provenance_status {
+                ImageProvenanceStatus::TrustedCatalogMatched => format!(
+                    "TRUSTED CATALOG MATCH ({hash_prefix}…) — matched local trusted-checksums.json"
+                ),
+                ImageProvenanceStatus::UserChecksumMatched => format!(
+                    "MATCHES SUPPLIED CHECKSUM ({hash_prefix}…) — origin NOT verified as Microsoft/trusted catalog"
+                ),
+                ImageProvenanceStatus::UnverifiedOrigin => {
+                    "NOT CHECKED — no expected or trusted catalog checksum matched (integrity/origin unverified)"
+                        .to_string()
+                }
+                ImageProvenanceStatus::Mismatch => {
+                    return Err(PortableOsError::SafetyViolation(
+                        "Source image provenance check reported mismatch".to_string(),
+                    ));
+                }
+            };
+            let details = format!(
+                "Xivig PortableOS Privileged Worker\n\nERASE ALL DATA on:\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n• Source: {}\n• SHA-256: {sha_status_line}\n• Edition: {}\n• Temp Drive Letters: ESP={esp_l}:, OS={os_l}:, WinRE={winre_l}:\n\nProceed with real disk write?",
+                disk.fingerprint.disk_number,
+                disk.fingerprint.model,
+                disk.fingerprint.serial.as_deref().unwrap_or("N/A"),
+                disk.fingerprint.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                source_image_path,
+                plan.edition_name
+            );
+            confirm_elevated_destructive_op("Confirm Real Windows Deployment", &details)?;
+
+            let mut runner = RealWindowsCommandRunner::new(&plan.plan_id, &script)?;
+            let report = execute_windows_deployment_real_streaming(
+                &storage,
+                &plan,
+                &req.approval_token,
+                &typed_confirmation,
+                verified_image.format,
+                &source_image_path,
+                compact_os,
+                scratch_dir.as_deref(),
+                None,
+                &mut runner,
+                |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
+            )?;
+            serde_json::to_string(&report)
+                .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
+        }
+        #[cfg(feature = "experimental-destructive-tools")]
+        WorkerOperation::CloneMigrate {
+            source_fingerprint,
+            target_fingerprint,
+            mode,
+            typed_confirmation,
+        } => {
+            let source = storage.revalidate_identity(&source_fingerprint)?;
+            let target = storage.revalidate_identity(&target_fingerprint)?;
+            let plan = build_clone_migration_plan(&source, &target, mode)?;
+            let canonical = serde_json::to_string(&plan)
+                .map_err(|e| PortableOsError::ParseError(format!("canonical clone json: {e}")))?;
+            let actual_digest = compute_canonical_plan_digest(
+                "clone-migrate",
+                &plan.plan_id,
+                &target.fingerprint,
+                &plan.confirmation_phrase,
+                &canonical,
+            );
+            verify_digest(&req.expected_plan_digest, &actual_digest)?;
+            validate_diskpart_script(&plan.diskpart_script, Some(target.fingerprint.disk_number))?;
+
+            let details = format!(
+                "Xivig PortableOS Privileged Worker\n\nERASE ALL DATA on target:\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n• Operation: {:?}\n\nProceed with real clone/migration?",
+                target.fingerprint.disk_number,
+                target.fingerprint.model,
+                target.fingerprint.serial.as_deref().unwrap_or("N/A"),
+                target.fingerprint.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                mode
+            );
+            confirm_elevated_destructive_op("Confirm Real Clone / Migration", &details)?;
+
+            let mut runner = RealWindowsCommandRunner::new(&plan.plan_id, &plan.diskpart_script)?;
+            let report = execute_clone_migration_real_streaming(
+                &storage,
+                &plan,
+                &req.approval_token,
+                &typed_confirmation,
+                &mut runner,
+                |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
+            )?;
+            serde_json::to_string(&report)
+                .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
+        }
+        #[cfg(feature = "experimental-destructive-tools")]
+        WorkerOperation::PartitionOp {
+            target_fingerprint,
+            action,
+            typed_confirmation,
+        } => {
+            let disk = storage.revalidate_identity(&target_fingerprint)?;
+
+            // CRITICAL-02 (v1.0 support matrix): Conservative multi-signal media check
+            // (bus type + removable flag + media type + flash/card-reader model signatures).
+            check_v1_target_media_policy(&disk)?;
+            let plan = build_partition_operation_plan(&disk, &action)?;
+            let canonical = serde_json::to_string(&plan).map_err(|e| {
+                PortableOsError::ParseError(format!("canonical partition json: {e}"))
+            })?;
+            let actual_digest = compute_canonical_plan_digest(
+                "partition-op",
+                &plan.plan_id,
+                &disk.fingerprint,
+                &plan.confirmation_phrase,
+                &canonical,
+            );
+            verify_digest(&req.expected_plan_digest, &actual_digest)?;
+            validate_diskpart_script(&plan.diskpart_script, Some(disk.fingerprint.disk_number))?;
+
+            let details = format!(
+                "Xivig PortableOS Privileged Worker\n\n{}\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n\nProceed with real partition change?",
+                plan.summary,
+                disk.fingerprint.disk_number,
+                disk.fingerprint.model,
+                disk.fingerprint.serial.as_deref().unwrap_or("N/A"),
+                disk.fingerprint.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            confirm_elevated_destructive_op("Confirm Real Partition Operation", &details)?;
+
+            let report = execute_partition_operation_streaming(
+                &storage,
+                &plan,
+                false,
+                Some(&req.approval_token),
+                &typed_confirmation,
+                None,
+                |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
+            )?;
+            serde_json::to_string(&report)
+                .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
+        }
+    }
+}
+
+const MAX_PIPE_REQUEST_BYTES: usize = 1_048_576;
+
+fn open_and_read_key_and_request(
+    request_id: &str,
+    pipe_name: &str,
+) -> Result<(File, [u8; 32], String), PortableOsError> {
+    let expected = format!("xivig-key-{request_id}");
+    if pipe_name != expected {
+        return Err(PortableOsError::SafetyViolation(
+            "Rejected unexpected worker key pipe name".to_string(),
+        ));
+    }
+    let pipe_path = format!(r"\\.\pipe\{pipe_name}");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe_path)
+        .map_err(|e| {
+            PortableOsError::SafetyViolation(format!(
+                "Failed to connect to protected IPC pipe `{pipe_path}`: {e}"
+            ))
+        })?;
+    let mut key = [0u8; 32];
+    file.read_exact(&mut key).map_err(|e| {
+        PortableOsError::SafetyViolation(format!("Failed to read 32-byte key from pipe: {e}"))
+    })?;
+    let mut len_buf = [0u8; 4];
+    file.read_exact(&mut len_buf).map_err(|e| {
+        PortableOsError::SafetyViolation(format!("Failed to read request length from pipe: {e}"))
+    })?;
+    let req_len = u32::from_le_bytes(len_buf) as usize;
+    if req_len == 0 || req_len > MAX_PIPE_REQUEST_BYTES {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Invalid pipe request length: {req_len}"
+        )));
+    }
+    let mut req_bytes = vec![0u8; req_len];
+    file.read_exact(&mut req_bytes).map_err(|e| {
+        PortableOsError::SafetyViolation(format!("Failed to read request JSON from pipe: {e}"))
+    })?;
+    let raw = String::from_utf8(req_bytes).map_err(|e| {
+        PortableOsError::ParseError(format!("Worker pipe request is not valid UTF-8: {e}"))
+    })?;
+    Ok((file, key, raw))
+}
+
+fn main() {
+    if let Err(e) = ensure_elevated() {
+        eprintln!("{e}");
+        std::process::exit(5);
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 5 || args[1] != "--request-id" || args[3] != "--key-pipe" {
+        eprintln!("Usage: portableos-worker.exe --request-id <alnum-id> --key-pipe xivig-key-<id>");
+        std::process::exit(2);
+    }
+
+    let request_id = match validate_request_id(&args[2]) {
+        Ok(id) => id.to_string(),
+        Err(e) => {
+            eprintln!("Rejected request id: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let (mut pipe, key, raw) = match open_and_read_key_and_request(&request_id, &args[4]) {
+        Ok(triple) => triple,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(3);
+        }
+    };
+
+    let req: WorkerJobRequest = match serde_json::from_str(&raw) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Invalid worker request JSON: {e}");
+            std::process::exit(4);
+        }
+    };
+
+    if req.request_id != request_id {
+        eprintln!("Request ID mismatch inside payload");
+        std::process::exit(4);
+    }
+
+    let canonical_body = match serde_json::to_string(&(&req.approval_token, &req.operation)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to canonicalize worker request body: {e}");
+            std::process::exit(4);
+        }
+    };
+    let actual_body_digest = sha256_str(&canonical_body);
+
+    let expected_plan_digest = req.expected_plan_digest.clone();
+    if let Err(err) = req.auth_envelope.verify(
+        &key,
+        &request_id,
+        req.operation.kind_name(),
+        &expected_plan_digest,
+        &actual_body_digest,
+        now_unix_secs(),
+    ) {
+        send_pipe_frame(
+            &mut pipe,
+            &WorkerPipeMessage::Result(build_signed_result(
+                &key,
+                request_id,
+                &expected_plan_digest,
+                false,
+                None,
+                Some(err.to_string()),
+            )),
+        );
+        std::process::exit(4);
+    }
+
+    match run_request(req, &mut pipe, &key, &request_id, &expected_plan_digest) {
+        Ok(output_json) => {
+            send_pipe_frame(
+                &mut pipe,
+                &WorkerPipeMessage::Result(build_signed_result(
+                    &key,
+                    request_id,
+                    &expected_plan_digest,
+                    true,
+                    Some(output_json),
+                    None,
+                )),
+            );
+        }
+        Err(err) => {
+            send_pipe_frame(
+                &mut pipe,
+                &WorkerPipeMessage::Result(build_signed_result(
+                    &key,
+                    request_id,
+                    &expected_plan_digest,
+                    false,
+                    None,
+                    Some(err.to_string()),
+                )),
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portableos_models::{
+        BusType, DiskFingerprint, DiskInfo, HealthStatus, MediaType, PartitionStyle,
+    };
+
+    fn disk(bus: BusType, media: MediaType, removable: bool, model: &str) -> DiskInfo {
+        DiskInfo {
+            fingerprint: DiskFingerprint {
+                disk_number: 6,
+                device_id: r"\\.\PHYSICALDRIVE6".to_string(),
+                model: model.to_string(),
+                serial: Some("SER123".to_string()),
+                capacity_bytes: 512 * 1024 * 1024 * 1024,
+                bus_type: bus,
+                unique_id: "uid-6".to_string(),
+            },
+            media_type: media,
+            health_status: HealthStatus::Healthy,
+            temp_celsius: None,
+            wear_percent: None,
+            partition_style: PartitionStyle::Gpt,
+            is_system_disk: false,
+            is_boot_disk: false,
+            is_external: bus == BusType::Usb,
+            is_removable: removable,
+            is_read_only: false,
+            partitions: vec![],
+        }
+    }
+
+    #[test]
+    fn conservative_media_policy_blocks_flash_and_allows_hdd_ssd() {
+        assert!(check_v1_target_media_policy(&disk(
+            BusType::Usb,
+            MediaType::Unknown,
+            true,
+            "SanDisk"
+        ))
+        .is_err());
+        // Flash drive masquerading as fixed disk (is_removable = false)
+        assert!(check_v1_target_media_policy(&disk(
+            BusType::Usb,
+            MediaType::Ssd,
+            false,
+            "USB DISK 2.0"
+        ))
+        .is_err());
+        assert!(check_v1_target_media_policy(&disk(
+            BusType::Usb,
+            MediaType::Unknown,
+            false,
+            "Generic Bridge"
+        ))
+        .is_err());
+        // Realistic USBSTOR flash drive (fixed-reporting) must be rejected.
+        let mut usbstor_flash = disk(BusType::Usb, MediaType::Ssd, false, "SanDisk Ultra Fit");
+        usbstor_flash.fingerprint.unique_id =
+            r"USBSTOR\DISK&VEN_SANDISK&PROD_ULTRA_FIT\1234".to_string();
+        assert!(check_v1_target_media_policy(&usbstor_flash).is_err());
+
+        // Realistic USBSTOR external SSD with valid serial + SSD media must be accepted.
+        let mut usbstor_ssd = disk(
+            BusType::Usb,
+            MediaType::Ssd,
+            false,
+            "Samsung PSSD T7 Shield",
+        );
+        usbstor_ssd.fingerprint.unique_id =
+            r"USBSTOR\DISK&VEN_SAMSUNG&PROD_PSSD_T7_SHIELD\S6P0NS0T12345".to_string();
+        usbstor_ssd.fingerprint.serial = Some("S6P0NS0T12345".to_string());
+        assert!(check_v1_target_media_policy(&usbstor_ssd).is_ok());
+
+        // USBSTOR without a valid serial fails closed as ambiguous.
+        let mut usbstor_no_serial = disk(BusType::Usb, MediaType::Hdd, false, "WD Elements 2621");
+        usbstor_no_serial.fingerprint.unique_id =
+            r"USBSTOR\DISK&VEN_WD&PROD_ELEMENTS_2621\0000".to_string();
+        usbstor_no_serial.fingerprint.serial = Some("000000000000".to_string());
+        assert!(check_v1_target_media_policy(&usbstor_no_serial).is_err());
+
+        // Legitimate HDD/SSD destinations allowed
+        assert!(check_v1_target_media_policy(&disk(
+            BusType::Usb,
+            MediaType::Ssd,
+            false,
+            "Samsung T7 Shield"
+        ))
+        .is_ok());
+        assert!(check_v1_target_media_policy(&disk(
+            BusType::Usb,
+            MediaType::Hdd,
+            false,
+            "WD Elements"
+        ))
+        .is_ok());
+        assert!(check_v1_target_media_policy(&disk(
+            BusType::Nvme,
+            MediaType::Ssd,
+            false,
+            "Samsung 990 Pro"
+        ))
+        .is_ok());
+    }
+}

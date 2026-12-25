@@ -1,0 +1,12 @@
+[package]
+name = "image-inspector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+portableos-models = { path = "../../../crates/portableos-models" }
+portableos-errors = { path = "../../../crates/portableos-errors" }

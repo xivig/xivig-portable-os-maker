@@ -1,0 +1,15 @@
+[package]
+name = "portableos-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+portableos-core = { path = "../portableos-core" }
+portableos-models = { path = "../portableos-models" }
+portableos-errors = { path = "../portableos-errors" }
+portableos-storage = { path = "../portableos-storage" }
+serde.workspace = true

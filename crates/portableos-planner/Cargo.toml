@@ -1,0 +1,16 @@
+[package]
+name = "portableos-planner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+portableos-models = { path = "../portableos-models" }
+portableos-errors = { path = "../portableos-errors" }
+
+[dev-dependencies]
+portableos-iso = { path = "../portableos-iso" }
+portableos-storage = { path = "../portableos-storage" }

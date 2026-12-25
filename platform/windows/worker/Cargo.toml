@@ -1,0 +1,28 @@
+[package]
+name = "portableos-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+experimental-destructive-tools = []
+
+[[bin]]
+name = "portableos-worker"
+path = "src/main.rs"
+
+[dependencies]
+portableos-core = { path = "../../../crates/portableos-core" }
+portableos-errors = { path = "../../../crates/portableos-errors" }
+portableos-models = { path = "../../../crates/portableos-models" }
+portableos-planner = { path = "../../../crates/portableos-planner" }
+portableos-security = { path = "../../../crates/portableos-security" }
+portableos-storage = { path = "../../../crates/portableos-storage" }
+portableos-win-storage = { path = "../storage" }
+windows-engine = { path = "../../../engines/windows/windows-engine" }
+serde.workspace = true
+serde_json.workspace = true

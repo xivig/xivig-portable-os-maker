@@ -1,0 +1,1173 @@
+use crate::events::{map_overall_percent, DeploymentProgressEvent, PROGRESS_EVENT};
+use crate::worker_client::{
+    inspect_worker_diagnostics, run_elevated_worker, WorkerDiagnostics, WorkerOperationPayload,
+};
+use linux_engine::{run_linux_deployment_dry_run, LinuxDistro};
+use portableos_database::{
+    append_job_record, load_job_records, verify_audit_chain, AuditChainStatus, JobHistoryRecord,
+};
+use portableos_errors::PortableOsError;
+use portableos_executor::DryRunExecutionReport;
+use portableos_iso::simulated_images;
+use portableos_models::{
+    AppInfo, BackendMode, BusType, DeploymentPlan, DiskFingerprint, DiskInfo, ImageFormat,
+    ImageMetadata, InstallMethod,
+};
+use portableos_planner::build_deployment_plan;
+use portableos_recovery::{
+    diagnose_interruption, load_latest_checkpoints, record_checkpoint, DeploymentCheckpoint,
+    DeploymentStage, RecoveryDiagnosis,
+};
+use portableos_security::{ApprovalStore, IssuedApproval};
+use portableos_storage::StorageProvider;
+use portableos_win_storage::{
+    compute_file_sha256, dismount_local_image, inspect_local_image, pick_local_image_file,
+    sample_system_telemetry, verify_sha256_match, SystemTelemetry, WindowsReadOnlyStorageBackend,
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::Instant;
+use tauri::Emitter;
+#[cfg(feature = "experimental-destructive-tools")]
+use windows_engine::execute_partition_operation_streaming;
+use windows_engine::{
+    build_clone_migration_plan, build_partition_operation_plan, run_windows_deployment_dry_run,
+    ActiveJobCancel, CloneMigrationPlan, CloneMode, PartitionAction, PartitionOperationPlan,
+};
+#[cfg(feature = "experimental-destructive-tools")]
+use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport, PartitionOperationResult};
+
+fn ensure_not_simulated_image(meta: &ImageMetadata) -> Result<(), PortableOsError> {
+    if meta.id.starts_with("img-")
+        || meta.sha256.eq_ignore_ascii_case("simulated")
+        || meta.display_name.to_ascii_lowercase().contains("simulated")
+    {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Simulated fixture image `{}` cannot be used for real destructive deployment. Inspect a real local ISO/WIM/ESD/SWM first.",
+            meta.id
+        )));
+    }
+    Ok(())
+}
+
+fn audit_log_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("XivigPortableOS").join("jobs.jsonl")
+}
+
+fn checkpoints_log_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("XivigPortableOS").join("checkpoints.jsonl")
+}
+
+fn image_catalog_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("XivigPortableOS").join("images.json")
+}
+
+fn load_local_image_catalog() -> Vec<ImageMetadata> {
+    let path = image_catalog_path();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<ImageMetadata>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_local_image_to_catalog(meta: &ImageMetadata) {
+    let path = image_catalog_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut items = load_local_image_catalog();
+    items.retain(|existing| existing.id != meta.id);
+    items.insert(0, meta.clone());
+    items.truncate(24);
+    if let Ok(json) = serde_json::to_string_pretty(&items) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+fn persist_checkpoint(
+    job_id: &str,
+    plan_id: &str,
+    fp: &DiskFingerprint,
+    stage: DeploymentStage,
+    error_summary: Option<String>,
+) {
+    let cp = DeploymentCheckpoint {
+        job_id: job_id.to_string(),
+        plan_id: plan_id.to_string(),
+        target_fingerprint: fp.clone(),
+        last_stage: stage,
+        disk_may_be_modified: !matches!(
+            stage,
+            DeploymentStage::IdentityRevalidated | DeploymentStage::VerifiedComplete
+        ),
+        error_summary,
+        timestamp_utc: sample_timestamp_utc(),
+    };
+    if let Err(err) = record_checkpoint(&checkpoints_log_path(), &cp) {
+        tracing::error!(job_id, error = %err, "Failed to persist durable deployment checkpoint");
+    }
+}
+
+fn stage_from_progress(stage: &str) -> Option<DeploymentStage> {
+    match stage {
+        "partition-layout" => Some(DeploymentStage::PartitionsFormatted),
+        "apply-image" => Some(DeploymentStage::ImageApplied),
+        "configure-bootloader" => Some(DeploymentStage::BootloaderConfigured),
+        "configure-recovery" => Some(DeploymentStage::RecoveryConfigured),
+        _ => None,
+    }
+}
+
+fn fast_scratch_dir() -> Option<String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("XivigPortableOS").join("scratch");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        Some(dir.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
+fn log_audit_record(rec: &JobHistoryRecord) {
+    if let Err(err) = append_job_record(&audit_log_path(), rec) {
+        tracing::error!(job_id = %rec.job_id, error = %err, "Failed to persist tamper-evident audit record");
+    }
+}
+
+fn canonical_json<T: Serialize>(value: &T) -> Result<String, PortableOsError> {
+    serde_json::to_string(value)
+        .map_err(|e| PortableOsError::ParseError(format!("canonical plan json failed: {e}")))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalImageInspection {
+    pub metadata: ImageMetadata,
+    pub source_image_path: String,
+    pub mounted_iso_path: Option<String>,
+}
+
+/// Strictly structured approval request — caller NEVER supplies `expected_phrase` or `plan_id`!
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ApprovalPlanRequest {
+    WindowsDeploy {
+        local_image: ImageMetadata,
+        edition_index: u32,
+        device_id: String,
+        install_method: InstallMethod,
+    },
+    CloneMigrate {
+        source_device_id: String,
+        target_device_id: String,
+        mode: CloneMode,
+    },
+    PartitionOp {
+        device_id: String,
+        action: PartitionAction,
+    },
+}
+
+#[tauri::command]
+pub fn get_app_info() -> AppInfo {
+    tracing::debug!("IPC call: get_app_info");
+    AppInfo::current(BackendMode::WindowsNative, true)
+}
+
+#[tauri::command]
+pub fn is_experimental_tools_enabled() -> bool {
+    cfg!(feature = "experimental-destructive-tools")
+}
+
+#[tauri::command]
+pub async fn get_worker_diagnostics(
+    app: tauri::AppHandle,
+) -> Result<WorkerDiagnostics, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || inspect_worker_diagnostics(&app))
+        .await
+        .map_err(|err| PortableOsError::StorageReadError(format!("worker diag task failed: {err}")))
+}
+
+#[tauri::command]
+pub async fn get_system_telemetry() -> Result<SystemTelemetry, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(sample_system_telemetry)
+        .await
+        .map_err(|err| PortableOsError::StorageReadError(format!("telemetry task failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn list_disks() -> Result<Vec<DiskInfo>, PortableOsError> {
+    tracing::debug!("IPC call: list_disks (real read-only Windows backend)");
+    tauri::async_runtime::spawn_blocking(|| WindowsReadOnlyStorageBackend.list_disks())
+        .await
+        .map_err(|err| PortableOsError::StorageReadError(format!("disk scan task failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn inspect_disk(device_id: String) -> Result<DiskInfo, PortableOsError> {
+    tracing::debug!(%device_id, "IPC call: inspect_disk (real read-only Windows backend)");
+    tauri::async_runtime::spawn_blocking(move || {
+        WindowsReadOnlyStorageBackend.inspect_disk(&device_id)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("disk inspect task failed: {err}")))?
+}
+
+#[tauri::command]
+pub fn list_images() -> Result<Vec<ImageMetadata>, PortableOsError> {
+    tracing::debug!("IPC call: list_images (persisted local images only in production)");
+    #[cfg(feature = "demo-fixtures")]
+    {
+        let mut catalog = load_local_image_catalog();
+        catalog.extend(simulated_images());
+        return Ok(catalog);
+    }
+    #[cfg(not(feature = "demo-fixtures"))]
+    {
+        Ok(load_local_image_catalog())
+    }
+}
+
+#[tauri::command]
+pub async fn pick_iso_file() -> Result<Option<String>, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(pick_local_image_file)
+        .await
+        .map_err(|err| {
+            PortableOsError::StorageReadError(format!("file picker task failed: {err}"))
+        })?
+}
+
+#[tauri::command]
+pub async fn inspect_iso_file(path: String) -> Result<LocalImageInspection, PortableOsError> {
+    let original = path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (metadata, source_image_path) = inspect_local_image(&path)?;
+        save_local_image_to_catalog(&metadata);
+        let mounted_iso_path = if original.to_ascii_lowercase().ends_with(".iso") {
+            Some(original)
+        } else {
+            None
+        };
+        Ok(LocalImageInspection {
+            metadata,
+            source_image_path,
+            mounted_iso_path,
+        })
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("image inspect task failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn compute_image_sha256(path: String) -> Result<String, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || compute_file_sha256(&path))
+        .await
+        .map_err(|err| PortableOsError::StorageReadError(format!("sha256 task failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn dismount_iso(path: String) -> Result<(), PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || dismount_local_image(&path))
+        .await
+        .map_err(|err| PortableOsError::StorageReadError(format!("dismount task failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn generate_deployment_plan(
+    image_id: String,
+    edition_index: u32,
+    device_id: String,
+    install_method: InstallMethod,
+) -> Result<DeploymentPlan, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(feature = "demo-fixtures")]
+        let image = load_local_image_catalog()
+            .into_iter()
+            .chain(simulated_images())
+            .find(|img| img.id == image_id)
+            .ok_or_else(|| PortableOsError::InvalidInput(format!("Image not found: {image_id}")))?;
+        #[cfg(not(feature = "demo-fixtures"))]
+        let image = load_local_image_catalog()
+            .into_iter()
+            .find(|img| img.id == image_id)
+            .ok_or_else(|| PortableOsError::InvalidInput(format!("Image not found: {image_id}")))?;
+        let disk = WindowsReadOnlyStorageBackend.inspect_disk(&device_id)?;
+        build_deployment_plan(&image, edition_index, &disk, install_method)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("planner task failed: {err}")))?
+}
+
+/// Independently reconstructs the requested plan on the backend, derives the expected
+/// confirmation phrase & canonical full-plan SHA-256 digest, and issues a single-use approval.
+#[tauri::command]
+pub async fn issue_destructive_approval(
+    approvals: tauri::State<'_, ApprovalStore>,
+    plan_request: ApprovalPlanRequest,
+    typed_confirmation: String,
+    external_caveat_ack: bool,
+) -> Result<IssuedApproval, PortableOsError> {
+    let store = approvals.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = WindowsReadOnlyStorageBackend;
+        match plan_request {
+            ApprovalPlanRequest::WindowsDeploy {
+                local_image,
+                edition_index,
+                device_id,
+                install_method,
+            } => {
+                ensure_not_simulated_image(&local_image)?;
+                let disk = storage.inspect_disk(&device_id)?;
+                if !disk.is_selectable_target() {
+                    return Err(PortableOsError::SafetyViolation(
+                        "Target disk is protected or read-only".to_string(),
+                    ));
+                }
+                let plan =
+                    build_deployment_plan(&local_image, edition_index, &disk, install_method)?;
+                let expected = format!("ERASE DISK {}", disk.fingerprint.disk_number);
+                let json = canonical_json(&plan)?;
+                store.issue(
+                    "windows-deploy",
+                    &plan.plan_id,
+                    &plan.target_fingerprint,
+                    &expected,
+                    &typed_confirmation,
+                    &json,
+                    plan.requires_external_caveat_ack,
+                    external_caveat_ack,
+                )
+            }
+            ApprovalPlanRequest::CloneMigrate {
+                source_device_id,
+                target_device_id,
+                mode,
+            } => {
+                let source = storage.inspect_disk(&source_device_id)?;
+                let target = storage.inspect_disk(&target_device_id)?;
+                let plan = build_clone_migration_plan(&source, &target, mode)?;
+                let json = canonical_json(&plan)?;
+                store.issue(
+                    "clone-migrate",
+                    &plan.plan_id,
+                    &plan.target_fingerprint,
+                    &plan.confirmation_phrase,
+                    &typed_confirmation,
+                    &json,
+                    plan.requires_external_caveat_ack,
+                    external_caveat_ack,
+                )
+            }
+            ApprovalPlanRequest::PartitionOp { device_id, action } => {
+                let disk = storage.inspect_disk(&device_id)?;
+                let plan = build_partition_operation_plan(&disk, &action)?;
+                let json = canonical_json(&plan)?;
+                store.issue(
+                    "partition-op",
+                    &plan.plan_id,
+                    &plan.target_fingerprint,
+                    &plan.confirmation_phrase,
+                    &typed_confirmation,
+                    &json,
+                    false,
+                    true,
+                )
+            }
+        }
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("approval task failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn run_windows_dry_run(
+    image_id: String,
+    edition_index: u32,
+    device_id: String,
+    install_method: InstallMethod,
+    local_image: Option<ImageMetadata>,
+    source_image_path: Option<String>,
+) -> Result<DryRunExecutionReport, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = WindowsReadOnlyStorageBackend;
+        let image = match local_image {
+            Some(img) => img,
+            None => simulated_images()
+                .into_iter()
+                .find(|img| img.id == image_id)
+                .ok_or_else(|| {
+                    PortableOsError::InvalidInput(format!("Image not found: {image_id}"))
+                })?,
+        };
+        let disk = storage.inspect_disk(&device_id)?;
+        let plan = build_deployment_plan(&image, edition_index, &disk, install_method)?;
+
+        let src = source_image_path.unwrap_or_else(|| {
+            match image.format {
+                ImageFormat::Wim => r"M:\sources\install.wim",
+                ImageFormat::Esd => r"M:\sources\install.esd",
+                ImageFormat::Swm => r"M:\sources\install.swm",
+                ImageFormat::Iso => r"M:\sources\install.wim",
+            }
+            .to_string()
+        });
+
+        let report = run_windows_deployment_dry_run(&storage, &plan, image.format, &src)?;
+        let rec = JobHistoryRecord::from_fingerprint(
+            &format!("job-win-{}", plan.plan_id),
+            &plan.plan_id,
+            &plan.target_fingerprint,
+            &plan.edition_name,
+            "completed",
+            true,
+            &sample_timestamp_utc(),
+            "Windows dry-run validated against live disk identity; zero bytes written.",
+        );
+        log_audit_record(&rec);
+        Ok(report)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("dry-run task failed: {err}")))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_windows_real(
+    app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, ActiveJobCancel>,
+    approvals: tauri::State<'_, ApprovalStore>,
+    local_image: ImageMetadata,
+    source_image_path: String,
+    expected_sha256: Option<String>,
+    mounted_iso_path: Option<String>,
+    edition_index: u32,
+    device_id: String,
+    install_method: InstallMethod,
+    typed_confirmation: String,
+    approval_id: String,
+    compact_os: Option<bool>,
+) -> Result<DryRunExecutionReport, PortableOsError> {
+    let cancel = cancel_state.inner().clone();
+    let store = approvals.inner().clone();
+    cancel.reset();
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_not_simulated_image(&local_image)?;
+        let started = Instant::now();
+        let storage = WindowsReadOnlyStorageBackend;
+
+        // Acceptance Criterion #9: Re-hash source image immediately before any write if supplied.
+        if let Some(ref exp_hash) = expected_sha256 {
+            let trimmed = exp_hash.trim();
+            if !trimmed.is_empty() {
+                let actual_hash = compute_file_sha256(&source_image_path)?;
+                verify_sha256_match(trimmed, &actual_hash)?;
+            }
+        }
+
+        let disk = storage.inspect_disk(&device_id)?;
+        let plan = build_deployment_plan(&local_image, edition_index, &disk, install_method)?;
+        let expected_phrase = format!("ERASE DISK {}", plan.target_fingerprint.disk_number);
+        let plan_json = canonical_json(&plan)?;
+        let (approval, plan_digest) = store.consume(
+            &approval_id,
+            "windows-deploy",
+            &plan.plan_id,
+            &plan.target_fingerprint,
+            &expected_phrase,
+            &plan_json,
+        )?;
+
+        let job_id = format!("job-real-{}", plan.plan_id);
+        let use_compact = compact_os.unwrap_or(disk.is_removable);
+        let scratch = fast_scratch_dir();
+        let mut last_percent = 1.0_f32;
+        let mut last_stage = DeploymentStage::IdentityRevalidated;
+        persist_checkpoint(
+            &job_id,
+            &plan.plan_id,
+            &plan.target_fingerprint,
+            last_stage,
+            None,
+        );
+        let _ = &cancel;
+
+        // CRITICAL-02: Every real disk write executes STRICTLY through the scoped
+        // privileged worker binary (`portableos-worker.exe`) — never directly in-process.
+        let result = run_elevated_worker(
+            Some(&app),
+            "win-deploy",
+            &approval,
+            &plan_digest,
+            WorkerOperationPayload::WindowsDeploy {
+                target_fingerprint: disk.fingerprint.clone(),
+                image_metadata: local_image,
+                edition_index,
+                source_image_path,
+                expected_sha256,
+                install_method,
+                compact_os: use_compact,
+                scratch_dir: scratch,
+                typed_confirmation,
+            },
+            |u| {
+                if u.stage_percent == Some(100.0) {
+                    if let Some(st) = stage_from_progress(&u.stage) {
+                        last_stage = st;
+                        persist_checkpoint(
+                            &job_id,
+                            &plan.plan_id,
+                            &plan.target_fingerprint,
+                            st,
+                            None,
+                        );
+                    }
+                }
+                let (mapped, label) = map_overall_percent(&u.stage, u.stage_percent);
+                last_percent = last_percent.max(mapped);
+                let _ = app.emit(
+                    PROGRESS_EVENT,
+                    DeploymentProgressEvent {
+                        job_id: job_id.clone(),
+                        stage: u.stage,
+                        stage_label: label.to_string(),
+                        percent: last_percent.clamp(0.0, 99.0),
+                        active_program: u.program,
+                        message: u.message,
+                        elapsed_seconds: started.elapsed().as_secs(),
+                        done: false,
+                        error: None,
+                    },
+                );
+            },
+        )
+        .and_then(|json| {
+            serde_json::from_str::<DryRunExecutionReport>(&json).map_err(|e| {
+                PortableOsError::ParseError(format!("invalid worker report JSON: {e}"))
+            })
+        });
+
+        // HIGH-03: Always dismount managed ISO after completion, cancellation, or failure.
+        if let Some(iso_path) = mounted_iso_path.as_deref() {
+            if let Err(err) = dismount_local_image(iso_path) {
+                tracing::warn!(%iso_path, error = %err, "Failed to dismount ISO after deploy");
+            }
+        }
+
+        let (status, summary) = match &result {
+            Ok(_) => {
+                persist_checkpoint(
+                    &job_id,
+                    &plan.plan_id,
+                    &plan.target_fingerprint,
+                    DeploymentStage::VerifiedComplete,
+                    None,
+                );
+                let _ = app.emit(
+                    PROGRESS_EVENT,
+                    DeploymentProgressEvent {
+                        job_id: job_id.clone(),
+                        stage: "complete".to_string(),
+                        stage_label: "Completed".to_string(),
+                        percent: 100.0,
+                        active_program: "verifier".to_string(),
+                        message: "Windows deployment completed successfully!".to_string(),
+                        elapsed_seconds: started.elapsed().as_secs(),
+                        done: true,
+                        error: None,
+                    },
+                );
+                (
+                    "completed",
+                    "REAL Windows deployment executed successfully.".to_string(),
+                )
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                persist_checkpoint(
+                    &job_id,
+                    &plan.plan_id,
+                    &plan.target_fingerprint,
+                    last_stage,
+                    Some(msg.clone()),
+                );
+                let _ = app.emit(
+                    PROGRESS_EVENT,
+                    DeploymentProgressEvent {
+                        job_id: job_id.clone(),
+                        stage: "failed".to_string(),
+                        stage_label: "Failed".to_string(),
+                        percent: last_percent,
+                        active_program: "error".to_string(),
+                        message: msg.clone(),
+                        elapsed_seconds: started.elapsed().as_secs(),
+                        done: true,
+                        error: Some(msg.clone()),
+                    },
+                );
+                ("recovery-required", msg)
+            }
+        };
+        let rec = JobHistoryRecord::from_fingerprint(
+            &job_id,
+            &plan.plan_id,
+            &plan.target_fingerprint,
+            &plan.edition_name,
+            status,
+            false,
+            &sample_timestamp_utc(),
+            &summary,
+        );
+        log_audit_record(&rec);
+        result
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("real deploy task failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn run_linux_dry_run(
+    image_id: String,
+    edition_index: u32,
+    device_id: String,
+    install_method: InstallMethod,
+) -> Result<DryRunExecutionReport, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = WindowsReadOnlyStorageBackend;
+        #[cfg(feature = "demo-fixtures")]
+        let candidates = load_local_image_catalog()
+            .into_iter()
+            .chain(simulated_images())
+            .collect::<Vec<_>>();
+        #[cfg(not(feature = "demo-fixtures"))]
+        let candidates = load_local_image_catalog();
+        let image = candidates
+            .into_iter()
+            .find(|img| img.id == image_id)
+            .ok_or_else(|| PortableOsError::InvalidInput(format!("Image not found: {image_id}")))?;
+        let disk = storage.inspect_disk(&device_id)?;
+        let plan = build_deployment_plan(&image, edition_index, &disk, install_method)?;
+        let distro = if image.id.contains("debian") {
+            LinuxDistro::Debian
+        } else if image.id.contains("fedora") {
+            LinuxDistro::Fedora
+        } else {
+            LinuxDistro::Ubuntu
+        };
+        let report = run_linux_deployment_dry_run(&storage, &plan, distro)?;
+        let rec = JobHistoryRecord::from_fingerprint(
+            &format!("job-lin-{}", plan.plan_id),
+            &plan.plan_id,
+            &plan.target_fingerprint,
+            &plan.edition_name,
+            "completed",
+            true,
+            &sample_timestamp_utc(),
+            "Linux dry-run validated against live disk identity; zero bytes written.",
+        );
+        log_audit_record(&rec);
+        Ok(report)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("dry-run task failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn plan_clone_migration(
+    source_device_id: String,
+    target_device_id: String,
+    mode: CloneMode,
+) -> Result<CloneMigrationPlan, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = WindowsReadOnlyStorageBackend;
+        let source = storage.inspect_disk(&source_device_id)?;
+        let target = storage.inspect_disk(&target_device_id)?;
+        build_clone_migration_plan(&source, &target, mode)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("clone plan task failed: {err}")))?
+}
+
+#[cfg(feature = "experimental-destructive-tools")]
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_clone_migration(
+    app: tauri::AppHandle,
+    approvals: tauri::State<'_, ApprovalStore>,
+    source_device_id: String,
+    target_device_id: String,
+    mode: CloneMode,
+    dry_run: bool,
+    typed_confirmation: String,
+    approval_id: Option<String>,
+) -> Result<CloneExecutionReport, PortableOsError> {
+    let store = approvals.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let storage = WindowsReadOnlyStorageBackend;
+        let source = storage.inspect_disk(&source_device_id)?;
+        let target = storage.inspect_disk(&target_device_id)?;
+        let plan = build_clone_migration_plan(&source, &target, mode)?;
+        let op_label = match mode {
+            CloneMode::DiskClone => "Disk Clone",
+            CloneMode::OsMigration => "OS Migration",
+        };
+        let job_id = format!(
+            "job-{}-{}",
+            if dry_run { "sim" } else { "real" },
+            plan.plan_id
+        );
+
+        let report = if dry_run {
+            let res = run_clone_migration_dry_run(&storage, &plan)?;
+            let _ = app.emit(
+                PROGRESS_EVENT,
+                DeploymentProgressEvent {
+                    job_id: job_id.clone(),
+                    stage: "complete".to_string(),
+                    stage_label: "Dry-Run Completed".to_string(),
+                    percent: 100.0,
+                    active_program: "simulator".to_string(),
+                    message: "Clone/migration dry-run verified — zero bytes written.".to_string(),
+                    elapsed_seconds: started.elapsed().as_secs(),
+                    done: true,
+                    error: None,
+                },
+            );
+            res
+        } else {
+            #[cfg(not(feature = "experimental-destructive-tools"))]
+            {
+                let _ = (&store, &source, &target, &typed_confirmation, &approval_id);
+                return Err(PortableOsError::SafetyViolation(
+                    "Real Clone & Migrate execution is disabled in Xivig PortableOS 1.0 (strict 1.0 scope). Rebuild with `--features experimental-destructive-tools` to enable."
+                        .to_string(),
+                ));
+            }
+            #[cfg(feature = "experimental-destructive-tools")]
+            {
+            let aid = approval_id.as_deref().ok_or_else(|| {
+                PortableOsError::SafetyViolation(
+                    "Backend approval token is required for real clone/migration".to_string(),
+                )
+            })?;
+            let plan_json = canonical_json(&plan)?;
+            let (approval, plan_digest) = store.consume(
+                aid,
+                "clone-migrate",
+                &plan.plan_id,
+                &plan.target_fingerprint,
+                &plan.confirmation_phrase,
+                &plan_json,
+            )?;
+
+            let mut last_percent = 1.0_f32;
+            let res = run_elevated_worker(
+                Some(&app),
+                "clone-migrate",
+                &approval,
+                &plan_digest,
+                WorkerOperationPayload::CloneMigrate {
+                    source_fingerprint: source.fingerprint,
+                    target_fingerprint: target.fingerprint,
+                    mode,
+                    typed_confirmation,
+                },
+                |u| {
+                    let (mapped, label) = map_overall_percent(&u.stage, u.stage_percent);
+                    last_percent = last_percent.max(mapped);
+                    let _ = app.emit(
+                        PROGRESS_EVENT,
+                        DeploymentProgressEvent {
+                            job_id: job_id.clone(),
+                            stage: u.stage,
+                            stage_label: label.to_string(),
+                            percent: last_percent.clamp(0.0, 99.0),
+                            active_program: u.program,
+                            message: u.message,
+                            elapsed_seconds: started.elapsed().as_secs(),
+                            done: false,
+                            error: None,
+                        },
+                    );
+                },
+            )
+            .and_then(|json| {
+                serde_json::from_str::<CloneExecutionReport>(&json).map_err(|e| {
+                    PortableOsError::ParseError(format!("invalid worker clone JSON: {e}"))
+                })
+            });
+
+            match &res {
+                Ok(_) => {
+                    let _ = app.emit(
+                        PROGRESS_EVENT,
+                        DeploymentProgressEvent {
+                            job_id: job_id.clone(),
+                            stage: "complete".to_string(),
+                            stage_label: "Completed".to_string(),
+                            percent: 100.0,
+                            active_program: "verifier".to_string(),
+                            message: "Clone/migration completed successfully!".to_string(),
+                            elapsed_seconds: started.elapsed().as_secs(),
+                            done: true,
+                            error: None,
+                        },
+                    );
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = app.emit(
+                        PROGRESS_EVENT,
+                        DeploymentProgressEvent {
+                            job_id: job_id.clone(),
+                            stage: "failed".to_string(),
+                            stage_label: "Failed".to_string(),
+                            percent: last_percent,
+                            active_program: "error".to_string(),
+                            message: msg.clone(),
+                            elapsed_seconds: started.elapsed().as_secs(),
+                            done: true,
+                            error: Some(msg),
+                        },
+                    );
+                }
+            }
+            res?
+            }
+        };
+
+        let rec = JobHistoryRecord::from_fingerprint(
+            &job_id,
+            &plan.plan_id,
+            &plan.target_fingerprint,
+            op_label,
+            "completed",
+            dry_run,
+            &sample_timestamp_utc(),
+            if dry_run {
+                "Clone/migration dry-run validated; zero bytes written."
+            } else {
+                "REAL clone/migration executed successfully."
+            },
+        );
+        log_audit_record(&rec);
+        Ok(report)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("clone task failed: {err}")))?
+}
+
+#[tauri::command]
+pub fn cancel_active_job(cancel_state: tauri::State<'_, ActiveJobCancel>) {
+    tracing::warn!("IPC call: cancel_active_job");
+    cancel_state.cancel();
+}
+
+#[tauri::command]
+pub async fn plan_partition_action(
+    device_id: String,
+    action: PartitionAction,
+) -> Result<PartitionOperationPlan, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = WindowsReadOnlyStorageBackend;
+        let disk = storage.inspect_disk(&device_id)?;
+        build_partition_operation_plan(&disk, &action)
+    })
+    .await
+    .map_err(|err| {
+        PortableOsError::StorageReadError(format!("partition plan task failed: {err}"))
+    })?
+}
+
+#[cfg(feature = "experimental-destructive-tools")]
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_partition_action(
+    app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, ActiveJobCancel>,
+    approvals: tauri::State<'_, ApprovalStore>,
+    device_id: String,
+    action: PartitionAction,
+    dry_run: bool,
+    typed_confirmation: String,
+    approval_id: Option<String>,
+) -> Result<PartitionOperationResult, PortableOsError> {
+    let cancel = cancel_state.inner().clone();
+    let store = approvals.inner().clone();
+    cancel.reset();
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let storage = WindowsReadOnlyStorageBackend;
+        let disk = storage.inspect_disk(&device_id)?;
+        let plan = build_partition_operation_plan(&disk, &action)?;
+        let job_id = format!(
+            "job-{}-{}",
+            if dry_run { "sim" } else { "part" },
+            plan.plan_id
+        );
+
+        let result = if dry_run {
+            execute_partition_operation_streaming(
+                &storage,
+                &plan,
+                true,
+                None,
+                &typed_confirmation,
+                Some(&cancel),
+                |u| {
+                    let _ = app.emit(
+                        PROGRESS_EVENT,
+                        DeploymentProgressEvent {
+                            job_id: job_id.clone(),
+                            stage: u.stage,
+                            stage_label: "Partition Utility".to_string(),
+                            percent: u.stage_percent.unwrap_or(50.0).clamp(0.0, 99.0),
+                            active_program: u.program,
+                            message: u.message,
+                            elapsed_seconds: started.elapsed().as_secs(),
+                            done: false,
+                            error: None,
+                        },
+                    );
+                },
+            )
+        } else {
+            #[cfg(not(feature = "experimental-destructive-tools"))]
+            {
+                let _ = (&store, &action, &typed_confirmation, &approval_id);
+                return Err(PortableOsError::SafetyViolation(
+                    "Real standalone partition execution is disabled in Xivig PortableOS 1.0 (strict 1.0 scope). Rebuild with `--features experimental-destructive-tools` to enable."
+                        .to_string(),
+                ));
+            }
+            #[cfg(feature = "experimental-destructive-tools")]
+            {
+            let aid = approval_id.as_deref().ok_or_else(|| {
+                PortableOsError::SafetyViolation(
+                    "Backend approval token is required for real partition operations".to_string(),
+                )
+            })?;
+            let plan_json = canonical_json(&plan)?;
+            let (approval, plan_digest) = store.consume(
+                aid,
+                "partition-op",
+                &plan.plan_id,
+                &plan.target_fingerprint,
+                &plan.confirmation_phrase,
+                &plan_json,
+            )?;
+
+            let _ = &cancel;
+            run_elevated_worker(
+                Some(&app),
+                "part-op",
+                &approval,
+                &plan_digest,
+                WorkerOperationPayload::PartitionOp {
+                    target_fingerprint: disk.fingerprint,
+                    action,
+                    typed_confirmation,
+                },
+                |u| {
+                    let _ = app.emit(
+                        PROGRESS_EVENT,
+                        DeploymentProgressEvent {
+                            job_id: job_id.clone(),
+                            stage: u.stage,
+                            stage_label: "Partition Utility".to_string(),
+                            percent: u.stage_percent.unwrap_or(50.0).clamp(0.0, 99.0),
+                            active_program: u.program,
+                            message: u.message,
+                            elapsed_seconds: started.elapsed().as_secs(),
+                            done: false,
+                            error: None,
+                        },
+                    );
+                },
+            )
+            .and_then(|json| {
+                serde_json::from_str::<PartitionOperationResult>(&json).map_err(|e| {
+                    PortableOsError::ParseError(format!("invalid worker partition JSON: {e}"))
+                })
+            })
+            }
+        };
+
+        let (status, summary) = match &result {
+            Ok(r) => {
+                let _ = app.emit(
+                    PROGRESS_EVENT,
+                    DeploymentProgressEvent {
+                        job_id: job_id.clone(),
+                        stage: "complete".to_string(),
+                        stage_label: "Completed".to_string(),
+                        percent: 100.0,
+                        active_program: "diskpart.exe".to_string(),
+                        message: r.summary.clone(),
+                        elapsed_seconds: started.elapsed().as_secs(),
+                        done: true,
+                        error: None,
+                    },
+                );
+                ("completed", r.summary.clone())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = app.emit(
+                    PROGRESS_EVENT,
+                    DeploymentProgressEvent {
+                        job_id: job_id.clone(),
+                        stage: "failed".to_string(),
+                        stage_label: "Failed".to_string(),
+                        percent: 0.0,
+                        active_program: "error".to_string(),
+                        message: msg.clone(),
+                        elapsed_seconds: started.elapsed().as_secs(),
+                        done: true,
+                        error: Some(msg.clone()),
+                    },
+                );
+                ("recovery-required", msg)
+            }
+        };
+
+        let rec = JobHistoryRecord::from_fingerprint(
+            &job_id,
+            &plan.plan_id,
+            &plan.target_fingerprint,
+            "Partition Utility",
+            status,
+            dry_run,
+            &sample_timestamp_utc(),
+            &summary,
+        );
+        log_audit_record(&rec);
+        result
+    })
+    .await
+    .map_err(|err| {
+        PortableOsError::StorageReadError(format!("partition exec task failed: {err}"))
+    })?
+}
+
+/// Surfaces read/parse errors explicitly instead of hiding them behind empty arrays.
+#[tauri::command]
+pub fn get_job_history() -> Result<Vec<JobHistoryRecord>, PortableOsError> {
+    load_job_records(&audit_log_path())
+}
+
+#[tauri::command]
+pub fn get_audit_chain_status() -> Result<AuditChainStatus, PortableOsError> {
+    verify_audit_chain(&audit_log_path())
+}
+
+/// Returns recovery diagnoses preferring durable `checkpoints.jsonl` stage records,
+/// cross-checked read-only against live disk state when the target is attached.
+#[tauri::command]
+pub fn get_recovery_diagnoses() -> Result<Vec<RecoveryDiagnosis>, PortableOsError> {
+    let storage = WindowsReadOnlyStorageBackend;
+    let live_disks = storage.list_disks().unwrap_or_default();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut out = Vec::new();
+
+    for cp in load_latest_checkpoints(&checkpoints_log_path())? {
+        if cp.last_stage == DeploymentStage::VerifiedComplete {
+            seen_ids.insert(cp.job_id);
+            continue;
+        }
+        seen_ids.insert(cp.job_id.clone());
+        let mut diag = diagnose_interruption(&cp);
+        let live_note = match live_disks
+            .iter()
+            .find(|d| d.fingerprint.device_id == cp.target_fingerprint.device_id)
+        {
+            Some(d) => format!(
+                " Live disk check: attached ({:?}, {} partition(s), unique_id match={}).",
+                d.partition_style,
+                d.partitions.len(),
+                !cp.target_fingerprint.unique_id.is_empty()
+                    && d.fingerprint.unique_id == cp.target_fingerprint.unique_id
+            ),
+            None => " Live disk check: target device currently disconnected.".to_string(),
+        };
+        diag.explanation.push_str(&live_note);
+        out.push(diag);
+    }
+
+    let records = load_job_records(&audit_log_path())?;
+    for rec in records {
+        if rec.dry_run || seen_ids.contains(&rec.job_id) {
+            continue;
+        }
+        let lower = rec.status.to_ascii_lowercase();
+        if !lower.contains("recovery") && !lower.contains("fail") {
+            continue;
+        }
+        let stage = if rec.summary.contains("dism.exe") {
+            DeploymentStage::PartitionsFormatted
+        } else if rec.summary.contains("bcdboot.exe") {
+            DeploymentStage::ImageApplied
+        } else if rec.summary.contains("reagentc.exe") {
+            DeploymentStage::BootloaderConfigured
+        } else if rec.summary.contains("diskpart.exe") {
+            DeploymentStage::PartitionTableModified
+        } else {
+            DeploymentStage::IdentityRevalidated
+        };
+        let cp = DeploymentCheckpoint {
+            job_id: rec.job_id,
+            plan_id: rec.plan_id,
+            target_fingerprint: DiskFingerprint {
+                disk_number: 0,
+                device_id: rec.target_device_id,
+                model: rec.target_model,
+                serial: rec.target_serial,
+                capacity_bytes: 0,
+                bus_type: BusType::Unknown,
+                unique_id: String::new(),
+            },
+            last_stage: stage,
+            disk_may_be_modified: stage != DeploymentStage::IdentityRevalidated,
+            error_summary: Some(rec.summary),
+            timestamp_utc: rec.timestamp_utc,
+        };
+        out.push(diagnose_interruption(&cp));
+    }
+    Ok(out)
+}
+
+fn sample_timestamp_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("unix:{secs}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_simulated_fixture_images_from_real_deployment() {
+        for fixture in simulated_images() {
+            assert!(
+                ensure_not_simulated_image(&fixture).is_err(),
+                "fixture `{}` must be blocked from real execution",
+                fixture.id
+            );
+        }
+    }
+}

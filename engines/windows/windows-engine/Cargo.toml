@@ -1,0 +1,27 @@
+[package]
+name = "windows-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+portableos-core = { path = "../../../crates/portableos-core" }
+portableos-errors = { path = "../../../crates/portableos-errors" }
+portableos-models = { path = "../../../crates/portableos-models" }
+portableos-storage = { path = "../../../crates/portableos-storage" }
+portableos-executor = { path = "../../../crates/portableos-executor" }
+portableos-verification = { path = "../../../crates/portableos-verification" }
+portableos-security = { path = "../../../crates/portableos-security" }
+portableos-win-privilege = { path = "../../../platform/windows/privilege" }
+dism-adapter = { path = "../dism-adapter" }
+bcdboot-adapter = { path = "../bcdboot-adapter" }
+windows-recovery = { path = "../windows-recovery" }
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+portableos-iso = { path = "../../../crates/portableos-iso" }
+portableos-planner = { path = "../../../crates/portableos-planner" }

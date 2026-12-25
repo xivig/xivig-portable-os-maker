@@ -1,0 +1,1021 @@
+import { listen } from "@tauri-apps/api/event";
+import { useEffect, useMemo, useState } from "react";
+import { DeploymentProgressCard } from "../../components/DeploymentProgressCard";
+import {
+  formatBusLabel,
+  formatBytesGiB,
+  isSelectableTarget,
+} from "../../lib/format";
+import {
+  buildSimulatedPlan,
+  cancelActiveJob,
+  formatIpcError,
+  inspectIsoFile,
+  isTauriRuntime,
+  issueDestructiveApproval,
+  pickIsoFile,
+  runLinuxDryRun,
+  runWindowsDryRun,
+  runWindowsReal,
+} from "../../lib/ipc";
+import {
+  DEPLOYMENT_WORKFLOW_STEPS,
+  useAppStore,
+} from "../../stores/appStore";
+import type {
+  DeploymentProgressEvent,
+  DryRunExecutionReport,
+  InstallMethod,
+  PartitionInfo,
+} from "../../types";
+
+const METHOD_OPTIONS: {
+  id: InstallMethod;
+  title: string;
+  description: string;
+  destructive: boolean;
+}[] = [
+  {
+    id: "single_boot",
+    title: "Single Boot",
+    description:
+      "Deploy a conventional OS as the sole operating system on the selected target disk.",
+    destructive: true,
+  },
+  {
+    id: "dual_boot",
+    title: "Dual Boot",
+    description:
+      "Install alongside an existing operating system using validated free space.",
+    destructive: false,
+  },
+  {
+    id: "manual_partition",
+    title: "Manual Partition",
+    description:
+      "Inspect and configure EFI, MSR, OS, and recovery partitions before approval.",
+    destructive: false,
+  },
+];
+
+function partitionColor(role: PartitionInfo["role"]): string {
+  switch (role) {
+    case "efi":
+      return "#f59e0b";
+    case "msr":
+      return "#6366f1";
+    case "os":
+      return "#22c55e";
+    case "recovery":
+      return "#3b82f6";
+    case "data":
+      return "#14b8a6";
+    case "swap":
+      return "#a855f7";
+    case "unallocated":
+      return "#475569";
+  }
+}
+
+export function DeployView() {
+  const {
+    disks,
+    images,
+    localImagePaths,
+    mountedIsoPaths,
+    telemetry,
+    selectedDeviceId,
+    selectedImageId,
+    selectedEditionIndex,
+    selectedPartitionId,
+    installMethod,
+    planApproved,
+    setSelectedDeviceId,
+    setSelectedImageId,
+    addLocalImage,
+    setSelectedEditionIndex,
+    setSelectedPartitionId,
+    setInstallMethod,
+    setPlanApproved,
+    refreshAuditData,
+  } = useAppStore();
+
+  const [dryRunMode, setDryRunMode] = useState(true);
+  const [compactOs, setCompactOs] = useState(true);
+  const [expectedSha256, setExpectedSha256] = useState("");
+  const [typedConfirm, setTypedConfirm] = useState("");
+  const [externalAck, setExternalAck] = useState(false);
+  const [isoBusy, setIsoBusy] = useState(false);
+  const [execBusy, setExecBusy] = useState(false);
+  const [liveProgress, setLiveProgress] = useState<DeploymentProgressEvent | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<DeploymentProgressEvent>("deployment-progress", (event) => {
+      if (!disposed) {
+        setLiveProgress(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const selectedDisk =
+    disks.find((d) => d.fingerprint.deviceId === selectedDeviceId) ??
+    disks[1] ??
+    disks[0];
+  const selectedImage =
+    images.find((img) => img.id === selectedImageId) ?? images[0];
+
+  const plan = useMemo(
+    () =>
+      selectedDisk && selectedImage
+        ? buildSimulatedPlan(
+            selectedImage,
+            selectedEditionIndex,
+            selectedDisk,
+            installMethod
+          )
+        : null,
+    [selectedImage, selectedEditionIndex, selectedDisk, installMethod]
+  );
+
+  const beforeMatch = plan?.beforePartitions.find((p) => p.id === selectedPartitionId);
+  const afterMatch = plan?.afterPartitions.find((p) => p.id === selectedPartitionId);
+  const selectedPartition =
+    afterMatch ??
+    beforeMatch ??
+    plan?.afterPartitions[0] ??
+    plan?.beforePartitions[0];
+  const selectedPartitionSource: "before" | "after" = afterMatch
+    ? "after"
+    : beforeMatch
+      ? "before"
+      : plan?.afterPartitions.length
+        ? "after"
+        : "before";
+
+  const [dryRunReport, setDryRunReport] = useState<DryRunExecutionReport | null>(null);
+  const [dryRunError, setDryRunError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDryRunReport(null);
+    setDryRunError(null);
+  }, [plan?.planId, installMethod]);
+
+  if (!selectedDisk || !selectedImage || !plan) {
+    return (
+      <div className="xv-panel">
+        <div className="xv-section-label">OS Deployment Planner</div>
+        <p className="small xv-text-secondary mb-0">
+          Waiting for live physical disks and installation image metadata. Launch the
+          Xivig PortableOS desktop executable to inspect connected storage devices.
+        </p>
+      </div>
+    );
+  }
+
+  const handleBrowseIso = async () => {
+    setDryRunError(null);
+    if (!isTauriRuntime()) {
+      setDryRunError("Launch the desktop executable to select a local ISO/WIM file.");
+      return;
+    }
+    setIsoBusy(true);
+    try {
+      const picked = await pickIsoFile();
+      if (!picked) return;
+      const result = await inspectIsoFile(picked);
+      addLocalImage(
+        result.metadata,
+        result.sourceImagePath,
+        result.mountedIsoPath
+      );
+    } catch (err) {
+      setDryRunError(formatIpcError(err));
+    } finally {
+      setIsoBusy(false);
+    }
+  };
+
+  const localSourcePath = localImagePaths[selectedImage.id];
+  const expectedPhrase = `ERASE DISK ${selectedDisk.fingerprint.diskNumber}`;
+  const isRealReady =
+    Boolean(localSourcePath) &&
+    typedConfirm.trim() === expectedPhrase &&
+    (!plan.requiresExternalCaveatAck || externalAck);
+
+  const handleRunDryRun = async () => {
+    setDryRunError(null);
+    setExecBusy(true);
+    setLiveProgress({
+      jobId: plan.planId,
+      stage: "revalidate-disk-identity",
+      stageLabel: "Starting Pipeline…",
+      percent: 2,
+      activeProgram: dryRunMode ? "simulator" : "security-guard",
+      message: `Preparing ${dryRunMode ? "dry-run" : "real"} execution for ${selectedDisk.fingerprint.model}…`,
+      elapsedSeconds: 0,
+      done: false,
+      error: null,
+    });
+    try {
+      if (!dryRunMode && selectedImage.osFamily === "windows") {
+        if (!localSourcePath) {
+          throw new Error("Select a real local ISO/WIM/ESD file before Real Execution.");
+        }
+        const issued = await issueDestructiveApproval({
+          planRequest: {
+            kind: "windows-deploy",
+            local_image: selectedImage,
+            edition_index: selectedEditionIndex,
+            device_id: selectedDisk.fingerprint.deviceId,
+            install_method: installMethod,
+          },
+          typedConfirmation: typedConfirm,
+          externalCaveatAck: externalAck,
+        });
+        const report = await runWindowsReal({
+          localImage: selectedImage,
+          sourceImagePath: localSourcePath,
+          expectedSha256: expectedSha256.trim() || null,
+          mountedIsoPath: mountedIsoPaths[selectedImage.id] ?? null,
+          editionIndex: selectedEditionIndex,
+          deviceId: selectedDisk.fingerprint.deviceId,
+          installMethod,
+          typedConfirmation: typedConfirm,
+          approvalId: issued.approvalId,
+          compactOs,
+        });
+        setDryRunReport(report);
+        void refreshAuditData();
+      } else {
+        const fn =
+          selectedImage.osFamily === "linux" ? runLinuxDryRun : runWindowsDryRun;
+        const report = await fn({
+          image: selectedImage,
+          editionIndex: selectedEditionIndex,
+          disk: selectedDisk,
+          installMethod,
+        });
+        setDryRunReport(report);
+        setLiveProgress({
+          jobId: report.planId,
+          stage: "complete",
+          stageLabel: "Dry-Run Completed",
+          percent: 100,
+          activeProgram: "simulator",
+          message: "Dry-run simulation finished — zero bytes written.",
+          elapsedSeconds: 0,
+          done: true,
+          error: null,
+        });
+        void refreshAuditData();
+      }
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setDryRunError(msg);
+      setLiveProgress((prev) => ({
+        jobId: prev?.jobId ?? plan.planId,
+        stage: "failed",
+        stageLabel: "Failed",
+        percent: prev?.percent ?? 0,
+        activeProgram: "error",
+        message: msg,
+        elapsedSeconds: prev?.elapsedSeconds ?? 0,
+        done: true,
+        error: msg,
+      }));
+    } finally {
+      setExecBusy(false);
+    }
+  };
+
+  const efiPartition = plan.afterPartitions.find((p) => p.role === "efi");
+
+  return (
+    <div className="d-flex flex-column gap-4">
+      <div className="d-flex flex-wrap align-items-end justify-content-between gap-3">
+        <div>
+          <div className="xv-eyebrow">Deployment Studio</div>
+          <h1 className="xv-page-title">OS Deployment Planner</h1>
+          <p className="small xv-text-secondary mb-0 mt-1">
+            Two-phase workflow: inspect media &amp; disk, verify compatibility, review the
+            Before / After layout, explicitly approve, then revalidate identity.
+          </p>
+        </div>
+        <div className="d-flex flex-wrap align-items-center gap-2">
+          <div className="xv-segmented" role="group" aria-label="Deployment execution mode">
+            <button
+              type="button"
+              className={`xv-segmented-btn ${dryRunMode ? "xv-segmented-btn--active-safe" : ""}`}
+              onClick={() => setDryRunMode(true)}
+            >
+              Dry-Run
+            </button>
+            <button
+              type="button"
+              className={`xv-segmented-btn ${!dryRunMode ? "xv-segmented-btn--active-danger" : ""}`}
+              onClick={() => setDryRunMode(false)}
+            >
+              Real Mode
+            </button>
+          </div>
+          <span className="xv-badge xv-badge--safe">UEFI</span>
+          <span
+            className={`xv-badge ${
+              selectedDisk.partitionStyle === "MBR" ? "xv-badge--warn" : "xv-badge--safe"
+            }`}
+          >
+            {selectedDisk.partitionStyle} → GPT
+          </span>
+          <span className="xv-badge font-monospace">Plan: {plan.planId}</span>
+        </div>
+      </div>
+
+      {!dryRunMode && !telemetry?.isElevated && (
+        <div
+          className="small p-2 px-3 rounded-3"
+          role="note"
+          style={{
+            backgroundColor: "var(--xv-accent-soft)",
+            border: "1px solid var(--xv-accent-border)",
+            color: "var(--xv-text-primary)",
+          }}
+        >
+          <strong>Least-Privilege Mode:</strong> The UI runs unelevated. Clicking{" "}
+          <strong>Execute</strong> issues a one-time backend approval token and prompts
+          UAC only for the scoped <code>portableos-worker.exe</code> helper.
+        </div>
+      )}
+
+      <div className="d-flex flex-wrap gap-2" aria-label="Deployment workflow stages">
+        {DEPLOYMENT_WORKFLOW_STEPS.map((step, index) => (
+          <span
+            key={step}
+            className={`xv-workflow-pill ${index <= 6 ? "xv-workflow-pill--active" : ""}`}
+          >
+            {index + 1}. {step}
+          </span>
+        ))}
+      </div>
+
+      <div className="xv-panel d-flex flex-column gap-3">
+        <div className="row g-3 align-items-start">
+          <div className="col-md-7">
+            <div className="d-flex justify-content-between align-items-center gap-2 mb-2">
+              <label
+                htmlFor="deploy-image-select"
+                className="xv-section-label mb-0 text-nowrap"
+              >
+                Installation Image
+              </label>
+              <button
+                type="button"
+                className="btn btn-sm xv-btn-ghost py-0 px-2 text-nowrap"
+                style={{ fontSize: "0.74rem", borderRadius: "999px" }}
+                disabled={isoBusy}
+                onClick={() => void handleBrowseIso()}
+              >
+                {isoBusy ? "Mounting…" : "Browse ISO…"}
+              </button>
+            </div>
+            <select
+              id="deploy-image-select"
+              className="form-select xv-select"
+              value={selectedImage.id}
+              onChange={(e) => setSelectedImageId(e.target.value)}
+            >
+              {images.map((img) => (
+                <option key={img.id} value={img.id}>
+                  {img.displayName} ({img.format})
+                  {img.id in localImagePaths ? " [LOCAL]" : ""}
+                </option>
+              ))}
+            </select>
+            <div
+              className="small xv-text-secondary mt-2 font-monospace"
+              style={{ overflowWrap: "anywhere" }}
+            >
+              {localSourcePath ?? selectedImage.fileName}
+            </div>
+          </div>
+
+          <div className="col-md-5">
+            <label
+              htmlFor="deploy-edition-select"
+              className="xv-section-label mb-2 text-nowrap d-block"
+            >
+              Edition & Index
+            </label>
+            <select
+              id="deploy-edition-select"
+              className="form-select xv-select"
+              value={plan.editionIndex}
+              onChange={(e) => setSelectedEditionIndex(Number(e.target.value))}
+            >
+              {selectedImage.editions.map((ed) => (
+                <option key={ed.index} value={ed.index}>
+                  #{ed.index} — {ed.name} ({ed.architecture})
+                </option>
+              ))}
+            </select>
+            <div className="small xv-text-secondary mt-2">
+              {selectedImage.splitPartCount > 1
+                ? `${selectedImage.splitPartCount} split SWM parts`
+                : `Format: ${selectedImage.format}`}
+            </div>
+          </div>
+        </div>
+
+        <div className="border-top pt-3" style={{ borderColor: "var(--xv-border-subtle)" }}>
+          <div className="row g-3 align-items-start">
+            <div className="col-md-8 col-xl-9">
+              <label
+                htmlFor="target-disk-select"
+                className="xv-section-label mb-2 text-nowrap d-block"
+              >
+                Destination Disk (Identity Verified)
+              </label>
+              <select
+                id="target-disk-select"
+                className="form-select xv-select"
+                value={selectedDisk.fingerprint.deviceId}
+                onChange={(e) => setSelectedDeviceId(e.target.value)}
+              >
+                {disks.map((disk) => {
+                  const selectable = isSelectableTarget(disk);
+                  return (
+                    <option
+                      key={disk.fingerprint.uniqueId}
+                      value={disk.fingerprint.deviceId}
+                      disabled={!selectable}
+                    >
+                      {disk.fingerprint.model} —{" "}
+                      {formatBytesGiB(disk.fingerprint.capacityBytes)} (
+                      {formatBusLabel(disk.fingerprint.busType)}, {disk.partitionStyle}) ·{" "}
+                      {disk.fingerprint.serial ?? "No Serial"}
+                      {disk.isSystemDisk ? " [LOCKED: System Disk]" : ""}
+                    </option>
+                  );
+                })}
+              </select>
+              <div
+                className="small xv-text-secondary mt-2 font-monospace"
+                style={{ overflowWrap: "anywhere" }}
+              >
+                GUID: {selectedDisk.fingerprint.uniqueId}
+              </div>
+            </div>
+
+            <div className="col-md-4 col-xl-3">
+              <div className="xv-section-label mb-2 text-nowrap">Planned ESP</div>
+              <div className="xv-info-field" title="Planned EFI System Partition">
+                <div className="d-flex align-items-center gap-2 min-w-0">
+                  <span
+                    className="xv-status-dot"
+                    style={{ backgroundColor: "var(--xv-accent-bright)" }}
+                    aria-hidden="true"
+                  />
+                  <span className="fw-semibold small text-nowrap">FAT32</span>
+                  <span className="small xv-text-secondary text-nowrap font-monospace">
+                    {efiPartition ? formatBytesGiB(efiPartition.sizeBytes) : "100 MiB"}
+                  </span>
+                </div>
+                <span className="xv-badge xv-badge--safe flex-shrink-0">GPT</span>
+              </div>
+              <div className="small xv-text-secondary mt-2 text-nowrap">
+                {selectedImage.osFamily === "linux"
+                  ? "EFI System · /boot/efi"
+                  : "EFI System · UEFI (S:)"}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Compatibility checks panel */}
+      <div className="xv-panel">
+        <div className="d-flex justify-content-between align-items-center mb-2">
+          <div className="xv-section-label mb-0">Compatibility & Safety Checks</div>
+          <span
+            className={`xv-badge ${
+              plan.compatibility.compatible ? "xv-badge--safe" : "xv-badge--danger"
+            }`}
+          >
+            {plan.compatibility.compatible ? "Compatible" : "Blocked"}
+          </span>
+        </div>
+        <div className="d-flex flex-column gap-2">
+          {plan.compatibility.checks.map((chk) => (
+            <div
+              key={chk.code}
+              className="xv-card py-2 px-3 d-flex align-items-center gap-2 small"
+            >
+              <span
+                className={`xv-badge ${
+                  chk.severity === "pass"
+                    ? "xv-badge--safe"
+                    : chk.severity === "warning"
+                      ? "xv-badge--warn"
+                      : "xv-badge--danger"
+                }`}
+              >
+                {chk.severity.toUpperCase()}
+              </span>
+              <span>{chk.message}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="xv-panel">
+        <div className="xv-section-label">Installation Method</div>
+        <div className="row g-3">
+          {METHOD_OPTIONS.map((option) => {
+            const isActive = installMethod === option.id;
+            return (
+              <div className="col-md-4" key={option.id}>
+                <button
+                  type="button"
+                  aria-pressed={isActive}
+                  onClick={() => setInstallMethod(option.id)}
+                  className={`xv-mode-card ${isActive ? "xv-mode-card--active" : ""}`}
+                >
+                  <div className="d-flex justify-content-between align-items-center mb-2">
+                    <span className="fw-semibold">{option.title}</span>
+                    {option.destructive && (
+                      <span className="xv-badge xv-badge--warn">Erases Disk</span>
+                    )}
+                  </div>
+                  <p className="small xv-text-secondary mb-0">{option.description}</p>
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Before / After partition layout preview */}
+      <div className="xv-panel">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+          <div className="xv-section-label mb-0">
+            Before / After Partition Plan — {selectedDisk.fingerprint.model}
+          </div>
+          <div className="d-flex flex-wrap align-items-center gap-2">
+            <span className="xv-badge font-monospace">
+              {formatBytesGiB(selectedDisk.fingerprint.capacityBytes)} (
+              {(selectedDisk.fingerprint.capacityBytes / 1e9).toFixed(1)} GB)
+            </span>
+            <span
+              className={`xv-badge ${
+                selectedDisk.partitionStyle === "MBR" ? "xv-badge--warn" : "xv-badge--safe"
+              }`}
+            >
+              {selectedDisk.partitionStyle} → GPT
+            </span>
+          </div>
+        </div>
+
+        {/* Before bar + legend */}
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
+          <span className="small xv-text-secondary fw-semibold">
+            Before (current disk)
+          </span>
+          <span className="small xv-text-secondary font-monospace">
+            {plan.beforePartitions.length === 0
+              ? "Unallocated"
+              : `${plan.beforePartitions.length} partition${plan.beforePartitions.length === 1 ? "" : "s"}`}
+          </span>
+        </div>
+        <div
+          className="xv-partition-bar mb-2"
+          role="group"
+          aria-label="Current disk partitions"
+        >
+          {plan.beforePartitions.length === 0 ? (
+            <div
+              className="xv-partition-seg"
+              style={{ width: "100%", backgroundColor: "#475569", cursor: "default" }}
+              title="Unallocated (empty disk)"
+            />
+          ) : (
+            plan.beforePartitions.map((part) => {
+              const pct = Math.max(
+                4,
+                (part.sizeBytes / Math.max(selectedDisk.fingerprint.capacityBytes, 1)) * 100
+              );
+              const isSelected =
+                selectedPartitionSource === "before" &&
+                part.id === selectedPartition?.id;
+              return (
+                <button
+                  key={part.id}
+                  type="button"
+                  aria-label={`${part.label} ${formatBytesGiB(part.sizeBytes)} ${part.filesystem}`}
+                  aria-pressed={isSelected}
+                  onClick={() => setSelectedPartitionId(part.id)}
+                  className={`xv-partition-seg ${
+                    isSelected ? "xv-partition-seg--selected" : ""
+                  }`}
+                  style={{
+                    width: `${pct}%`,
+                    backgroundColor: partitionColor(part.role),
+                  }}
+                  title={`Current: ${part.label} (${part.filesystem}) — ${formatBytesGiB(part.sizeBytes)}`}
+                />
+              );
+            })
+          )}
+        </div>
+        {plan.beforePartitions.length > 0 && (
+          <div className="d-flex flex-wrap gap-2 mb-3">
+            {plan.beforePartitions.map((part) => {
+              const isSelected =
+                selectedPartitionSource === "before" &&
+                part.id === selectedPartition?.id;
+              return (
+                <button
+                  key={`chip-b-${part.id}`}
+                  type="button"
+                  onClick={() => setSelectedPartitionId(part.id)}
+                  className={`xv-part-chip ${isSelected ? "xv-part-chip--active" : ""}`}
+                >
+                  <span
+                    className="xv-part-dot"
+                    style={{ backgroundColor: partitionColor(part.role) }}
+                  />
+                  <span className="fw-semibold">{part.label}</span>
+                  <span className="xv-text-secondary font-monospace">
+                    {part.filesystem}
+                  </span>
+                  <span className="fw-bold font-monospace">
+                    {formatBytesGiB(part.sizeBytes)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* After bar + legend */}
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
+          <span className="small xv-accent-text fw-semibold">
+            After (planned {plan.profileId})
+          </span>
+          <span className="small xv-text-secondary font-monospace">
+            {plan.afterPartitions.length} partitions · GPT
+          </span>
+        </div>
+        <div
+          className="xv-partition-bar mb-2"
+          role="group"
+          aria-label="Planned partition layout"
+        >
+          {plan.afterPartitions.map((part) => {
+            const pct = Math.max(
+              4,
+              (part.sizeBytes / Math.max(selectedDisk.fingerprint.capacityBytes, 1)) * 100
+            );
+            const isSelected =
+              selectedPartitionSource === "after" &&
+              part.id === selectedPartition?.id;
+            return (
+              <button
+                key={part.id}
+                type="button"
+                aria-label={`Planned ${part.label} ${formatBytesGiB(part.sizeBytes)} ${part.filesystem}`}
+                aria-pressed={isSelected}
+                onClick={() => setSelectedPartitionId(part.id)}
+                className={`xv-partition-seg ${
+                  isSelected ? "xv-partition-seg--selected" : ""
+                }`}
+                style={{
+                  width: `${pct}%`,
+                  backgroundColor: partitionColor(part.role),
+                }}
+                title={`Planned: ${part.label} (${part.filesystem}) — ${formatBytesGiB(part.sizeBytes)}`}
+              />
+            );
+          })}
+        </div>
+        <div className="d-flex flex-wrap gap-2 mb-3">
+          {plan.afterPartitions.map((part) => {
+            const isSelected =
+              selectedPartitionSource === "after" &&
+              part.id === selectedPartition?.id;
+            return (
+              <button
+                key={`chip-a-${part.id}`}
+                type="button"
+                onClick={() => setSelectedPartitionId(part.id)}
+                className={`xv-part-chip ${isSelected ? "xv-part-chip--active" : ""}`}
+              >
+                <span
+                  className="xv-part-dot"
+                  style={{ backgroundColor: partitionColor(part.role) }}
+                />
+                <span className="fw-semibold">{part.label}</span>
+                <span className="xv-text-secondary font-monospace">
+                  {part.filesystem}
+                </span>
+                <span className="fw-bold font-monospace">
+                  {formatBytesGiB(part.sizeBytes)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="row g-3 align-items-start">
+          <div className="col-lg-8">
+            {selectedPartition ? (
+              <div className="xv-card mb-3">
+                <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                  <span className="small xv-text-secondary fw-semibold">
+                    Selected Partition Inspector
+                  </span>
+                  <span
+                    className={`xv-badge ${
+                      selectedPartitionSource === "after"
+                        ? "xv-badge--safe"
+                        : "xv-badge--info"
+                    }`}
+                  >
+                    {selectedPartitionSource === "after"
+                      ? "AFTER · Planned"
+                      : "BEFORE · Current on Disk"}
+                  </span>
+                </div>
+                <div className="row g-3">
+                  <div className="col-6 col-md-3">
+                    <div className="small xv-text-secondary">Label</div>
+                    <div className="fw-bold">{selectedPartition.label}</div>
+                  </div>
+                  <div className="col-6 col-md-2">
+                    <div className="small xv-text-secondary">Filesystem</div>
+                    <div className="fw-semibold font-monospace">
+                      {selectedPartition.filesystem}
+                    </div>
+                  </div>
+                  <div className="col-6 col-md-2">
+                    <div className="small xv-text-secondary">Role</div>
+                    <div className="text-uppercase fw-semibold">
+                      {selectedPartition.role}
+                    </div>
+                  </div>
+                  <div className="col-6 col-md-3">
+                    <div className="small xv-text-secondary">Exact Size</div>
+                    <div className="fw-bold font-monospace">
+                      {formatBytesGiB(selectedPartition.sizeBytes)}{" "}
+                      <span className="fw-normal xv-text-secondary small">
+                        ({Math.round(selectedPartition.sizeBytes / 1024 ** 2)} MiB)
+                      </span>
+                    </div>
+                  </div>
+                  <div className="col-6 col-md-2">
+                    <div className="small xv-text-secondary">Disk Share</div>
+                    <div className="fw-semibold font-monospace">
+                      {(
+                        (selectedPartition.sizeBytes /
+                          Math.max(selectedDisk.fingerprint.capacityBytes, 1)) *
+                        100
+                      ).toFixed(1)}
+                      %
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="xv-card">
+              <div className="small fw-semibold mb-2">
+                Planned Execution Steps ({plan.steps.length})
+              </div>
+              <ol className="small xv-text-secondary mb-0 ps-3">
+                {plan.steps.map((step) => (
+                  <li key={step.order} className="mb-1">
+                    {step.description}{" "}
+                    {step.destructive && (
+                      <span className="xv-badge xv-badge--warn ms-1">Destructive</span>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </div>
+
+          <div className="col-lg-4">
+            <div className="xv-card">
+              <div className="small fw-semibold text-warning mb-2">
+                Destructive Changes ({plan.destructiveSummary.length})
+              </div>
+              <ul className="small xv-text-secondary ps-3 mb-3">
+                {plan.destructiveSummary.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+              <div className="form-check mb-2">
+                <input
+                  id="approve-plan-checkbox"
+                  className="form-check-input"
+                  type="checkbox"
+                  checked={planApproved}
+                  onChange={(e) => setPlanApproved(e.target.checked)}
+                />
+                <label className="form-check-label small" htmlFor="approve-plan-checkbox">
+                  I reviewed the exact disk identity & plan
+                </label>
+              </div>
+              {!dryRunMode && (
+                <div className="d-flex flex-column gap-2 mb-2 pt-2 border-top">
+                  <div className="form-check small">
+                    <input
+                      id="deploy-compact-os"
+                      className="form-check-input"
+                      type="checkbox"
+                      checked={compactOs}
+                      onChange={(e) => setCompactOs(e.target.checked)}
+                    />
+                    <label htmlFor="deploy-compact-os" className="form-check-label">
+                      <strong>CompactOS + NVMe Scratch</strong>{" "}
+                      <span className="xv-text-secondary">
+                        (writes ~40% less data — much faster on USB)
+                      </span>
+                    </label>
+                  </div>
+                  {selectedDisk.fingerprint.busType === "usb" && (
+                    <div
+                      className="small p-2 rounded-2"
+                      style={{
+                        backgroundColor: "rgba(245, 158, 11, 0.08)",
+                        border: "1px solid rgba(245, 158, 11, 0.28)",
+                        color: "var(--xv-amber)",
+                      }}
+                    >
+                      <strong>USB Speed Note:</strong> Cheap USB 2.0 flash sticks write
+                      random Windows files at 0.1–2 MB/s. A USB 3.x SSD / NVMe enclosure
+                      is 10×–30× faster.
+                    </div>
+                  )}
+                  {plan.requiresExternalCaveatAck && (
+                    <div className="form-check small">
+                      <input
+                        id="deploy-ext-ack"
+                        className="form-check-input"
+                        type="checkbox"
+                        checked={externalAck}
+                        onChange={(e) => setExternalAck(e.target.checked)}
+                      />
+                      <label htmlFor="deploy-ext-ack" className="form-check-label">
+                        External disk caveat acknowledged
+                      </label>
+                    </div>
+                  )}
+                  {!localSourcePath && (
+                    <div className="small text-warning">
+                      Click <strong>Browse ISO…</strong> to select a real local OS image
+                      for Real Mode.
+                    </div>
+                  )}
+                  <label htmlFor="deploy-expected-sha256" className="small xv-text-secondary">
+                    Expected SHA-256 <span className="opacity-75">(optional, verified pre-DISM)</span>
+                  </label>
+                  <input
+                    id="deploy-expected-sha256"
+                    type="text"
+                    className="form-control form-control-sm font-monospace"
+                    placeholder="64-char hex digest"
+                    value={expectedSha256}
+                    onChange={(e) => setExpectedSha256(e.target.value)}
+                  />
+                  <label htmlFor="deploy-confirm-phrase" className="small fw-semibold text-danger">
+                    Type <code>{expectedPhrase}</code>:
+                  </label>
+                  <input
+                    id="deploy-confirm-phrase"
+                    type="text"
+                    className="form-control form-control-sm font-monospace"
+                    placeholder={expectedPhrase}
+                    value={typedConfirm}
+                    onChange={(e) => setTypedConfirm(e.target.value)}
+                  />
+                </div>
+              )}
+              <button
+                type="button"
+                className={`btn btn-sm w-100 fw-semibold ${
+                  dryRunMode ? "btn-success" : "btn-danger"
+                }`}
+                disabled={
+                  execBusy ||
+                  !planApproved ||
+                  !plan.compatibility.compatible ||
+                  (!dryRunMode && !isRealReady)
+                }
+                onClick={() => void handleRunDryRun()}
+              >
+                {execBusy
+                  ? "Running…"
+                  : dryRunMode
+                    ? planApproved
+                      ? "Run Dry-Run Simulation"
+                      : "Approve Plan to Continue"
+                    : `EXECUTE REAL DEPLOY (${expectedPhrase})`}
+              </button>
+              {dryRunError && (
+                <div className="small text-danger mt-2">{dryRunError}</div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <DeploymentProgressCard
+        progress={liveProgress}
+        busy={execBusy}
+        onCancel={() => void cancelActiveJob()}
+      />
+
+      {dryRunReport && (
+        <div className="xv-panel" aria-label="Windows engine dry-run output">
+          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+            <div className="xv-section-label mb-0">
+              {selectedImage.osFamily === "linux"
+                ? "Linux Engine Dry-Run Output"
+                : "Windows Engine Dry-Run Output"}{" "}
+              — {dryRunReport.planId}
+            </div>
+            <div className="d-flex gap-2">
+              <span className="xv-badge xv-badge--safe">
+                Identity Revalidated: {dryRunReport.identityRevalidated ? "Yes" : "No"}
+              </span>
+              <span className="xv-badge xv-badge--safe">
+                Status: {dryRunReport.status}
+              </span>
+            </div>
+          </div>
+
+          <div className="row g-3">
+            <div className="col-lg-6">
+              <div className="xv-card h-100">
+                <div className="small fw-semibold mb-2">
+                  Allowlisted Command Queue ({dryRunReport.commands.length})
+                </div>
+                <div className="d-flex flex-column gap-2">
+                  {dryRunReport.commands.map((cmd, idx) => (
+                    <div key={`${cmd.stage}-${idx}`} className="xv-cmd-item">
+                      <div className="d-flex justify-content-between align-items-center mb-1">
+                        <span className="font-monospace small fw-semibold">
+                          {idx + 1}. {cmd.program}
+                        </span>
+                        <span
+                          className={`xv-badge ${
+                            cmd.destructive ? "xv-badge--warn" : "xv-badge--safe"
+                          }`}
+                        >
+                          {cmd.stage}
+                        </span>
+                      </div>
+                      <div className="font-monospace xv-text-secondary" style={{ fontSize: "0.75rem" }}>
+                        {cmd.args.join(" ")}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="col-lg-6">
+              <div className="xv-card h-100">
+                <div className="small fw-semibold mb-2">
+                  {selectedImage.osFamily === "linux"
+                    ? "Generated UUID-Based /etc/fstab"
+                    : "Generated GPT DiskPart Script"}
+                </div>
+                <pre className="font-monospace xv-code-surface mb-2">
+                  {dryRunReport.diskpartScript}
+                </pre>
+                <ul className="small xv-text-secondary ps-3 mb-0">
+                  {dryRunReport.notes.map((n) => (
+                    <li key={n}>{n}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

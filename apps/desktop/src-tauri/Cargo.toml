@@ -1,0 +1,41 @@
+[package]
+name = "xivig-portableos-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "xivig_portableos_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+experimental-destructive-tools = []
+require-signed-worker = []
+demo-fixtures = []
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tracing.workspace = true
+portableos-core = { path = "../../../crates/portableos-core" }
+portableos-models = { path = "../../../crates/portableos-models" }
+portableos-errors = { path = "../../../crates/portableos-errors" }
+portableos-storage = { path = "../../../crates/portableos-storage" }
+portableos-iso = { path = "../../../crates/portableos-iso" }
+portableos-planner = { path = "../../../crates/portableos-planner" }
+portableos-executor = { path = "../../../crates/portableos-executor" }
+portableos-database = { path = "../../../crates/portableos-database" }
+portableos-recovery = { path = "../../../crates/portableos-recovery" }
+portableos-logging = { path = "../../../crates/portableos-logging" }
+portableos-security = { path = "../../../crates/portableos-security" }
+windows-engine = { path = "../../../engines/windows/windows-engine" }
+linux-engine = { path = "../../../engines/linux/linux-engine" }
+portableos-win-storage = { path = "../../../platform/windows/storage" }

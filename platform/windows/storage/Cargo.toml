@@ -1,0 +1,19 @@
+[package]
+name = "portableos-win-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+portableos-core = { path = "../../../crates/portableos-core" }
+portableos-models = { path = "../../../crates/portableos-models" }
+portableos-errors = { path = "../../../crates/portableos-errors" }
+portableos-storage = { path = "../../../crates/portableos-storage" }
+portableos-security = { path = "../../../crates/portableos-security" }
+portableos-win-device-enum = { path = "../device-enumeration" }
+image-inspector = { path = "../../../engines/windows/image-inspector" }
+serde.workspace = true
+serde_json.workspace = true

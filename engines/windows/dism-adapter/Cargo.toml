@@ -1,0 +1,12 @@
+[package]
+name = "dism-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+portableos-errors = { path = "../../../crates/portableos-errors" }
+portableos-models = { path = "../../../crates/portableos-models" }

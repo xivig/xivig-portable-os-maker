@@ -1,0 +1,600 @@
+//! Hardened zero-file IPC client launcher for `portableos-worker.exe`.
+//!
+//! Security guarantees (zero `unsafe` Rust):
+//! - Authenticode signature verification before UAC elevation:
+//!   - Always hard-blocks `HashMismatch`, `NotTrusted`, broken signatures, or publisher thumbprint
+//!     mismatch when `XIVIG_WORKER_CERT_THUMBPRINT` is pinned at compile time.
+//!   - Hard-blocks `NotSigned` whenever `--features require-signed-worker` OR
+//!     `XIVIG_WORKER_CERT_THUMBPRINT` is configured.
+//! - Uses a single-instance, Admin/SYSTEM-only bidirectional (`InOut`) Windows Named Pipe
+//!   (`\\.\pipe\xivig-key-<csprng-id>`, `DENY NETWORK`, `ALLOW SYSTEM`, `ALLOW Administrators`).
+//! - Calls kernel `GetNamedPipeClientProcessId` in the launcher and verifies `clientPid == $p.Id`
+//!   BEFORE transmitting the 256-bit CSPRNG HMAC key or signed request JSON (blocks racing clients).
+//! - Streams HMAC-authenticated `progress` (`xv-prog-v1`) and `result` (`xv-result-v1`) frames
+//!   back over the exact same duplex pipe — ZERO key, request, progress, or result files on disk.
+//! - Compiles out `CloneMigrate` and `PartitionOp` in the default 1.0 build.
+
+use portableos_core::{csprng_bytes, csprng_hex, sha256_str};
+use portableos_errors::PortableOsError;
+use portableos_models::{DiskFingerprint, ImageMetadata, InstallMethod};
+use portableos_security::{
+    reject_reparse_ancestors, verify_progress_mac, verify_result_mac, DestructiveApprovalToken,
+    WorkerAuthEnvelope,
+};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows_engine::ProgressUpdate;
+#[cfg(feature = "experimental-destructive-tools")]
+use windows_engine::{CloneMode, PartitionAction};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum WorkerOperationPayload {
+    WindowsDeploy {
+        target_fingerprint: DiskFingerprint,
+        image_metadata: ImageMetadata,
+        edition_index: u32,
+        source_image_path: String,
+        expected_sha256: Option<String>,
+        install_method: InstallMethod,
+        compact_os: bool,
+        scratch_dir: Option<String>,
+        typed_confirmation: String,
+    },
+    #[cfg(feature = "experimental-destructive-tools")]
+    CloneMigrate {
+        source_fingerprint: DiskFingerprint,
+        target_fingerprint: DiskFingerprint,
+        mode: CloneMode,
+        typed_confirmation: String,
+    },
+    #[cfg(feature = "experimental-destructive-tools")]
+    PartitionOp {
+        target_fingerprint: DiskFingerprint,
+        action: PartitionAction,
+        typed_confirmation: String,
+    },
+}
+
+impl WorkerOperationPayload {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            WorkerOperationPayload::WindowsDeploy { .. } => "windows-deploy",
+            #[cfg(feature = "experimental-destructive-tools")]
+            WorkerOperationPayload::CloneMigrate { .. } => "clone-migrate",
+            #[cfg(feature = "experimental-destructive-tools")]
+            WorkerOperationPayload::PartitionOp { .. } => "partition-op",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkerJobRequest {
+    request_id: String,
+    approval_token: DestructiveApprovalToken,
+    expected_plan_digest: String,
+    auth_envelope: WorkerAuthEnvelope,
+    operation: WorkerOperationPayload,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkerProgressLine {
+    stage: String,
+    program: String,
+    stage_percent: Option<f32>,
+    message: String,
+    mac_hex: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkerJobResult {
+    request_id: String,
+    ok: bool,
+    output_json: Option<String>,
+    error: Option<String>,
+    result_mac_hex: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "frame", rename_all = "kebab-case")]
+enum WorkerPipeMessage {
+    Progress(WorkerProgressLine),
+    Result(WorkerJobResult),
+}
+
+fn generate_unpredictable_request_id(_prefix: &str) -> Result<String, PortableOsError> {
+    Ok(format!("req-{}", csprng_hex::<16>()?))
+}
+
+fn generate_ephemeral_key() -> Result<[u8; 32], PortableOsError> {
+    csprng_bytes::<32>()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerDiagnostics {
+    pub resolved_resource_dir: Option<String>,
+    pub resolved_worker_path: Option<String>,
+    pub worker_exists: bool,
+    pub signature_status: String,
+    pub policy_ok: bool,
+    pub error: Option<String>,
+}
+
+/// Read-only diagnostic reporting exact Tauri `resource_dir()`, resolved worker path, and signature policy status.
+pub fn inspect_worker_diagnostics(app: &tauri::AppHandle) -> WorkerDiagnostics {
+    use tauri::Manager;
+    let resolved_resource_dir = app
+        .path()
+        .resource_dir()
+        .ok()
+        .map(|p| p.display().to_string());
+    match locate_worker_binary(Some(app)) {
+        Ok(path) => {
+            let path_str = path.display().to_string();
+            let (signature_status, policy_ok, error) =
+                match verify_worker_authenticode_status(&path) {
+                    Ok(()) => ("PolicyPassed".to_string(), true, None),
+                    Err(e) => ("PolicyBlocked".to_string(), false, Some(e.to_string())),
+                };
+            WorkerDiagnostics {
+                resolved_resource_dir,
+                resolved_worker_path: Some(path_str),
+                worker_exists: true,
+                signature_status,
+                policy_ok,
+                error,
+            }
+        }
+        Err(e) => WorkerDiagnostics {
+            resolved_resource_dir,
+            resolved_worker_path: None,
+            worker_exists: false,
+            signature_status: "Missing".to_string(),
+            policy_ok: false,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+/// Single worker-location contract (`HIGH-03` & `CRITICAL-01`):
+/// 1. Check Tauri's managed resource directory (`BaseDirectory::Resource` / `app.path().resource_dir()`)
+///    where NSIS and MSI install `portableos-worker.exe`.
+/// 2. Fall back to the directory containing the running executable (for portable/dev builds in `target/release/`).
+pub fn locate_worker_binary(app: Option<&tauri::AppHandle>) -> Result<PathBuf, PortableOsError> {
+    let mut searched = Vec::new();
+
+    if let Some(handle) = app {
+        use tauri::Manager;
+        if let Ok(res_dir) = handle.path().resource_dir() {
+            let candidate = res_dir.join("portableos-worker.exe");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            searched.push(candidate.display().to_string());
+        }
+    }
+
+    let exe = std::env::current_exe().map_err(|e| {
+        PortableOsError::StorageReadError(format!("cannot resolve executable path: {e}"))
+    })?;
+    let dir = exe.parent().ok_or_else(|| {
+        PortableOsError::StorageReadError("cannot resolve executable directory".to_string())
+    })?;
+    let sibling = dir.join("portableos-worker.exe");
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    searched.push(sibling.display().to_string());
+
+    Err(PortableOsError::SafetyViolation(format!(
+        "Privileged worker `portableos-worker.exe` not found in expected paths: {}",
+        searched.join(", ")
+    )))
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Pure policy evaluator for worker Authenticode verification (unit-tested with negative cases).
+fn check_worker_signature_policy(
+    status: &str,
+    thumbprint: &str,
+    pinned_thumb: Option<&str>,
+    require_signed: bool,
+) -> Result<(), PortableOsError> {
+    let trimmed_pin = pinned_thumb.map(str::trim).filter(|s| !s.is_empty());
+    let must_be_signed = require_signed || trimmed_pin.is_some();
+
+    match status {
+        "Valid" => {
+            if let Some(expected_thumb) = trimmed_pin {
+                if !portableos_core::constant_time_eq(
+                    &thumbprint.trim().to_ascii_uppercase(),
+                    &expected_thumb.to_ascii_uppercase(),
+                ) {
+                    return Err(PortableOsError::SafetyViolation(
+                        "Worker signer certificate thumbprint does not match pinned Xivig publisher"
+                            .to_string(),
+                    ));
+                }
+            } else if require_signed {
+                return Err(PortableOsError::SafetyViolation(
+                    "Signed-worker mode requires XIVIG_WORKER_CERT_THUMBPRINT to pin the trusted publisher"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        }
+        "NotSigned" => {
+            if must_be_signed {
+                Err(PortableOsError::SafetyViolation(
+                    "Refusing to elevate unsigned portableos-worker.exe (signed worker required)"
+                        .to_string(),
+                ))
+            } else {
+                tracing::warn!(
+                    "portableos-worker.exe is unsigned (dev build; pin XIVIG_WORKER_CERT_THUMBPRINT + --features require-signed-worker for production)"
+                );
+                Ok(())
+            }
+        }
+        other => Err(PortableOsError::SafetyViolation(format!(
+            "Refusing to elevate portableos-worker.exe with invalid signature status: `{other}`"
+        ))),
+    }
+}
+
+/// Checks the Authenticode signature status (and pinned publisher certificate thumbprint via
+/// `XIVIG_WORKER_CERT_THUMBPRINT`) of `portableos-worker.exe` before UAC elevation.
+#[cfg(windows)]
+fn verify_worker_authenticode_status(path: &Path) -> Result<(), PortableOsError> {
+    let escaped = path.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; [Console]::Out.Write($sig.Status.ToString() + '|' + ($sig.SignerCertificate.Thumbprint))"
+    );
+    let mut cmd = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    let output = cmd.output().map_err(|e| {
+        PortableOsError::SafetyViolation(format!("failed to check worker signature: {e}"))
+    })?;
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let (status, thumbprint) = raw.split_once('|').unwrap_or((raw.as_str(), ""));
+    check_worker_signature_policy(
+        status,
+        thumbprint,
+        option_env!("XIVIG_WORKER_CERT_THUMBPRINT"),
+        cfg!(feature = "require-signed-worker"),
+    )
+}
+
+#[cfg(not(windows))]
+fn verify_worker_authenticode_status(_path: &Path) -> Result<(), PortableOsError> {
+    Ok(())
+}
+
+/// Runs a single approved, full-request HMAC-authenticated operation inside `portableos-worker.exe`.
+///
+/// Key, request JSON, progress events, and final completion result ALL travel strictly in memory
+/// over a single-instance, Admin/SYSTEM-only bidirectional Named Pipe verified against the
+/// elevated worker's kernel PID (`GetNamedPipeClientProcessId`). Zero IPC files are written to disk.
+pub fn run_elevated_worker<F>(
+    app: Option<&tauri::AppHandle>,
+    prefix: &str,
+    approval_token: &DestructiveApprovalToken,
+    expected_plan_digest: &str,
+    operation: WorkerOperationPayload,
+    mut on_progress: F,
+) -> Result<String, PortableOsError>
+where
+    F: FnMut(ProgressUpdate),
+{
+    let worker_exe = locate_worker_binary(app)?;
+    // Reject symlinks/reparse points along the entire ancestor chain before locking or verifying.
+    reject_reparse_ancestors(&worker_exe)?;
+    // Close TOCTOU window between Authenticode verification and elevated `Start-Process`:
+    // hold a `FILE_SHARE_READ`-only handle (denying write/delete/rename) across verify + launch + exit.
+    #[cfg(windows)]
+    let _worker_lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&worker_exe)
+            .map_err(|e| {
+                PortableOsError::SafetyViolation(format!(
+                    "Failed to lock worker binary `{}` before verification: {e}",
+                    worker_exe.display()
+                ))
+            })?
+    };
+    verify_worker_authenticode_status(&worker_exe)?;
+    let request_id = generate_unpredictable_request_id(prefix)?;
+    let pipe_name = format!("xivig-key-{request_id}");
+
+    let canonical_body = serde_json::to_string(&(approval_token, &operation)).map_err(|e| {
+        PortableOsError::ParseError(format!("failed to encode canonical request body: {e}"))
+    })?;
+    let request_body_digest = sha256_str(&canonical_body);
+
+    let key = generate_ephemeral_key()?;
+    let key_hex = bytes_to_hex(&key);
+    let auth_envelope = WorkerAuthEnvelope::sign(
+        &key,
+        &request_id,
+        operation.kind_name(),
+        expected_plan_digest,
+        &request_body_digest,
+        now_unix_secs(),
+    );
+
+    let payload = WorkerJobRequest {
+        request_id: request_id.clone(),
+        approval_token: approval_token.clone(),
+        expected_plan_digest: expected_plan_digest.to_string(),
+        auth_envelope,
+        operation,
+    };
+    let req_json = serde_json::to_string(&payload).map_err(|e| {
+        PortableOsError::ParseError(format!("failed to encode worker request: {e}"))
+    })?;
+    if req_json.len() > 1_048_576 {
+        return Err(PortableOsError::InvalidInput(
+            "Worker request payload exceeds 1 MiB limit".to_string(),
+        ));
+    }
+
+    let worker_str = worker_exe.to_string_lossy().replace('\'', "''");
+    let ps_cmd = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class XvPipeCheck {{
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetNamedPipeClientProcessId(SafePipeHandle Pipe, out uint ClientProcessId);
+}}
+"@
+$hex = [Console]::In.ReadLine()
+$reqLine = [Console]::In.ReadLine()
+if ([string]::IsNullOrWhiteSpace($hex) -or $hex.Length -ne 64 -or [string]::IsNullOrWhiteSpace($reqLine)) {{ exit 2 }}
+[byte[]]$keyBytes = ($hex -split '(..)' | Where-Object {{ $_ }} | ForEach-Object {{ [Convert]::ToByte($_, 16) }})
+[byte[]]$reqBytes = [System.Text.Encoding]::UTF8.GetBytes($reqLine)
+[byte[]]$lenBytes = [System.BitConverter]::GetBytes([uint32]$reqBytes.Length)
+$hex = $null
+$reqLine = $null
+$ps = New-Object System.IO.Pipes.PipeSecurity
+$adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+$sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+$netSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-2')
+$ps.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($netSid, 'FullControl', 'Deny')))
+$ps.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($sysSid, 'FullControl', 'Allow')))
+$ps.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($adminSid, 'FullControl', 'Allow')))
+$srv = New-Object System.IO.Pipes.NamedPipeServerStream('{pipe_name}', 'InOut', 1, 'Byte', 'Asynchronous', 65536, 65536, $ps)
+try {{
+  $p = Start-Process -FilePath '{worker_str}' -ArgumentList @('--request-id', '{request_id}', '--key-pipe', '{pipe_name}') -Verb RunAs -PassThru
+  $ar = $srv.BeginWaitForConnection($null, $null)
+  $ticks = 0
+  while (-not $ar.IsCompleted -and -not $p.HasExited -and $ticks -lt 450) {{
+    Start-Sleep -Milliseconds 100
+    $ticks++
+  }}
+  if (-not $ar.IsCompleted) {{
+    throw 'Timed out waiting for elevated worker IPC connection (UAC declined or worker exited).'
+  }}
+  $srv.EndWaitForConnection($ar)
+  [uint32]$clientPid = 0
+  $pidOk = [XvPipeCheck]::GetNamedPipeClientProcessId($srv.SafePipeHandle, [ref]$clientPid)
+  if (-not $pidOk -or $clientPid -ne [uint32]$p.Id) {{
+    throw "Named pipe client PID mismatch (connected=$clientPid, expected=$($p.Id)); aborting."
+  }}
+  $srv.Write($keyBytes, 0, $keyBytes.Length)
+  $srv.Write($lenBytes, 0, $lenBytes.Length)
+  $srv.Write($reqBytes, 0, $reqBytes.Length)
+  $srv.Flush()
+  [Array]::Clear($keyBytes, 0, $keyBytes.Length)
+  [Array]::Clear($reqBytes, 0, $reqBytes.Length)
+  $sr = New-Object System.IO.StreamReader($srv, [System.Text.Encoding]::UTF8)
+  while ($true) {{
+    $line = $sr.ReadLine()
+    if ($null -eq $line) {{ break }}
+    [Console]::Out.WriteLine($line)
+    [Console]::Out.Flush()
+  }}
+  $sr.Dispose()
+  $srv.Dispose()
+  $p.WaitForExit()
+  exit $p.ExitCode
+}} catch {{
+  [Array]::Clear($keyBytes, 0, $keyBytes.Length)
+  [Array]::Clear($reqBytes, 0, $reqBytes.Length)
+  $srv.Dispose()
+  Write-Error $_.Exception.Message
+  exit 5
+}}
+"#
+    );
+
+    let mut cmd = Command::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        PortableOsError::StorageReadError(format!("failed to launch elevated worker: {e}"))
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(key_hex.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.write_all(req_json.as_bytes()))
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .map_err(|e| {
+                PortableOsError::StorageReadError(format!("failed writing IPC payload: {e}"))
+            })?;
+    }
+
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let mut final_result: Option<WorkerJobResult> = None;
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(frame) = serde_json::from_str::<WorkerPipeMessage>(trimmed) else {
+                continue;
+            };
+            match frame {
+                WorkerPipeMessage::Progress(p) => {
+                    if verify_progress_mac(
+                        &key,
+                        &request_id,
+                        expected_plan_digest,
+                        &p.stage,
+                        &p.program,
+                        p.stage_percent,
+                        &p.message,
+                        &p.mac_hex,
+                    )
+                    .is_ok()
+                    {
+                        on_progress(ProgressUpdate {
+                            stage: p.stage,
+                            program: p.program,
+                            stage_percent: p.stage_percent,
+                            message: p.message,
+                        });
+                    }
+                }
+                WorkerPipeMessage::Result(r) => {
+                    final_result = Some(r);
+                }
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| {
+        PortableOsError::StorageReadError(format!("failed waiting for worker launcher: {e}"))
+    })?;
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if let Some(res) = final_result {
+        if res.request_id != request_id {
+            return Err(PortableOsError::SafetyViolation(
+                "Worker result request_id mismatch (possible spoofed completion frame)".to_string(),
+            ));
+        }
+        verify_result_mac(
+            &key,
+            &request_id,
+            expected_plan_digest,
+            res.ok,
+            res.output_json.as_deref(),
+            res.error.as_deref(),
+            &res.result_mac_hex,
+        )?;
+        if res.ok {
+            return res.output_json.ok_or_else(|| {
+                PortableOsError::StorageReadError("worker returned ok without output".to_string())
+            });
+        }
+        return Err(PortableOsError::StorageReadError(
+            res.error
+                .unwrap_or_else(|| "worker operation failed".to_string()),
+        ));
+    }
+
+    if !status.success() {
+        let err = stderr.trim();
+        return Err(PortableOsError::SafetyViolation(if err.is_empty() {
+            "UAC elevation was declined or worker exited before sending an authenticated result."
+                .to_string()
+        } else {
+            format!("Worker launch failed: {err}")
+        }));
+    }
+
+    Err(PortableOsError::StorageReadError(
+        "Worker closed IPC pipe without sending an authenticated completion result.".to_string(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_pinned_publisher_and_rejects_unexpected_signer() {
+        let pin = "AABBCCDDEEFF00112233445566778899AABBCCDD";
+        // Valid + matching thumbprint passes (case-insensitive)
+        assert!(
+            check_worker_signature_policy("Valid", &pin.to_ascii_lowercase(), Some(pin), true)
+                .is_ok()
+        );
+        // Negative test: validly signed by an unexpected third-party publisher MUST fail
+        assert!(check_worker_signature_policy(
+            "Valid",
+            "1111111111111111111111111111111111111111",
+            Some(pin),
+            true
+        )
+        .is_err());
+        // Strict mode without pin refuses arbitrary Valid signature
+        assert!(check_worker_signature_policy("Valid", pin, None, true).is_err());
+        // Pin alone fails closed on NotSigned even if feature flag is false
+        assert!(check_worker_signature_policy("NotSigned", "", Some(pin), false).is_err());
+        // Tampered or untrusted always fails
+        assert!(check_worker_signature_policy("HashMismatch", pin, None, false).is_err());
+        assert!(check_worker_signature_policy("NotTrusted", pin, None, false).is_err());
+        // Dev build without flag or pin allows NotSigned with warning
+        assert!(check_worker_signature_policy("NotSigned", "", None, false).is_ok());
+    }
+}

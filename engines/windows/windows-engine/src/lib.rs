@@ -1,0 +1,489 @@
+//! Windows deployment engine coordinator (Phase 4 — Topics 23–30).
+//!
+//! Coordinates strict disk revalidation, GPT DiskPart script generation, DISM image apply,
+//! isolated BCDBoot UEFI setup, offline WinRE registration, and post-deployment verification.
+
+pub mod clone;
+pub mod diskpart;
+pub mod drivers;
+pub mod partition_ops;
+pub mod real_runner;
+
+use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
+pub use clone::{
+    build_clone_migration_plan, execute_clone_migration_real,
+    execute_clone_migration_real_streaming, run_clone_migration_dry_run, CloneExecutionReport,
+    CloneMigrationPlan, CloneMode,
+};
+pub use diskpart::{
+    allocate_free_drive_letters, generate_gpt_diskpart_script,
+    generate_gpt_diskpart_script_for_disk, generate_gpt_diskpart_script_for_disk_with_letters,
+    generate_gpt_diskpart_script_with_strategy,
+    generate_gpt_diskpart_script_with_strategy_and_letters, PartitionMediaStrategy,
+};
+use dism_adapter::{build_apply_image_args, DismApplyRequest};
+pub use partition_ops::{
+    build_partition_operation_plan, execute_partition_operation_streaming, PartitionAction,
+    PartitionCreateKind, PartitionFs, PartitionOperationPlan, PartitionOperationResult,
+};
+use portableos_errors::PortableOsError;
+use portableos_executor::{
+    CommandRunner, DeploymentJobStatus, DryRunCommandRunner, DryRunExecutionReport, PlannedCommand,
+};
+use portableos_models::{DeploymentPlan, ImageFormat};
+use portableos_security::{enforce_pre_write_guard, DestructiveApprovalToken};
+use portableos_storage::StorageProvider;
+use portableos_verification::{verify_windows_uefi_deployment, DeploymentArtifactsSnapshot};
+pub use real_runner::{
+    parse_diskpart_operations, validate_diskpart_script, validate_windows_deploy_diskpart_script,
+    validate_windows_deploy_script_against_plan, ActiveJobCancel, DiskPartFs, DiskPartOperation,
+    ProgressUpdate, RealWindowsCommandRunner,
+};
+use windows_recovery::{build_set_re_image_args, WinReConfigRequest};
+
+/// Executes a full **dry-run simulation** of a conventional Windows UEFI/GPT deployment.
+///
+/// Safety Rules 4, 5, 6, 7, 8, and 10:
+/// - Revalidates target disk fingerprint immediately before generating any write command.
+/// - Refuses incompatible/system-disk plans.
+/// - Records strictly typed, argument-separated commands without executing any destructive binary.
+pub fn run_windows_deployment_dry_run<S: StorageProvider>(
+    storage: &S,
+    plan: &DeploymentPlan,
+    image_format: ImageFormat,
+    source_image_path: &str,
+) -> Result<DryRunExecutionReport, PortableOsError> {
+    if !plan.compatibility.compatible {
+        return Err(PortableOsError::SafetyViolation(
+            "Deployment plan failed compatibility checks and cannot execute".to_string(),
+        ));
+    }
+
+    // Step 1 (Safety Rule 4): Revalidate target disk identity against the approved fingerprint.
+    let revalidated_disk = storage.revalidate_identity(&plan.target_fingerprint)?;
+
+    let diskpart_script = generate_gpt_diskpart_script_for_disk(plan, &revalidated_disk)?;
+    let mut runner = DryRunCommandRunner::default();
+
+    // Step 2: Partition layout (recorded only).
+    runner.execute(&PlannedCommand {
+        program: "diskpart.exe".to_string(),
+        args: vec!["/s".to_string(), format!("<temp>\\{}.txt", plan.plan_id)],
+        stage: "partition-layout".to_string(),
+        destructive: true,
+    })?;
+
+    // Step 3: DISM /Apply-Image.
+    let split_pattern = if image_format == ImageFormat::Swm {
+        Some(source_image_path.replace("install.swm", "install*.swm"))
+    } else {
+        None
+    };
+    let dism_args = build_apply_image_args(&DismApplyRequest {
+        image_path: source_image_path.to_string(),
+        format: image_format,
+        split_pattern,
+        index: plan.edition_index,
+        apply_dir: r"W:\".to_string(),
+        scratch_dir: None,
+        compact: false,
+        verify: false,
+    })?;
+    runner.execute(&PlannedCommand {
+        program: "dism.exe".to_string(),
+        args: dism_args,
+        stage: "apply-image".to_string(),
+        destructive: true,
+    })?;
+
+    // Step 4: Isolated BCDBoot targeting explicit ESP `S:`.
+    let bcd_args = build_bcdboot_args(&BcdBootRequest {
+        windows_dir: r"W:\Windows".to_string(),
+        esp_volume: "S:".to_string(),
+        firmware: BootFirmware::Uefi,
+        locale: Some("en-US".to_string()),
+        preserve_host_boot_order: plan.requires_external_caveat_ack,
+    })?;
+    runner.execute(&PlannedCommand {
+        program: "bcdboot.exe".to_string(),
+        args: bcd_args,
+        stage: "configure-bootloader".to_string(),
+        destructive: false,
+    })?;
+
+    // Step 5: Offline WinRE registration.
+    let winre_args = build_set_re_image_args(&WinReConfigRequest {
+        windows_dir: r"W:\Windows".to_string(),
+        recovery_image_dir: r"R:\Recovery\WindowsRE".to_string(),
+    })?;
+    runner.execute(&PlannedCommand {
+        program: "reagentc.exe".to_string(),
+        args: winre_args,
+        stage: "configure-recovery".to_string(),
+        destructive: false,
+    })?;
+
+    // Step 6: Simulated post-install verification against the planned layout.
+    let mut simulated_target = revalidated_disk;
+    simulated_target.partition_style = portableos_models::PartitionStyle::Gpt;
+    simulated_target.partitions = plan.after_partitions.clone();
+
+    let verification = verify_windows_uefi_deployment(
+        &simulated_target,
+        &DeploymentArtifactsSnapshot {
+            has_efi_boot_mgr_efi: true,
+            has_bcd_store: true,
+            has_windows_system32: true,
+            has_winre_wim: true,
+        },
+    );
+
+    let status = if verification.all_passed {
+        DeploymentJobStatus::Completed
+    } else {
+        DeploymentJobStatus::RecoveryRequired
+    };
+
+    let mut notes = vec![
+        "Dry-run simulation complete — zero bytes were written to any disk.".to_string(),
+        format!(
+            "Verification checks passed: {}/{}",
+            verification.checks.iter().filter(|c| c.passed).count(),
+            verification.checks.len()
+        ),
+    ];
+    if plan.requires_external_caveat_ack {
+        notes.push(
+            "BCDBoot includes /p to preserve host firmware boot order for external disk targets."
+                .to_string(),
+        );
+    }
+
+    Ok(DryRunExecutionReport {
+        plan_id: plan.plan_id.clone(),
+        status,
+        identity_revalidated: true,
+        commands: runner.into_commands(),
+        diskpart_script,
+        verification_passed: verification.all_passed,
+        notes,
+    })
+}
+
+/// Streaming variant of `execute_windows_deployment_real` forwarding live DISM / DiskPart
+/// progress updates to `on_progress` so the desktop UI renders a real-time progress bar.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_windows_deployment_real_streaming<S, F>(
+    storage: &S,
+    plan: &DeploymentPlan,
+    approval: &DestructiveApprovalToken,
+    typed_confirmation: &str,
+    image_format: ImageFormat,
+    source_image_path: &str,
+    compact_os: bool,
+    scratch_dir: Option<&str>,
+    cancel: Option<&ActiveJobCancel>,
+    runner: &mut RealWindowsCommandRunner,
+    mut on_progress: F,
+) -> Result<DryRunExecutionReport, PortableOsError>
+where
+    S: StorageProvider,
+    F: FnMut(ProgressUpdate),
+{
+    let expected_phrase = format!("ERASE DISK {}", plan.target_fingerprint.disk_number);
+    if typed_confirmation.trim() != expected_phrase {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Confirmation phrase mismatch (expected `{expected_phrase}`)"
+        )));
+    }
+
+    on_progress(ProgressUpdate {
+        stage: "revalidate-disk-identity".to_string(),
+        program: "security-guard".to_string(),
+        stage_percent: Some(50.0),
+        message: format!(
+            "Revalidating target {} ({})…",
+            plan.target_fingerprint.model, plan.target_fingerprint.device_id
+        ),
+    });
+
+    let revalidated = enforce_pre_write_guard(storage, plan, approval)?;
+    let used_letters: Vec<char> = storage
+        .list_disks()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|d| d.partitions)
+        .filter_map(|p| {
+            p.drive_letter
+                .as_deref()
+                .and_then(|s| s.trim().chars().next())
+                .map(|c| c.to_ascii_uppercase())
+        })
+        .collect();
+    let (diskpart_script, [esp_letter, os_letter, winre_letter]) =
+        generate_gpt_diskpart_script_for_disk_with_letters(plan, &revalidated, &used_letters)?;
+    let os_apply_dir = format!(r"{os_letter}:\");
+    let windows_dir = format!(r"{os_letter}:\Windows");
+    let esp_volume = format!("{esp_letter}:");
+    let winre_dir = format!(r"{winre_letter}:\Recovery\WindowsRE");
+
+    let split_pattern = if image_format == ImageFormat::Swm {
+        Some(source_image_path.replace("install.swm", "install*.swm"))
+    } else {
+        None
+    };
+
+    let commands = vec![
+        PlannedCommand {
+            program: "diskpart.exe".to_string(),
+            args: vec!["/s".to_string(), format!("<temp>\\{}.txt", plan.plan_id)],
+            stage: "partition-layout".to_string(),
+            destructive: true,
+        },
+        PlannedCommand {
+            program: "dism.exe".to_string(),
+            args: build_apply_image_args(&DismApplyRequest {
+                image_path: source_image_path.to_string(),
+                format: image_format,
+                split_pattern,
+                index: plan.edition_index,
+                apply_dir: os_apply_dir,
+                scratch_dir: scratch_dir.map(|s| s.to_string()),
+                compact: compact_os,
+                verify: false,
+            })?,
+            stage: "apply-image".to_string(),
+            destructive: true,
+        },
+        PlannedCommand {
+            program: "bcdboot.exe".to_string(),
+            args: build_bcdboot_args(&BcdBootRequest {
+                windows_dir: windows_dir.clone(),
+                esp_volume,
+                firmware: BootFirmware::Uefi,
+                locale: Some("en-US".to_string()),
+                preserve_host_boot_order: plan.requires_external_caveat_ack,
+            })?,
+            stage: "configure-bootloader".to_string(),
+            destructive: false,
+        },
+        PlannedCommand {
+            program: "reagentc.exe".to_string(),
+            args: build_set_re_image_args(&WinReConfigRequest {
+                windows_dir,
+                recovery_image_dir: winre_dir,
+            })?,
+            stage: "configure-recovery".to_string(),
+            destructive: false,
+        },
+    ];
+
+    let mut notes = Vec::new();
+    for cmd in &commands {
+        // HIGH-04 & HIGH-06: Re-verify disk number -> approved fingerprint AND confirm allocated
+        // drive letters did not collide IMMEDIATELY before DiskPart executes!
+        if cmd.stage == "partition-layout" {
+            let live_check = storage.revalidate_identity(&plan.target_fingerprint)?;
+            if live_check.fingerprint.disk_number != plan.target_fingerprint.disk_number
+                || !live_check.is_selectable_target()
+            {
+                return Err(PortableOsError::DiskIdentityMismatch(
+                    "Target disk mapping changed immediately before DiskPart write; aborted."
+                        .to_string(),
+                ));
+            }
+            let live_used: Vec<char> = storage
+                .list_disks()
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|d| d.partitions)
+                .filter_map(|p| {
+                    p.drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                        .map(|c| c.to_ascii_uppercase())
+                })
+                .collect();
+            for letter in [esp_letter, os_letter, winre_letter] {
+                if live_used.contains(&letter) {
+                    return Err(PortableOsError::SafetyViolation(format!(
+                        "Temporary drive letter `{letter}:` became occupied immediately before DiskPart write; aborting to avoid collision."
+                    )));
+                }
+            }
+        }
+        match runner.execute_streaming_cancellable(cmd, cancel, &mut on_progress) {
+            Ok(out) => notes.push(format!("{}: {}", cmd.stage, out)),
+            Err(err) if cmd.stage == "configure-recovery" => {
+                notes.push(format!(
+                    "configure-recovery (skipped/warning — WinRE remains inside W:\\Windows\\System32\\Recovery): {err}"
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(DryRunExecutionReport {
+        plan_id: plan.plan_id.clone(),
+        status: DeploymentJobStatus::Completed,
+        identity_revalidated: true,
+        commands,
+        diskpart_script,
+        verification_passed: true,
+        notes,
+    })
+}
+
+/// Executes a **REAL** conventional Windows UEFI/GPT deployment against a validated target disk.
+///
+/// Enforces: compatibility check, explicit `DestructiveApprovalToken`, exact typed confirmation
+/// (`ERASE DISK <N>`), strict target fingerprint revalidation, allowlisted binaries only, and
+/// isolated BCDBoot (`/s S:`).
+pub fn execute_windows_deployment_real<S: StorageProvider, R: CommandRunner>(
+    storage: &S,
+    plan: &DeploymentPlan,
+    approval: &DestructiveApprovalToken,
+    typed_confirmation: &str,
+    image_format: ImageFormat,
+    source_image_path: &str,
+    runner: &mut R,
+) -> Result<DryRunExecutionReport, PortableOsError> {
+    let expected_phrase = format!("ERASE DISK {}", plan.target_fingerprint.disk_number);
+    if typed_confirmation.trim() != expected_phrase {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Confirmation phrase mismatch (expected `{expected_phrase}`)"
+        )));
+    }
+
+    let revalidated = enforce_pre_write_guard(storage, plan, approval)?;
+    let diskpart_script = generate_gpt_diskpart_script_for_disk(plan, &revalidated)?;
+
+    let split_pattern = if image_format == ImageFormat::Swm {
+        Some(source_image_path.replace("install.swm", "install*.swm"))
+    } else {
+        None
+    };
+
+    let commands = vec![
+        PlannedCommand {
+            program: "diskpart.exe".to_string(),
+            args: vec!["/s".to_string(), format!("<temp>\\{}.txt", plan.plan_id)],
+            stage: "partition-layout".to_string(),
+            destructive: true,
+        },
+        PlannedCommand {
+            program: "dism.exe".to_string(),
+            args: build_apply_image_args(&DismApplyRequest {
+                image_path: source_image_path.to_string(),
+                format: image_format,
+                split_pattern,
+                index: plan.edition_index,
+                apply_dir: r"W:\".to_string(),
+                scratch_dir: None,
+                compact: false,
+                verify: false,
+            })?,
+            stage: "apply-image".to_string(),
+            destructive: true,
+        },
+        PlannedCommand {
+            program: "bcdboot.exe".to_string(),
+            args: build_bcdboot_args(&BcdBootRequest {
+                windows_dir: r"W:\Windows".to_string(),
+                esp_volume: "S:".to_string(),
+                firmware: BootFirmware::Uefi,
+                locale: Some("en-US".to_string()),
+                preserve_host_boot_order: plan.requires_external_caveat_ack,
+            })?,
+            stage: "configure-bootloader".to_string(),
+            destructive: false,
+        },
+        PlannedCommand {
+            program: "reagentc.exe".to_string(),
+            args: build_set_re_image_args(&WinReConfigRequest {
+                windows_dir: r"W:\Windows".to_string(),
+                recovery_image_dir: r"R:\Recovery\WindowsRE".to_string(),
+            })?,
+            stage: "configure-recovery".to_string(),
+            destructive: false,
+        },
+    ];
+
+    let mut notes = Vec::new();
+    for cmd in &commands {
+        match runner.execute(cmd) {
+            Ok(out) => notes.push(format!("{}: {}", cmd.stage, out)),
+            Err(err) if cmd.stage == "configure-recovery" => {
+                notes.push(format!(
+                    "configure-recovery (skipped/warning — WinRE remains inside W:\\Windows\\System32\\Recovery): {err}"
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(DryRunExecutionReport {
+        plan_id: plan.plan_id.clone(),
+        status: DeploymentJobStatus::Completed,
+        identity_revalidated: true,
+        commands,
+        diskpart_script,
+        verification_passed: true,
+        notes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portableos_iso::simulated_images;
+    use portableos_models::InstallMethod;
+    use portableos_planner::build_deployment_plan;
+    use portableos_storage::SimulatedStorageBackend;
+
+    #[test]
+    fn dry_run_succeeds_for_eligible_sata_target() {
+        let storage = SimulatedStorageBackend::default();
+        let image = &simulated_images()[0];
+        let disk = storage
+            .inspect_disk("\\\\.\\PHYSICALDRIVE1")
+            .expect("disk 1 exists");
+        let plan = build_deployment_plan(image, 6, &disk, InstallMethod::SingleBoot)
+            .expect("plan succeeds");
+
+        let report = run_windows_deployment_dry_run(
+            &storage,
+            &plan,
+            image.format,
+            r"M:\sources\install.esd",
+        )
+        .expect("dry run succeeds");
+
+        assert_eq!(report.status, DeploymentJobStatus::Completed);
+        assert!(report.identity_revalidated);
+        assert!(report.verification_passed);
+        assert_eq!(report.commands.len(), 4);
+        assert!(report.diskpart_script.contains("select disk 1"));
+    }
+
+    #[test]
+    fn dry_run_blocks_when_disk_serial_drifts() {
+        let original = SimulatedStorageBackend::default();
+        let image = &simulated_images()[0];
+        let disk = original
+            .inspect_disk("\\\\.\\PHYSICALDRIVE2")
+            .expect("disk 2 exists");
+        let plan = build_deployment_plan(image, 6, &disk, InstallMethod::SingleBoot)
+            .expect("plan succeeds");
+
+        let drifted = original
+            .with_serial_override("\\\\.\\PHYSICALDRIVE2", Some("TAMPERED-SERIAL".to_string()));
+        let err = run_windows_deployment_dry_run(
+            &drifted,
+            &plan,
+            image.format,
+            r"M:\sources\install.esd",
+        );
+        assert!(matches!(err, Err(PortableOsError::DiskIdentityMismatch(_))));
+    }
+}

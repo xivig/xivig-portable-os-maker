@@ -1,0 +1,12 @@
+[package]
+name = "portableos-iso"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+portableos-models = { path = "../portableos-models" }
+portableos-errors = { path = "../portableos-errors" }
