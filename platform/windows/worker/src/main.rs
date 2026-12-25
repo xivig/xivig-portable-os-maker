@@ -43,7 +43,8 @@ use windows_engine::{
     execute_clone_migration_real_streaming, execute_partition_operation_streaming,
 };
 use windows_engine::{
-    execute_windows_deployment_real_streaming, generate_gpt_diskpart_script_for_disk_with_letters,
+    collect_used_drive_letters, execute_windows_deployment_real_streaming,
+    generate_gpt_diskpart_script_for_disk_with_letters,
     validate_windows_deploy_script_against_plan, ProgressUpdate, RealWindowsCommandRunner,
 };
 
@@ -382,18 +383,7 @@ fn run_request(
             );
             verify_digest(&req.expected_plan_digest, &actual_digest)?;
 
-            let used_letters: Vec<char> = storage
-                .list_disks()
-                .unwrap_or_default()
-                .into_iter()
-                .flat_map(|d| d.partitions)
-                .filter_map(|p| {
-                    p.drive_letter
-                        .as_deref()
-                        .and_then(|s| s.trim().chars().next())
-                        .map(|c| c.to_ascii_uppercase())
-                })
-                .collect();
+            let used_letters = collect_used_drive_letters(&storage);
             let (script, [esp_l, os_l, winre_l]) =
                 generate_gpt_diskpart_script_for_disk_with_letters(&plan, &disk, &used_letters)?;
             validate_windows_deploy_script_against_plan(

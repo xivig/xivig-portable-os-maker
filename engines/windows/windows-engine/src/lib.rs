@@ -16,10 +16,11 @@ pub use clone::{
     CloneMigrationPlan, CloneMode,
 };
 pub use diskpart::{
-    allocate_free_drive_letters, generate_gpt_diskpart_script,
+    allocate_free_drive_letters, collect_used_drive_letters, generate_gpt_diskpart_script,
     generate_gpt_diskpart_script_for_disk, generate_gpt_diskpart_script_for_disk_with_letters,
     generate_gpt_diskpart_script_with_strategy,
-    generate_gpt_diskpart_script_with_strategy_and_letters, PartitionMediaStrategy,
+    generate_gpt_diskpart_script_with_strategy_and_letters, parse_mounted_devices_letters,
+    PartitionMediaStrategy,
 };
 use dism_adapter::{build_apply_image_args, DismApplyRequest};
 pub use partition_ops::{
@@ -208,18 +209,7 @@ where
     });
 
     let revalidated = enforce_pre_write_guard(storage, plan, approval)?;
-    let used_letters: Vec<char> = storage
-        .list_disks()
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|d| d.partitions)
-        .filter_map(|p| {
-            p.drive_letter
-                .as_deref()
-                .and_then(|s| s.trim().chars().next())
-                .map(|c| c.to_ascii_uppercase())
-        })
-        .collect();
+    let used_letters = collect_used_drive_letters(storage);
     let (diskpart_script, [esp_letter, os_letter, winre_letter]) =
         generate_gpt_diskpart_script_for_disk_with_letters(plan, &revalidated, &used_letters)?;
     let os_apply_dir = format!(r"{os_letter}:\");

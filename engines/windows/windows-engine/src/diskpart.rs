@@ -26,6 +26,83 @@ impl PartitionMediaStrategy {
     }
 }
 
+/// Parses drive letters from `reg.exe query HKLM\SYSTEM\MountedDevices` output
+/// (`\DosDevices\X:`), catching hidden/stale ESP mappings and virtual DVD letters.
+pub fn parse_mounted_devices_letters(output: &str) -> Vec<char> {
+    let mut letters = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(r"\DosDevices\") {
+            let mut chars = rest.chars();
+            if let (Some(ch), Some(':')) = (chars.next(), chars.next()) {
+                let up = ch.to_ascii_uppercase();
+                if up.is_ascii_uppercase() && !letters.contains(&up) {
+                    letters.push(up);
+                }
+            }
+        }
+    }
+    letters
+}
+
+/// Collects every currently occupied OR registry-reserved Windows drive letter by unioning:
+/// 1. `storage.list_disks()` partition assignments
+/// 2. Live DOS roots (`A:\`..`Z:\`)
+/// 3. Read-only `HKLM\SYSTEM\MountedDevices` `\DosDevices\X:` entries (catches stale ESP `S:`
+///    and unmounted virtual DVD reservations that `Get-Partition` / `Get-Volume` miss!)
+pub fn collect_used_drive_letters<S: portableos_storage::StorageProvider>(
+    storage: &S,
+) -> Vec<char> {
+    let mut used = Vec::new();
+    let mut push_unique = |ch: char| {
+        let up = ch.to_ascii_uppercase();
+        if up.is_ascii_uppercase() && !used.contains(&up) {
+            used.push(up);
+        }
+    };
+
+    for disk in storage.list_disks().unwrap_or_default() {
+        for part in disk.partitions {
+            if let Some(ch) = part
+                .drive_letter
+                .as_deref()
+                .and_then(|s| s.trim().chars().next())
+            {
+                push_unique(ch);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for ch in 'A'..='Z' {
+            if std::path::Path::new(&format!(r"{ch}:\")).exists() {
+                push_unique(ch);
+            }
+        }
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let reg_exe = std::path::PathBuf::from(system_root)
+            .join("System32")
+            .join("reg.exe");
+        if let Ok(output) = std::process::Command::new(reg_exe)
+            .args(["query", r"HKLM\SYSTEM\MountedDevices"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for ch in parse_mounted_devices_letters(&text) {
+                push_unique(ch);
+            }
+        }
+    }
+
+    used
+}
+
 /// Allocates `count` collision-free temporary Windows drive letters (preferring `S`, `W`, `R`,
 /// falling back across `Z..=D`, and NEVER selecting `A`, `B`, or `C`).
 pub fn allocate_free_drive_letters(
@@ -385,6 +462,19 @@ mod tests {
         assert!(!letters.contains(&'C'));
         assert!(!letters.contains(&'S'));
         assert!(!letters.contains(&'W'));
+    }
+
+    #[test]
+    fn parses_dosdevices_letters_from_reg_output() {
+        let sample = r"
+HKEY_LOCAL_MACHINE\SYSTEM\MountedDevices
+    \DosDevices\C:    REG_BINARY    444D494F
+    \DosDevices\S:    REG_BINARY    444D494F
+    \DosDevices\k:    REG_BINARY    5C003F00
+    ??\Volume{abc}    REG_BINARY    11223344
+";
+        let letters = parse_mounted_devices_letters(sample);
+        assert_eq!(letters, vec!['C', 'S', 'K']);
     }
 
     #[test]
