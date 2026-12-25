@@ -61,7 +61,7 @@ foreach ($p in $allParts) {
     isSystem = [bool]$p.IsSystem
     label = if ($v -and $v.FileSystemLabel) { [string]$v.FileSystemLabel } else { '' }
     filesystem = if ($v -and $v.FileSystem) { [string]$v.FileSystem } else { '' }
-    sizeRemainingBytes = if ($v -and $null -ne $v.SizeRemaining) { [uint64]$v.SizeRemaining } else { $null }
+    sizeRemainingBytes = if ($v -and $null -ne $v.SizeRemaining -and ([string]$v.SizeRemaining -match '^\d+$')) { [uint64]$v.SizeRemaining } else { $null }
   })
 }
 $pdByNum = @{}
@@ -90,7 +90,7 @@ $disks = @(Get-Disk | Sort-Object Number | ForEach-Object {
     capacityBytes = [uint64]$d.Size
     busType = [string]$d.BusType
     physicalMediaType = if ($pd -and $pd.MediaType) { [string]$pd.MediaType } else { '' }
-    spindleSpeed = if ($pd -and $null -ne $pd.SpindleSpeed) { [uint32]$pd.SpindleSpeed } else { $null }
+    spindleSpeed = if ($pd -and $null -ne $pd.SpindleSpeed -and ([string]$pd.SpindleSpeed -match '^\d+$')) { [uint32]$pd.SpindleSpeed } else { $null }
     cimMediaType = if ($wd -and $wd.MediaType) { [string]$wd.MediaType } else { '' }
     pnpDeviceId = if ($wd -and $wd.PNPDeviceID) { [string]$wd.PNPDeviceID } else { '' }
     partitionStyle = [string]$d.PartitionStyle
