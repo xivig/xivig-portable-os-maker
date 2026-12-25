@@ -90,6 +90,9 @@ export function DeployView() {
     selectedPartitionId,
     installMethod,
     planApproved,
+    isScanningDisks,
+    lastScanError,
+    refreshDisks,
     setSelectedDeviceId,
     setSelectedImageId,
     addLocalImage,
@@ -173,18 +176,6 @@ export function DeployView() {
     setDryRunError(null);
   }, [plan?.planId, installMethod]);
 
-  if (!selectedDisk || !selectedImage || !plan) {
-    return (
-      <div className="xv-panel">
-        <div className="xv-section-label">OS Deployment Planner</div>
-        <p className="small xv-text-secondary mb-0">
-          Waiting for live physical disks and installation image metadata. Launch the
-          Xivig PortableOS desktop executable to inspect connected storage devices.
-        </p>
-      </div>
-    );
-  }
-
   const handleBrowseIso = async () => {
     setDryRunError(null);
     if (!isTauriRuntime()) {
@@ -207,6 +198,103 @@ export function DeployView() {
       setIsoBusy(false);
     }
   };
+
+  if (!selectedDisk || !selectedImage || !plan) {
+    if (!isTauriRuntime()) {
+      return (
+        <div className="xv-panel d-flex flex-column gap-2">
+          <div className="xv-eyebrow">Deployment Studio</div>
+          <h1 className="xv-page-title mb-1">OS Deployment Planner</h1>
+          <p className="small xv-text-secondary mb-0">
+            This page requires the native desktop runtime to inspect physical disks and local
+            ISO/WIM media. Launch <code>Xivig-PortableOS-1.0.0.exe</code> (or run{" "}
+            <code>pnpm tauri dev</code>) instead of opening the frontend in a browser.
+          </p>
+        </div>
+      );
+    }
+
+    return (
+      <div className="d-flex flex-column gap-4">
+        <div>
+          <div className="xv-eyebrow">Deployment Studio</div>
+          <h1 className="xv-page-title">OS Deployment Planner</h1>
+          <p className="small xv-text-secondary mb-0 mt-1">
+            Production builds do not ship simulated demo images. Select a real local Windows
+            installation image and target disk to build a deployment plan.
+          </p>
+        </div>
+
+        <div className="xv-panel d-flex flex-column gap-3">
+          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div className="xv-section-label mb-0">
+              {!selectedDisk
+                ? "Step 1 — Scanning Physical Storage"
+                : "Step 1 — Select Installation Image"}
+            </div>
+            <span className={`xv-badge ${selectedDisk ? "xv-badge--safe" : "xv-badge--warn"}`}>
+              {isScanningDisks
+                ? "Scanning…"
+                : `${disks.length} physical disk${disks.length === 1 ? "" : "s"} detected`}
+            </span>
+          </div>
+
+          <p className="small xv-text-secondary mb-0">
+            {!selectedDisk
+              ? "No physical disks have been loaded yet. Click Rescan Disks to retry the read-only Windows storage query."
+              : "Live physical disks are ready. Choose a local .iso, .wim, .esd, or .swm image to inspect editions, check compatibility, and generate the exact GPT deployment plan."}
+          </p>
+
+          {lastScanError && (
+            <div
+              className="small p-2 px-3 rounded-3"
+              role="alert"
+              style={{
+                backgroundColor: "rgba(239, 68, 68, 0.12)",
+                border: "1px solid rgba(239, 68, 68, 0.4)",
+                color: "var(--xv-text-primary)",
+              }}
+            >
+              <strong>Storage scan error:</strong> {lastScanError}
+            </div>
+          )}
+
+          {dryRunError && (
+            <div
+              className="small p-2 px-3 rounded-3"
+              role="alert"
+              style={{
+                backgroundColor: "rgba(239, 68, 68, 0.12)",
+                border: "1px solid rgba(239, 68, 68, 0.4)",
+                color: "var(--xv-text-primary)",
+              }}
+            >
+              {dryRunError}
+            </div>
+          )}
+
+          <div className="d-flex flex-wrap gap-2">
+            <button
+              type="button"
+              className="btn btn-sm xv-btn-primary-glow"
+              disabled={isoBusy}
+              onClick={() => void handleBrowseIso()}
+            >
+              {isoBusy ? "Inspecting Image…" : "Select Local ISO / WIM / ESD / SWM…"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm xv-btn-ghost"
+              disabled={isScanningDisks}
+              onClick={() => void refreshDisks()}
+            >
+              {isScanningDisks ? "Scanning Disks…" : "Rescan Disks"}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const localSourcePath = localImagePaths[selectedImage.id];
   const expectedPhrase = `ERASE DISK ${selectedDisk.fingerprint.diskNumber}`;
