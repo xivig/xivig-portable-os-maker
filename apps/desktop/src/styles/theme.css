@@ -1171,3 +1171,74 @@ pre,
   border-color: var(--xv-accent);
   color: var(--xv-accent-bright);
 }
+
+/* ==================== Live Transfer Telemetry & Sparkline ==================== */
+
+.xv-tele-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.xv-tele-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+@media (max-width: 767px) {
+  .xv-tele-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.xv-tele-kpi {
+  padding: 0.62rem 0.78rem;
+  border-radius: 10px;
+  background: var(--xv-surface-subtle);
+  border: 1px solid var(--xv-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.xv-tele-label {
+  font-size: 0.66rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--xv-text-muted);
+}
+
+.xv-tele-value {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--xv-text-primary);
+  line-height: 1.25;
+}
+
+.xv-tele-sub {
+  font-size: 0.68rem;
+  color: var(--xv-text-secondary);
+}
+
+.xv-tele-chart-box {
+  padding: 0.7rem 0.85rem 0.6rem;
+  border-radius: 11px;
+  background: var(--xv-surface-subtle);
+  border: 1px solid var(--xv-border-subtle);
+}
+
+.xv-tele-svg {
+  width: 100%;
+  height: 74px;
+  display: block;
+}
+
+.xv-tele-chart-empty {
+  height: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}

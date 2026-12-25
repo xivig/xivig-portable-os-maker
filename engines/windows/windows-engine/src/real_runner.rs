@@ -1188,11 +1188,11 @@ impl RealWindowsCommandRunner {
                     let mut last_change_time = Instant::now();
 
                     while !stop_ref.load(Ordering::Relaxed) {
-                        for _ in 0..16 {
+                        for _ in 0..10 {
                             if stop_ref.load(Ordering::Relaxed) {
                                 return;
                             }
-                            std::thread::sleep(Duration::from_millis(310));
+                            std::thread::sleep(Duration::from_millis(300));
                         }
                         if stop_ref.load(Ordering::Relaxed) {
                             return;
@@ -1231,9 +1231,10 @@ impl RealWindowsCommandRunner {
                                 )
                             } else {
                                 format!(
-                                    "{drive}:\\ {:.2} GiB written · {:.2} MB/s · est. {est_pct:.0}% ({} elapsed)",
+                                    "{drive}:\\ {:.2} GiB written · {:.2} MB/s (avg {:.2} MB/s) · est. {est_pct:.0}% ({} elapsed)",
                                     used as f64 / GIB_F64,
                                     rate_mb_s,
+                                    avg_mb_s,
                                     format_duration_short(elapsed_secs),
                                 )
                             };

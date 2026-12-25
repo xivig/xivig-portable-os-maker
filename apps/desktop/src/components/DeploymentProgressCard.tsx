@@ -1,5 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  formatEta,
+  formatTransferStatusLabel,
+  parseTransferMetrics,
+  type TransferStatusKind,
+} from "../lib/transferTelemetry";
 import type { DeploymentProgressEvent } from "../types";
+
+const MAX_SPEED_SAMPLES = 40;
 
 function formatElapsed(seconds: number): string {
   const hrs = Math.floor(seconds / 3600);
@@ -21,9 +29,26 @@ export function DeploymentProgressCard({
   onCancel,
 }: DeploymentProgressCardProps) {
   const [localElapsed, setLocalElapsed] = useState(0);
+  const [speedHistory, setSpeedHistory] = useState<number[]>([]);
+  const [peakRate, setPeakRate] = useState(0);
+  const [lastWrittenGiB, setLastWrittenGiB] = useState<number | null>(null);
+  const [lastDrive, setLastDrive] = useState<string | null>(null);
+  const [lastAvgRate, setLastAvgRate] = useState<number | null>(null);
+  const [lastStatus, setLastStatus] = useState<TransferStatusKind>("preparing");
+
   const isError = Boolean(progress?.error);
   const isDone = Boolean(progress?.done && !isError);
   const jobId = progress?.jobId;
+  const currentMessage = progress?.message ?? "";
+
+  useEffect(() => {
+    setSpeedHistory([]);
+    setPeakRate(0);
+    setLastWrittenGiB(null);
+    setLastDrive(null);
+    setLastAvgRate(null);
+    setLastStatus("preparing");
+  }, [jobId]);
 
   useEffect(() => {
     if (!busy || isDone || isError) return;
@@ -39,10 +64,89 @@ export function DeploymentProgressCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobId, busy, isDone, isError]);
 
+  useEffect(() => {
+    if (!currentMessage) return;
+    const sample = parseTransferMetrics(currentMessage);
+    if (!sample) return;
+    setLastDrive(sample.drive);
+    setLastWrittenGiB(sample.writtenGiB);
+    setLastStatus(sample.status);
+    if (sample.avgMBs !== null) {
+      setLastAvgRate(sample.avgMBs);
+    }
+    setPeakRate((prev) => (sample.rateMBs > prev ? sample.rateMBs : prev));
+    setSpeedHistory((prev) => {
+      const next = [...prev, sample.rateMBs];
+      return next.length > MAX_SPEED_SAMPLES ? next.slice(next.length - MAX_SPEED_SAMPLES) : next;
+    });
+  }, [currentMessage]);
+
+  const displayedElapsed = Math.max(localElapsed, progress?.elapsedSeconds ?? 0);
+  const currentRate =
+    speedHistory.length > 0 ? (speedHistory[speedHistory.length - 1] ?? null) : null;
+  const computedAvg =
+    lastAvgRate !== null
+      ? lastAvgRate
+      : lastWrittenGiB !== null && displayedElapsed >= 5
+        ? (lastWrittenGiB * 1024) / displayedElapsed
+        : null;
+  const effectiveStatus: TransferStatusKind = isError
+    ? "error"
+    : isDone
+      ? "done"
+      : lastStatus;
+  const etaLabel =
+    isDone
+      ? "Complete"
+      : lastWrittenGiB !== null && computedAvg !== null
+        ? formatEta(lastWrittenGiB, computedAvg) ?? "Calculating…"
+        : "Measuring…";
+
+  const spark = useMemo(() => {
+    const width = 360;
+    const height = 74;
+    const padY = 8;
+    const maxVal = Math.max(...speedHistory, peakRate, 1);
+    if (speedHistory.length === 0) {
+      return { width, height, line: "", area: "", avgY: height / 2, maxVal };
+    }
+    const pts = speedHistory.map((v, i) => {
+      const x =
+        speedHistory.length === 1
+          ? width / 2
+          : (i / (speedHistory.length - 1)) * width;
+      const y = height - padY - (v / maxVal) * (height - padY * 2);
+      return { x, y };
+    });
+    const line = pts
+      .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+      .join(" ");
+    const firstPt = pts[0];
+    const lastPt = pts[pts.length - 1];
+    const area =
+      firstPt && lastPt
+        ? `${line} L${lastPt.x.toFixed(1)},${height} L${firstPt.x.toFixed(1)},${height} Z`
+        : "";
+    const avgVal = computedAvg ?? 0;
+    const avgY = height - padY - (Math.min(avgVal, maxVal) / maxVal) * (height - padY * 2);
+    return { width, height, line, area, avgY, maxVal };
+  }, [speedHistory, peakRate, computedAvg]);
+
   if (!progress && !busy) return null;
 
   const pct = Math.max(0, Math.min(100, progress?.percent ?? 0));
-  const displayedElapsed = Math.max(localElapsed, progress?.elapsedSeconds ?? 0);
+  const strokeColor = isError
+    ? "var(--xv-danger)"
+    : isDone
+      ? "var(--xv-success)"
+      : effectiveStatus === "slow" || effectiveStatus === "io-wait"
+        ? "var(--xv-amber)"
+        : "var(--xv-accent)";
+
+  const showTelemetryPanel =
+    speedHistory.length > 0 ||
+    progress?.stage === "apply-image" ||
+    progress?.stage === "mirror-os-files";
 
   return (
     <div
@@ -61,13 +165,7 @@ export function DeploymentProgressCard({
         <div className="d-flex align-items-center gap-2">
           <span
             className={`xv-status-dot ${!isDone && !isError ? "xv-status-dot--live" : ""}`}
-            style={{
-              backgroundColor: isError
-                ? "var(--xv-danger)"
-                : isDone
-                  ? "var(--xv-success)"
-                  : "var(--xv-accent)",
-            }}
+            style={{ backgroundColor: strokeColor }}
           />
           <span className="xv-section-label mb-0">
             {progress?.stageLabel ?? "Initializing…"}
@@ -126,6 +224,123 @@ export function DeploymentProgressCard({
           }}
         />
       </div>
+
+      {showTelemetryPanel && (
+        <div className="xv-tele-wrap mb-3">
+          <div className="xv-tele-kpis">
+            <div className="xv-tele-kpi">
+              <div className="xv-tele-label">
+                Written {lastDrive ? `(${lastDrive}:\\)` : ""}
+              </div>
+              <div className="xv-tele-value font-monospace">
+                {lastWrittenGiB !== null ? `${lastWrittenGiB.toFixed(2)} GiB` : "—"}
+              </div>
+              <div className="xv-tele-sub">est. ~20.0 GiB total</div>
+            </div>
+
+            <div className="xv-tele-kpi">
+              <div className="xv-tele-label">Write Speed</div>
+              <div className="xv-tele-value font-monospace" style={{ color: strokeColor }}>
+                {currentRate !== null ? `${currentRate.toFixed(2)} MB/s` : "—"}
+              </div>
+              <div className="xv-tele-sub font-monospace">
+                Peak {peakRate > 0 ? `${peakRate.toFixed(2)} MB/s` : "—"}
+              </div>
+            </div>
+
+            <div className="xv-tele-kpi">
+              <div className="xv-tele-label">Average / ETA</div>
+              <div className="xv-tele-value font-monospace">
+                {computedAvg !== null ? `${computedAvg.toFixed(2)} MB/s` : "—"}
+              </div>
+              <div className="xv-tele-sub font-monospace">ETA {etaLabel}</div>
+            </div>
+
+            <div className="xv-tele-kpi">
+              <div className="xv-tele-label">Transfer State</div>
+              <div className="xv-tele-value">
+                <span
+                  className={`xv-badge ${
+                    effectiveStatus === "done"
+                      ? "xv-badge--safe"
+                      : effectiveStatus === "error"
+                        ? "xv-badge--danger"
+                        : effectiveStatus === "slow" || effectiveStatus === "io-wait"
+                          ? "xv-badge--warn"
+                          : "xv-badge--info"
+                  }`}
+                >
+                  {formatTransferStatusLabel(effectiveStatus)}
+                </span>
+              </div>
+              <div className="xv-tele-sub">
+                {speedHistory.length > 0
+                  ? `${speedHistory.length} live sample${speedHistory.length === 1 ? "" : "s"}`
+                  : "DISM pass 1: dirs"}
+              </div>
+            </div>
+          </div>
+
+          <div className="xv-tele-chart-box">
+            <div className="d-flex justify-content-between align-items-center mb-1">
+              <span className="xv-tele-label mb-0">Live Write Speed (MB/s)</span>
+              <span className="xv-tele-sub font-monospace">
+                Scale 0 – {spark.maxVal.toFixed(1)} MB/s
+              </span>
+            </div>
+            {speedHistory.length === 0 ? (
+              <div className="xv-tele-chart-empty small xv-text-secondary">
+                Waiting for first volume write sample (DISM creates folders first)…
+              </div>
+            ) : (
+              <svg
+                className="xv-tele-svg"
+                viewBox={`0 0 ${spark.width} ${spark.height}`}
+                preserveAspectRatio="none"
+                role="img"
+                aria-label="Live write speed sparkline chart"
+              >
+                <defs>
+                  <linearGradient id="xvSpeedGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={strokeColor} stopOpacity="0.34" />
+                    <stop offset="100%" stopColor={strokeColor} stopOpacity="0.02" />
+                  </linearGradient>
+                </defs>
+                <line
+                  x1="0"
+                  y1={spark.height * 0.5}
+                  x2={spark.width}
+                  y2={spark.height * 0.5}
+                  stroke="currentColor"
+                  strokeOpacity="0.1"
+                  strokeDasharray="3 4"
+                />
+                {computedAvg !== null && computedAvg > 0 && (
+                  <line
+                    x1="0"
+                    y1={spark.avgY}
+                    x2={spark.width}
+                    y2={spark.avgY}
+                    stroke={strokeColor}
+                    strokeOpacity="0.45"
+                    strokeDasharray="4 3"
+                    strokeWidth="1"
+                  />
+                )}
+                <path d={spark.area} fill="url(#xvSpeedGrad)" />
+                <path
+                  d={spark.line}
+                  fill="none"
+                  stroke={strokeColor}
+                  strokeWidth="2.2"
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                />
+              </svg>
+            )}
+          </div>
+        </div>
+      )}
 
       <div
         className={`font-monospace small px-3 py-2 rounded-3 ${
