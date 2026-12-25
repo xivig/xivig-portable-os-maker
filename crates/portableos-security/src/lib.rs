@@ -6,7 +6,8 @@ pub mod secure_fs;
 pub mod worker_auth;
 
 pub use approval::{
-    compute_canonical_plan_digest, ApprovalStore, IssuedApproval, APPROVAL_TTL_SECONDS,
+    canonical_deployment_plan_json, compute_canonical_plan_digest, ApprovalStore, IssuedApproval,
+    APPROVAL_TTL_SECONDS,
 };
 use portableos_errors::PortableOsError;
 use portableos_models::{DeploymentPlan, DiskInfo};

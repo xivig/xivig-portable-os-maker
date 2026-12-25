@@ -21,8 +21,8 @@ use portableos_core::sha256_str;
 use portableos_errors::PortableOsError;
 use portableos_planner::build_deployment_plan;
 use portableos_security::{
-    compute_canonical_plan_digest, compute_progress_mac_hex, compute_result_mac_hex,
-    validate_safe_input_path,
+    canonical_deployment_plan_json, compute_canonical_plan_digest, compute_progress_mac_hex,
+    compute_result_mac_hex, validate_safe_input_path,
 };
 use portableos_storage::StorageProvider;
 use portableos_win_storage::{
@@ -370,8 +370,7 @@ fn run_request(
             let plan =
                 build_deployment_plan(&verified_image, edition_index, &disk, install_method)?;
             let expected_phrase = format!("ERASE DISK {}", disk.fingerprint.disk_number);
-            let canonical = serde_json::to_string(&plan)
-                .map_err(|e| PortableOsError::ParseError(format!("canonical plan json: {e}")))?;
+            let canonical = canonical_deployment_plan_json(&plan)?;
             let actual_digest = compute_canonical_plan_digest(
                 "windows-deploy",
                 &plan.plan_id,

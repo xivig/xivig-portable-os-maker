@@ -18,7 +18,7 @@ use portableos_recovery::{
     diagnose_interruption, load_latest_checkpoints, record_checkpoint, DeploymentCheckpoint,
     DeploymentStage, RecoveryDiagnosis,
 };
-use portableos_security::{ApprovalStore, IssuedApproval};
+use portableos_security::{canonical_deployment_plan_json, ApprovalStore, IssuedApproval};
 use portableos_storage::StorageProvider;
 use portableos_win_storage::{
     compute_file_sha256, dismount_local_image, inspect_local_image, pick_local_image_file,
@@ -338,7 +338,7 @@ pub async fn issue_destructive_approval(
                 let plan =
                     build_deployment_plan(&local_image, edition_index, &disk, install_method)?;
                 let expected = format!("ERASE DISK {}", disk.fingerprint.disk_number);
-                let json = canonical_json(&plan)?;
+                let json = canonical_deployment_plan_json(&plan)?;
                 store.issue(
                     "windows-deploy",
                     &plan.plan_id,
@@ -479,7 +479,7 @@ pub async fn run_windows_real(
         let disk = storage.inspect_disk(&device_id)?;
         let plan = build_deployment_plan(&local_image, edition_index, &disk, install_method)?;
         let expected_phrase = format!("ERASE DISK {}", plan.target_fingerprint.disk_number);
-        let plan_json = canonical_json(&plan)?;
+        let plan_json = canonical_deployment_plan_json(&plan)?;
         let (approval, plan_digest) = store.consume(
             &approval_id,
             "windows-deploy",

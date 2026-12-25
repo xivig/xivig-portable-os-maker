@@ -10,7 +10,7 @@
 use crate::DestructiveApprovalToken;
 use portableos_core::{csprng_hex, sha256_str};
 use portableos_errors::PortableOsError;
-use portableos_models::DiskFingerprint;
+use portableos_models::{DeploymentPlan, DiskFingerprint};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,20 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Serializes a `DeploymentPlan` into canonical JSON for approval digest hashing,
+/// normalizing out ONLY volatile live free-space telemetry (`before_partitions[i].used_bytes`)
+/// that drifts on active NTFS volumes between approval, execution, and UAC elevation.
+/// All identity, partition geometry, GUID, label, filesystem, compatibility, step, and
+/// target layout fields remain 100% locked under SHA-256.
+pub fn canonical_deployment_plan_json(plan: &DeploymentPlan) -> Result<String, PortableOsError> {
+    let mut normalized = plan.clone();
+    for part in &mut normalized.before_partitions {
+        part.used_bytes = 0;
+    }
+    serde_json::to_string(&normalized)
+        .map_err(|e| PortableOsError::ParseError(format!("canonical plan json: {e}")))
 }
 
 /// Computes a versioned SHA-256 digest covering the COMPLETE canonical serialized plan.
@@ -289,5 +303,68 @@ mod tests {
                 plan_json,
             )
             .is_err());
+    }
+
+    #[test]
+    fn canonical_plan_ignores_volatile_used_bytes_but_locks_identity_and_layout() {
+        use portableos_models::{
+            CompatibilityReport, ExecutionStep, ExecutionStepKind, FilesystemType, InstallMethod,
+            PartitionInfo, PartitionRole,
+        };
+        let fp = sample_fp();
+        let make_plan = |used_bytes: u64, size_bytes: u64| DeploymentPlan {
+            plan_id: "plan-d6".to_string(),
+            profile_id: "win-uefi-gpt".to_string(),
+            image_id: "local-1".to_string(),
+            edition_index: 1,
+            edition_name: "Windows 11 Pro".to_string(),
+            install_method: InstallMethod::SingleBoot,
+            target_fingerprint: fp.clone(),
+            compatibility: CompatibilityReport {
+                compatible: true,
+                checks: vec![],
+            },
+            before_partitions: vec![PartitionInfo {
+                id: "disk6-part3".to_string(),
+                index: Some(3),
+                label: "OS".to_string(),
+                filesystem: FilesystemType::Ntfs,
+                role: PartitionRole::Data,
+                offset_bytes: 121_634_816,
+                size_bytes,
+                used_bytes,
+                drive_letter: Some("J:".to_string()),
+                partition_guid: Some("{abc}".to_string()),
+                is_boot: false,
+                is_system: false,
+            }],
+            after_partitions: vec![],
+            steps: vec![ExecutionStep {
+                order: 1,
+                kind: ExecutionStepKind::RevalidateDiskIdentity,
+                description: "Revalidate".to_string(),
+                destructive: false,
+                target_role: None,
+            }],
+            destructive_summary: vec![],
+            requires_external_caveat_ack: true,
+            dry_run_only: false,
+        };
+
+        let j1 = canonical_deployment_plan_json(&make_plan(100_000_000, 238_970_470_400))
+            .expect("serialize 1");
+        let j2 = canonical_deployment_plan_json(&make_plan(100_008_192, 238_970_470_400))
+            .expect("serialize 2");
+        assert_eq!(
+            j1, j2,
+            "live NTFS free-space drift must not invalidate approval"
+        );
+
+        let j_diff_size = canonical_deployment_plan_json(&make_plan(100_000_000, 238_970_474_496))
+            .expect("serialize 3");
+        assert_ne!(
+            j1, j_diff_size,
+            "partition size drift MUST invalidate approval"
+        );
     }
 }

@@ -13,3 +13,4 @@ portableos-models = { path = "../portableos-models" }
 portableos-errors = { path = "../portableos-errors" }
 portableos-storage = { path = "../portableos-storage" }
 serde.workspace = true
+serde_json.workspace = true
