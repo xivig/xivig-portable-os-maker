@@ -378,6 +378,8 @@ where
     let ps_cmd = format!(
         r#"
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -492,7 +494,7 @@ try {{
             };
             match frame {
                 WorkerPipeMessage::Progress(p) => {
-                    if verify_progress_mac(
+                    if let Err(err) = verify_progress_mac(
                         &key,
                         &request_id,
                         expected_plan_digest,
@@ -501,9 +503,9 @@ try {{
                         p.stage_percent,
                         &p.message,
                         &p.mac_hex,
-                    )
-                    .is_ok()
-                    {
+                    ) {
+                        tracing::warn!(%err, stage = %p.stage, "Dropped worker progress frame failing HMAC");
+                    } else {
                         on_progress(ProgressUpdate {
                             stage: p.stage,
                             program: p.program,
