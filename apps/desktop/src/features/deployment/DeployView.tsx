@@ -2,6 +2,11 @@ import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useState } from "react";
 import { DeploymentProgressCard } from "../../components/DeploymentProgressCard";
 import {
+  confirmRealDeployAlert,
+  showDeploySuccessAlert,
+  showErrorAlert,
+} from "../../lib/alerts";
+import {
   formatBusLabel,
   formatBytesGiB,
   isSelectableTarget,
@@ -322,6 +327,17 @@ export function DeployView() {
         if (!localSourcePath) {
           throw new Error("Select a real local ISO/WIM/ESD file before Real Execution.");
         }
+        const confirmed = await confirmRealDeployAlert({
+          disk: selectedDisk,
+          image: selectedImage,
+          editionName: plan.editionName,
+          sourcePath: localSourcePath,
+          expectedSha256,
+        });
+        if (!confirmed) {
+          setLiveProgress(null);
+          return;
+        }
         const issued = await issueDestructiveApproval({
           planRequest: {
             kind: "windows-deploy",
@@ -347,6 +363,10 @@ export function DeployView() {
         });
         setDryRunReport(report);
         void refreshAuditData();
+        void showDeploySuccessAlert(
+          "Windows Deployment Completed",
+          `Successfully deployed ${plan.editionName} onto Disk ${selectedDisk.fingerprint.diskNumber} (${selectedDisk.fingerprint.model}).`
+        );
       } else {
         const fn =
           selectedImage.osFamily === "linux" ? runLinuxDryRun : runWindowsDryRun;
@@ -373,6 +393,9 @@ export function DeployView() {
     } catch (err) {
       const msg = formatIpcError(err);
       setDryRunError(msg);
+      if (!dryRunMode) {
+        void showErrorAlert("Real Deployment Stopped", msg);
+      }
       setLiveProgress((prev) => ({
         jobId: prev?.jobId ?? plan.planId,
         stage: "failed",

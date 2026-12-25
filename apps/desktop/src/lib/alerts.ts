@@ -1,0 +1,107 @@
+import Swal from "sweetalert2";
+import type { DiskInfo, ImageMetadata } from "../types";
+import { formatBusLabel, formatBytesGiB } from "./format";
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function getBaseClasses() {
+  return {
+    popup: "xv-swal-popup",
+    title: "xv-swal-title",
+    htmlContainer: "xv-swal-body",
+    confirmButton: "xv-swal-confirm",
+    cancelButton: "xv-swal-cancel",
+    actions: "xv-swal-actions",
+  };
+}
+
+export async function confirmRealDeployAlert(params: {
+  disk: DiskInfo;
+  image: ImageMetadata;
+  editionName: string;
+  sourcePath: string;
+  expectedSha256: string;
+}): Promise<boolean> {
+  const { disk, image, editionName, sourcePath, expectedSha256 } = params;
+  const sha = expectedSha256.trim();
+  const shaHtml = sha
+    ? `<span class="xv-swal-pill xv-swal-pill--warn">CHECKED PRE-DISM (${escapeHtml(sha.slice(0, 12))}…)</span>`
+    : `<span class="xv-swal-pill xv-swal-pill--warn">NOT CHECKED — origin/integrity unverified</span>`;
+
+  const result = await Swal.fire({
+    icon: "warning",
+    iconColor: "#ef4444",
+    title: `Erase Disk ${disk.fingerprint.diskNumber} & Deploy Windows?`,
+    html: `
+      <div class="xv-swal-subtitle">
+        All partitions and data on this physical drive will be <strong>permanently erased</strong>.
+        UAC will launch the signed privileged worker for final confirmation.
+      </div>
+      <div class="xv-swal-grid">
+        <div class="xv-swal-row"><span>TARGET</span><code>Disk ${disk.fingerprint.diskNumber} · ${escapeHtml(disk.fingerprint.model)}</code></div>
+        <div class="xv-swal-row"><span>SERIAL</span><code>${escapeHtml(disk.fingerprint.serial ?? "N/A")}</code></div>
+        <div class="xv-swal-row"><span>CAPACITY</span><code>${escapeHtml(formatBytesGiB(disk.fingerprint.capacityBytes))} · ${escapeHtml(formatBusLabel(disk.fingerprint.busType))}</code></div>
+        <div class="xv-swal-row"><span>EDITION</span><code>${escapeHtml(editionName)}</code></div>
+        <div class="xv-swal-row"><span>IMAGE</span><code>${escapeHtml(image.fileName)}</code></div>
+        <div class="xv-swal-row"><span>SOURCE</span><code>${escapeHtml(sourcePath)}</code></div>
+        <div class="xv-swal-row"><span>SHA-256</span>${shaHtml}</div>
+      </div>
+    `,
+    showCancelButton: true,
+    reverseButtons: true,
+    focusCancel: true,
+    confirmButtonText: "Continue to UAC",
+    cancelButtonText: "Cancel",
+    buttonsStyling: false,
+    allowOutsideClick: false,
+    customClass: {
+      ...getBaseClasses(),
+      confirmButton: "xv-swal-confirm xv-swal-confirm--danger",
+    },
+  });
+
+  return result.isConfirmed;
+}
+
+export async function showDeploySuccessAlert(
+  title: string,
+  message: string
+): Promise<void> {
+  await Swal.fire({
+    icon: "success",
+    iconColor: "#10b981",
+    title,
+    text: message,
+    confirmButtonText: "Done",
+    buttonsStyling: false,
+    customClass: {
+      ...getBaseClasses(),
+      confirmButton: "xv-swal-confirm xv-swal-confirm--success",
+    },
+  });
+}
+
+export async function showErrorAlert(
+  title: string,
+  message: string
+): Promise<void> {
+  await Swal.fire({
+    icon: "error",
+    iconColor: "#ef4444",
+    title,
+    html: `<div class="xv-swal-error-box"><code>${escapeHtml(message)}</code></div>`,
+    confirmButtonText: "Close",
+    buttonsStyling: false,
+    customClass: {
+      ...getBaseClasses(),
+      confirmButton: "xv-swal-confirm xv-swal-confirm--danger",
+    },
+  });
+}

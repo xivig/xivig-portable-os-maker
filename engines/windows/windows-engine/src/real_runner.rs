@@ -674,10 +674,12 @@ pub fn validate_windows_deploy_script_against_plan(
         .find(|p| p.role == PartitionRole::Recovery)
         .map(|p| (p.size_bytes / mib).max(512))
         .unwrap_or(1024);
-    let needs_gpt_convert = plan
-        .steps
-        .iter()
-        .any(|s| s.kind == ExecutionStepKind::ConvertPartitionTable);
+    // Fixed HDD/SSD targets always convert to GPT after `clean` (which resets GPT to empty/MBR).
+    let needs_gpt_convert = !is_removable_flash
+        || plan
+            .steps
+            .iter()
+            .any(|s| s.kind == ExecutionStepKind::ConvertPartitionTable);
 
     let mut expected = vec![
         DiskPartOperation::SelectDisk {

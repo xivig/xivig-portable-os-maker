@@ -93,10 +93,13 @@ pub fn generate_gpt_diskpart_script_with_strategy_and_letters(
         .unwrap_or(1024);
 
     let is_removable_flash = strategy == PartitionMediaStrategy::RemovableFlashSafe;
-    let needs_gpt_convert = plan
-        .steps
-        .iter()
-        .any(|s| s.kind == ExecutionStepKind::ConvertPartitionTable);
+    // On fixed HDD/SSD targets, DiskPart `clean` wipes the GPT table back to uninitialized/MBR,
+    // so `convert gpt` MUST always run before `create partition efi` / `create partition msr`.
+    let needs_gpt_convert = !is_removable_flash
+        || plan
+            .steps
+            .iter()
+            .any(|s| s.kind == ExecutionStepKind::ConvertPartitionTable);
 
     let mut lines = vec![
         format!(
@@ -296,10 +299,10 @@ mod tests {
     }
 
     #[test]
-    fn skips_convert_gpt_when_disk_is_already_gpt() {
+    fn fixed_gpt_always_converts_to_gpt_after_clean() {
         let plan = make_plan(6, BusType::Sata, false);
         let script = generate_gpt_diskpart_script(&plan).expect("script");
-        assert!(!script.contains("convert gpt"));
+        assert!(script.contains("clean\r\nconvert gpt\r\ncreate partition efi"));
     }
 
     #[test]
