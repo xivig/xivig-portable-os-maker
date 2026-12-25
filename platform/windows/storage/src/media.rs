@@ -334,11 +334,22 @@ pub fn inspect_local_image(raw_path: &str) -> Result<(ImageMetadata, String), Po
         )));
     }
 
+    // Reuse an existing virtual DVD mount for the same ISO instead of creating duplicates,
+    // and dismount any other previously Xivig-mounted ISOs so virtual drives don't pile up.
+    for prev_iso in read_mounted_manifest() {
+        if !prev_iso.eq_ignore_ascii_case(clean_path) {
+            let _ = dismount_local_image(&prev_iso);
+        }
+    }
+
     let escaped = clean_path.replace('\'', "''");
     let mount_script = format!(
         r#"
 $ErrorActionPreference = 'Stop'
-$img = Mount-DiskImage -ImagePath '{escaped}' -Access ReadOnly -PassThru
+$img = Get-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue
+if (-not $img -or -not $img.Attached) {{
+  $img = Mount-DiskImage -ImagePath '{escaped}' -Access ReadOnly -PassThru
+}}
 $vol = $img | Get-Volume | Select-Object -First 1
 $dl = if ($vol -and $vol.DriveLetter) {{ "$($vol.DriveLetter):" }} else {{ $null }}
 $res = [ordered]@{{
