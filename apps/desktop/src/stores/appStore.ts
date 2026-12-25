@@ -164,11 +164,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           : (fallbackDisk?.partitions[0]?.id ?? null),
       });
     } catch (err) {
-      set({
-        disks: [],
+      set((state) => ({
+        disks: state.disks,
         isScanningDisks: false,
         lastScanError: formatIpcError(err),
-      });
+      }));
     }
   },
   refreshImages: async () => {

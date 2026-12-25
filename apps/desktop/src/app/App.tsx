@@ -83,13 +83,28 @@ export default function App() {
     void refreshImages();
     void refreshAuditData();
 
-    const timer = window.setInterval(() => {
+    const telemetryTimer = window.setInterval(() => {
       void refreshTelemetry();
     }, 5000);
 
+    // Hot-plug detection: automatically detect newly plugged/unplugged disks every 4s
+    // and immediately when the app window regains focus.
+    const diskTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshDisks();
+      }
+    }, 4000);
+
+    const onFocus = () => {
+      void refreshDisks();
+    };
+    window.addEventListener("focus", onFocus);
+
     return () => {
       active = false;
-      window.clearInterval(timer);
+      window.clearInterval(telemetryTimer);
+      window.clearInterval(diskTimer);
+      window.removeEventListener("focus", onFocus);
     };
   }, [refreshTelemetry, refreshDisks, refreshImages, refreshAuditData]);
 
