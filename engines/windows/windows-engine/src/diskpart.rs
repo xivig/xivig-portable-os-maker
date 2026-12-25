@@ -206,7 +206,7 @@ pub fn generate_gpt_diskpart_script_with_strategy_and_letters(
         let os_mb = total_mb.saturating_sub(efi_mb + recovery_mb + 64);
         lines.extend([
             format!("create partition primary size={efi_mb}"),
-            "format quick fs=fat32 label=System".to_string(),
+            "format quick fs=fat32 label=EFI".to_string(),
             format!("assign letter={esp_letter}"),
             format!("create partition primary size={os_mb}"),
             "format quick fs=ntfs label=Windows".to_string(),
@@ -222,7 +222,7 @@ pub fn generate_gpt_diskpart_script_with_strategy_and_letters(
         let _ = msr_mb;
         lines.extend([
             format!("create partition efi size={efi_mb}"),
-            "format quick fs=fat32 label=System".to_string(),
+            "format quick fs=fat32 label=EFI".to_string(),
             format!("assign letter={esp_letter}"),
             "create partition primary".to_string(),
             format!("shrink minimum={recovery_mb}"),

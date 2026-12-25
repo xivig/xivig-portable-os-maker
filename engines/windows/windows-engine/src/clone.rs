@@ -196,7 +196,7 @@ pub fn build_clone_migration_plan(
         let os_mb = total_mb.saturating_sub(100 + 1024 + 64);
         diskpart_lines.extend([
             "create partition primary size=100".to_string(),
-            "format quick fs=fat32 label=System".to_string(),
+            "format quick fs=fat32 label=EFI".to_string(),
             "assign letter=S".to_string(),
             format!("create partition primary size={os_mb}"),
             "format quick fs=ntfs label=Windows".to_string(),
@@ -208,7 +208,7 @@ pub fn build_clone_migration_plan(
     } else {
         diskpart_lines.extend([
             "create partition efi size=100".to_string(),
-            "format quick fs=fat32 label=System".to_string(),
+            "format quick fs=fat32 label=EFI".to_string(),
             "assign letter=S".to_string(),
             "create partition primary".to_string(),
             "shrink minimum=1024".to_string(),

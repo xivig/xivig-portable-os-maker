@@ -53,7 +53,7 @@ export const SIMULATED_DISKS: DiskInfo[] = [
       {
         id: "p0-1",
         index: 1,
-        label: "System",
+        label: "EFI",
         filesystem: "FAT32",
         role: "efi",
         offsetBytes: MIB,
@@ -390,7 +390,7 @@ export function buildSimulatedPlan(
   afterPartitions.push({
     id: "plan-efi",
     index: nextIdx++,
-    label: "System",
+    label: "EFI",
     filesystem: "FAT32",
     role: "efi",
     offsetBytes: cursor,
@@ -884,7 +884,7 @@ export async function runWindowsDryRun(params: {
       "clean",
       "convert gpt",
       `create partition efi size=${efiMb}`,
-      "format quick fs=fat32 label=System",
+      "format quick fs=fat32 label=EFI",
       "assign letter=S",
       "create partition primary",
       `shrink minimum=${recoveryMb}`,

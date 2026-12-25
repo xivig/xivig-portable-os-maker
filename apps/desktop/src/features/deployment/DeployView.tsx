@@ -607,8 +607,8 @@ export function DeployView() {
               </div>
               <div className="small xv-text-secondary mt-2 text-nowrap">
                 {selectedImage.osFamily === "linux"
-                  ? "System · /boot/efi"
-                  : "System · UEFI (auto letter)"}
+                  ? "EFI · /boot/efi"
+                  : "EFI · UEFI (auto letter)"}
               </div>
             </div>
           </div>

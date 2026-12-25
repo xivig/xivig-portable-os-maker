@@ -245,7 +245,7 @@ fn build_after_partitions(
     out.push(PartitionInfo {
         id: "plan-efi".to_string(),
         index: Some(next_index),
-        label: "System".to_string(),
+        label: "EFI".to_string(),
         filesystem: FilesystemType::Fat32,
         role: PartitionRole::Efi,
         offset_bytes: cursor,

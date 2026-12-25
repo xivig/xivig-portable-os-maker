@@ -84,7 +84,7 @@ select disk $($liveCheck.Number)
 clean
 convert gpt
 create partition efi size=100
-format quick fs=fat32 label=System
+format quick fs=fat32 label=EFI
 create partition primary
 shrink minimum=1024
 format quick fs=ntfs label=Windows

@@ -388,7 +388,7 @@ pub fn parse_cim_disks_json(json: &str) -> Result<Vec<DiskInfo>, PortableOsError
                     let label = if p.label.trim().is_empty() {
                         match role {
                             PartitionRole::Msr => "MSR".to_string(),
-                            PartitionRole::Efi => "System".to_string(),
+                            PartitionRole::Efi => "EFI".to_string(),
                             PartitionRole::Recovery => "Recovery".to_string(),
                             _ => format!("{role:?}"),
                         }
