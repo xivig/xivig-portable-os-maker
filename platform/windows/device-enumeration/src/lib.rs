@@ -157,22 +157,37 @@ fn parse_media_type(raw: &str, bus_type: BusType, spindle_speed: Option<u32>) ->
     }
 }
 
+const MIN_UASP_UNKNOWN_MEDIA_BYTES: u64 = 120 * 1024 * 1024 * 1024;
+
+fn has_valid_hardware_serial(serial: Option<&str>) -> bool {
+    serial.is_some_and(|s| {
+        let t = s.trim();
+        !t.is_empty() && !t.chars().all(|c| c == '0')
+    })
+}
+
 /// Conservative multi-signal removable/flash classifier.
 ///
 /// Treats `USBSTOR\` as a **signal**, not definitive proof of flash media (legitimate external
 /// USB HDDs/SSDs can enumerate over `USBSTOR\`). Even if a USB device reports fixed disk media,
-/// it is classified as removable unless ALL positive fixed-disk signals agree:
+/// it is classified as removable unless positive fixed-disk signals agree:
 /// - `Win32_DiskDrive.MediaType` explicitly reports `External hard disk media` or `Fixed hard disk media`
 ///   (never `Removable Media`)
-/// - `Get-PhysicalDisk.MediaType` explicitly reports `SSD` or `HDD` (never `Unknown`/`Unspecified`)
 /// - `PNPDeviceID` is non-empty and not a card-reader bus (`SD\`, `SDHC\`, `MMC\`)
 /// - Model name contains no flash/card-reader/thumb signatures
-/// - If enumerated via `USBSTOR\`, a non-empty hardware serial number is also required
+/// - Non-empty `UniqueId`
+/// - Either:
+///   (a) `Get-PhysicalDisk.MediaType` explicitly reports `SSD` or `HDD` (with valid serial if `USBSTOR\`), OR
+///   (b) Genuine UASP/SCSI bridge (`PNPDeviceID` starts with `SCSI\DISK` or `UASPSTOR\`, never `USBSTOR\`)
+///   whose bridge strips `MediaType` to `Unspecified`/`Unknown`, WITH a valid non-zero hardware
+///   serial AND capacity >= 120 GiB (common for real JMicron/ASMedia/Realtek SATA/NVMe USB enclosures).
+#[allow(clippy::too_many_arguments)]
 pub fn classify_is_removable(
     bus_type: BusType,
     model: &str,
     unique_id: &str,
     serial: Option<&str>,
+    capacity_bytes: u64,
     cim_media_type: &str,
     pnp_device_id: &str,
     media_type: MediaType,
@@ -184,11 +199,8 @@ pub fn classify_is_removable(
     if bus_type != BusType::Usb {
         return false;
     }
-    let id_lower = format!(
-        "{} {}",
-        unique_id.to_ascii_lowercase(),
-        pnp_device_id.to_ascii_lowercase()
-    );
+    let pnp_lower = pnp_device_id.trim().to_ascii_lowercase();
+    let id_lower = format!("{} {}", unique_id.to_ascii_lowercase(), pnp_lower);
     if id_lower.contains("sd\\") || id_lower.contains("sdhc\\") || id_lower.contains("mmc\\") {
         return true;
     }
@@ -197,20 +209,22 @@ pub fn classify_is_removable(
     }
     let confirms_fixed_disk = cim_lower.contains("external hard disk media")
         || cim_lower.contains("fixed hard disk media");
-    let confirms_real_drive_media = matches!(media_type, MediaType::Ssd | MediaType::Hdd);
-    let has_non_empty_pnp = !pnp_device_id.trim().is_empty();
+    let has_non_empty_pnp = !pnp_lower.is_empty();
     let has_non_empty_uid = !unique_id.trim().is_empty();
-    let usbstor_has_serial = !id_lower.contains("usbstor\\")
-        || serial.is_some_and(|s| {
-            let t = s.trim();
-            !t.is_empty() && !t.chars().all(|c| c == '0')
-        });
+    let is_usbstor = id_lower.contains("usbstor\\");
+    let is_uasp_scsi =
+        !is_usbstor && (pnp_lower.starts_with("scsi\\disk") || pnp_lower.starts_with("uaspstor\\"));
+    let has_serial = has_valid_hardware_serial(serial);
 
-    !(confirms_fixed_disk
-        && confirms_real_drive_media
-        && has_non_empty_pnp
-        && has_non_empty_uid
-        && usbstor_has_serial)
+    let confirms_real_drive = match media_type {
+        MediaType::Ssd | MediaType::Hdd => !is_usbstor || has_serial,
+        MediaType::Unknown => {
+            is_uasp_scsi && has_serial && capacity_bytes >= MIN_UASP_UNKNOWN_MEDIA_BYTES
+        }
+        MediaType::Virtual => false,
+    };
+
+    !(confirms_fixed_disk && has_non_empty_pnp && has_non_empty_uid && confirms_real_drive)
 }
 
 /// Returns `true` when the disk model string matches known USB flash/card-reader signatures.
@@ -252,25 +266,28 @@ pub fn check_v1_target_media_policy(disk: &DiskInfo) -> Result<(), PortableOsErr
         let is_card_reader_bus = uid_lower.contains("sd\\")
             || uid_lower.contains("sdhc\\")
             || uid_lower.contains("mmc\\");
+        let is_usbstor = uid_lower.contains("usbstor\\");
+        let has_serial = has_valid_hardware_serial(disk.fingerprint.serial.as_deref());
+        let media_ok = match disk.media_type {
+            MediaType::Ssd | MediaType::Hdd => !is_usbstor || has_serial,
+            MediaType::Unknown => {
+                // Legitimate UASP/SCSI SATA/NVMe USB enclosures commonly strip MediaType to
+                // `Unspecified`. Accept only when live enumeration already verified fixed
+                // non-removable UASP/SCSI identity, non-USBSTOR, valid serial, and >= 120 GiB.
+                !is_usbstor
+                    && has_serial
+                    && disk.fingerprint.capacity_bytes >= MIN_UASP_UNKNOWN_MEDIA_BYTES
+            }
+            MediaType::Virtual => false,
+        };
         if is_card_reader_bus
             || is_flash_model_signature(&disk.fingerprint.model)
-            || !matches!(disk.media_type, MediaType::Ssd | MediaType::Hdd)
+            || !media_ok
             || disk.fingerprint.unique_id.trim().is_empty()
         {
             return Err(PortableOsError::SafetyViolation(format!(
                 "USB target Disk {} ({}, media={:?}) failed conservative HDD/SSD verification; ambiguous or flash-like USB media is rejected in v1.0.",
                 disk.fingerprint.disk_number, disk.fingerprint.model, disk.media_type
-            )));
-        }
-        if uid_lower.contains("usbstor\\")
-            && !disk.fingerprint.serial.as_deref().is_some_and(|s| {
-                let t = s.trim();
-                !t.is_empty() && !t.chars().all(|c| c == '0')
-            })
-        {
-            return Err(PortableOsError::SafetyViolation(format!(
-                "USBSTOR target Disk {} ({}) lacks a valid hardware serial number; ambiguous USB media is rejected in v1.0.",
-                disk.fingerprint.disk_number, disk.fingerprint.model
             )));
         }
     }
@@ -342,6 +359,7 @@ pub fn parse_cim_disks_json(json: &str) -> Result<Vec<DiskInfo>, PortableOsError
                 &d.model,
                 &d.unique_id,
                 serial.as_deref(),
+                d.capacity_bytes,
                 &d.cim_media_type,
                 &d.pnp_device_id,
                 media_type,
@@ -513,12 +531,15 @@ mod tests {
 
     #[test]
     fn rejects_fixed_reporting_usb_flash_and_accepts_verified_usbstor_and_uasp_ssd() {
+        let gib_500 = 500_107_862_016u64;
+        let gib_64 = 64u64 * 1024 * 1024 * 1024;
         // Flash stick using USBSTOR\ + flash model must be flagged removable even if fixed-reporting.
         assert!(classify_is_removable(
             BusType::Usb,
             "SanDisk Ultra Fit",
             "USBSTOR\\DISK&VEN_SANDISK&PROD_ULTRA_FIT\\123",
             Some("4C530001234"),
+            gib_64,
             "Fixed hard disk media",
             "USBSTOR\\DISK&VEN_SANDISK&PROD_ULTRA_FIT\\123",
             MediaType::Ssd,
@@ -529,18 +550,31 @@ mod tests {
             "Generic Storage",
             "USBSTOR\\DISK&VEN_GENERIC&PROD_STORAGE\\000",
             Some("000000000000"),
+            gib_500,
             "External hard disk media",
             "USBSTOR\\DISK&VEN_GENERIC&PROD_STORAGE\\000",
             MediaType::Ssd,
         ));
-        // Fixed-reporting USB drive with Unknown/Unspecified media must be flagged removable.
+        // Small (64 GiB) USB drive with Unknown/Unspecified media must stay rejected.
         assert!(classify_is_removable(
             BusType::Usb,
             "Generic Storage Device",
             "SCSI\\DISK&VEN_GENERIC\\456",
             Some("SN456"),
+            gib_64,
             "External hard disk media",
             "SCSI\\DISK&VEN_GENERIC\\456",
+            MediaType::Unknown,
+        ));
+        // Real external USB-UAS HDD whose bridge reports Unspecified MediaType (WDC WD5000LPCX) MUST pass.
+        assert!(!classify_is_removable(
+            BusType::Usb,
+            "WDC WD50 00LPCX-21VHAT0",
+            "3023567832183100",
+            Some("235678C218CA"),
+            gib_500,
+            "External hard disk media",
+            "SCSI\\DISK&VEN_WDC_WD50&PROD_00LPCX-21VHAT0\\6&136FCE66&1&000000",
             MediaType::Unknown,
         ));
         // Missing PNPDeviceID must fail closed to removable.
@@ -549,6 +583,7 @@ mod tests {
             "Portable SSD",
             "SCSI\\DISK&VEN_SAMSUNG\\789",
             Some("SN789"),
+            gib_500,
             "External hard disk media",
             "",
             MediaType::Ssd,
@@ -559,6 +594,7 @@ mod tests {
             "Samsung PSSD T7 Shield",
             "USBSTOR\\DISK&VEN_SAMSUNG&PROD_PSSD_T7_SHIELD\\S6P0NS0T12345",
             Some("S6P0NS0T12345"),
+            gib_500,
             "External hard disk media",
             "USBSTOR\\DISK&VEN_SAMSUNG&PROD_PSSD_T7_SHIELD\\S6P0NS0T12345",
             MediaType::Ssd,
@@ -569,6 +605,7 @@ mod tests {
             "WD Elements 2621",
             "USBSTOR\\DISK&VEN_WD&PROD_ELEMENTS_2621\\WX12A34B56",
             Some("WX12A34B56"),
+            gib_500,
             "External hard disk media",
             "USBSTOR\\DISK&VEN_WD&PROD_ELEMENTS_2621\\WX12A34B56",
             MediaType::Hdd,
@@ -579,6 +616,7 @@ mod tests {
             "Samsung T7 Shield",
             "6000000000000001",
             Some("S6P0NS0T12345"),
+            gib_500,
             "External hard disk media",
             "SCSI\\DISK&VEN_SAMSUNG&PROD_PSSD_T7_SHIELD\\7&1234",
             MediaType::Ssd,
@@ -589,6 +627,7 @@ mod tests {
             "CT500P3PSSD8",
             "eui.0001",
             Some("2345E67890"),
+            gib_500,
             "Fixed hard disk media",
             "SCSI\\DISK&VEN_NVME\\4&1234",
             MediaType::Ssd,

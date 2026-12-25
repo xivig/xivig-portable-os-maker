@@ -744,13 +744,26 @@ mod tests {
             "USB DISK 2.0"
         ))
         .is_err());
-        assert!(check_v1_target_media_policy(&disk(
+        // Unknown media with USBSTOR\ must be rejected even at large capacity.
+        let mut usbstor_unknown = disk(BusType::Usb, MediaType::Unknown, false, "Generic Bridge");
+        usbstor_unknown.fingerprint.unique_id = r"USBSTOR\DISK&VEN_GEN\1234".to_string();
+        assert!(check_v1_target_media_policy(&usbstor_unknown).is_err());
+        // Unknown media with SMALL capacity (< 120 GiB) must be rejected.
+        let mut small_unknown = disk(BusType::Usb, MediaType::Unknown, false, "Generic Bridge");
+        small_unknown.fingerprint.capacity_bytes = 64 * 1024 * 1024 * 1024;
+        assert!(check_v1_target_media_policy(&small_unknown).is_err());
+
+        // Real 500 GB USB-UAS external HDD whose bridge strips MediaType to Unknown passes.
+        let mut wd_uasp = disk(
             BusType::Usb,
             MediaType::Unknown,
             false,
-            "Generic Bridge"
-        ))
-        .is_err());
+            "WDC WD50 00LPCX-21VHAT0",
+        );
+        wd_uasp.fingerprint.capacity_bytes = 500_107_862_016;
+        wd_uasp.fingerprint.serial = Some("235678C218CA".to_string());
+        wd_uasp.fingerprint.unique_id = "3023567832183100".to_string();
+        assert!(check_v1_target_media_policy(&wd_uasp).is_ok());
         // Realistic USBSTOR flash drive (fixed-reporting) must be rejected.
         let mut usbstor_flash = disk(BusType::Usb, MediaType::Ssd, false, "SanDisk Ultra Fit");
         usbstor_flash.fingerprint.unique_id =
