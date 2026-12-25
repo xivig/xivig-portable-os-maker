@@ -282,18 +282,7 @@ where
                         .to_string(),
                 ));
             }
-            let live_used: Vec<char> = storage
-                .list_disks()
-                .unwrap_or_default()
-                .into_iter()
-                .flat_map(|d| d.partitions)
-                .filter_map(|p| {
-                    p.drive_letter
-                        .as_deref()
-                        .and_then(|s| s.trim().chars().next())
-                        .map(|c| c.to_ascii_uppercase())
-                })
-                .collect();
+            let live_used = collect_used_drive_letters(storage);
             for letter in [esp_letter, os_letter, winre_letter] {
                 if live_used.contains(&letter) {
                     return Err(PortableOsError::SafetyViolation(format!(
@@ -302,11 +291,33 @@ where
                 }
             }
         }
+        // Stage `<winre>:\Recovery\WindowsRE\winre.wim` before `reagentc.exe /Setreimage` runs
+        // (reagentc exits 3 "The specified path was not found" when the folder/image is absent).
+        if cmd.stage == "configure-recovery" {
+            let src_winre = std::path::PathBuf::from(format!(
+                r"{os_letter}:\Windows\System32\Recovery\winre.wim"
+            ));
+            let dst_dir = std::path::PathBuf::from(format!(r"{winre_letter}:\Recovery\WindowsRE"));
+            let dst_winre = dst_dir.join("winre.wim");
+            if src_winre.is_file() {
+                if let Err(err) = std::fs::create_dir_all(&dst_dir).and_then(|_| {
+                    if dst_winre.is_file() {
+                        Ok(0)
+                    } else {
+                        std::fs::copy(&src_winre, &dst_winre)
+                    }
+                }) {
+                    notes.push(format!(
+                        "configure-recovery (staging warning — WinRE remains inside {os_letter}:\\Windows\\System32\\Recovery): {err}"
+                    ));
+                }
+            }
+        }
         match runner.execute_streaming_cancellable(cmd, cancel, &mut on_progress) {
             Ok(out) => notes.push(format!("{}: {}", cmd.stage, out)),
             Err(err) if cmd.stage == "configure-recovery" => {
                 notes.push(format!(
-                    "configure-recovery (skipped/warning — WinRE remains inside W:\\Windows\\System32\\Recovery): {err}"
+                    "configure-recovery (skipped/warning — WinRE remains inside {os_letter}:\\Windows\\System32\\Recovery): {err}"
                 ));
             }
             Err(err) => return Err(err),
