@@ -893,7 +893,7 @@ export async function runWindowsDryRun(params: {
       "create partition primary",
       "format quick fs=ntfs label=Recovery",
       "assign letter=R",
-      "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac",
+      "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override",
       "gpt attributes=0x8000000000000001",
       "exit",
     ].join("\n");

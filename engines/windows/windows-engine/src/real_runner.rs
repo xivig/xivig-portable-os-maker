@@ -99,9 +99,16 @@ fn is_allowlisted_diskpart_line(raw: &str) -> bool {
         return rest.parse::<u64>().is_ok_and(|v| v >= 16);
     }
     if let Some(rest) = lower.strip_prefix("set id=") {
-        return !rest.is_empty()
-            && rest.len() <= 38
-            && rest.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        let mut parts = rest.split_whitespace();
+        let Some(guid) = parts.next() else {
+            return false;
+        };
+        let valid_guid = !guid.is_empty()
+            && guid.len() <= 38
+            && guid.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        return valid_guid
+            && matches!(parts.next(), None | Some("override"))
+            && parts.next().is_none();
     }
     if let Some(rest) = lower.strip_prefix("gpt attributes=0x") {
         return !rest.is_empty() && rest.len() <= 16 && rest.chars().all(|c| c.is_ascii_hexdigit());
@@ -315,7 +322,9 @@ pub fn validate_windows_deploy_diskpart_script(
             } else {
                 formats.push("other");
             }
-        } else if lower == "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac" {
+        } else if lower == "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac"
+            || lower == "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override"
+        {
             has_winre_guid = true;
         } else if lower == "gpt attributes=0x8000000000000001" {
             has_winre_attrs = true;
@@ -371,7 +380,14 @@ pub fn validate_windows_deploy_diskpart_script(
         }
         expect_prefix(&ops, &mut i, "format quick fs=ntfs")?;
         expect_prefix(&ops, &mut i, "assign letter=")?;
-        expect_prefix(&ops, &mut i, "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac")?;
+        let set_id_line = expect_prefix(&ops, &mut i, "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac")?;
+        if set_id_line != "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac"
+            && set_id_line != "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override"
+        {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Invalid WinRE set id directive: `{set_id_line}`"
+            )));
+        }
         expect_prefix(&ops, &mut i, "gpt attributes=0x8000000000000001")?;
         expect_prefix(&ops, &mut i, "exit")?;
         if i != ops.len() {
@@ -599,7 +615,8 @@ fn parse_single_diskpart_op(raw: &str) -> Result<DiskPartOperation, PortableOsEr
                 letter: ch.to_ascii_uppercase(),
             })
         }
-        ["set", "id=de94bba4-06d1-4d40-a16a-bfd50179d6ac"] => {
+        ["set", "id=de94bba4-06d1-4d40-a16a-bfd50179d6ac"]
+        | ["set", "id=de94bba4-06d1-4d40-a16a-bfd50179d6ac", "override"] => {
             Ok(DiskPartOperation::SetRecoveryGuid)
         }
         ["gpt", "attributes=0x8000000000000001"] => Ok(DiskPartOperation::SetRecoveryAttributes),
@@ -1521,11 +1538,19 @@ mod tests {
             dry_run_only: false,
         };
 
-        let exact = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert gpt\r\ncreate partition efi size=100\r\nformat quick fs=fat32 label=EFI\r\nassign letter=S\r\ncreate partition primary\r\nshrink minimum=1024\r\nformat quick fs=ntfs label=Windows\r\nassign letter=W\r\ncreate partition primary\r\nformat quick fs=ntfs label=Recovery\r\nassign letter=R\r\nset id=de94bba4-06d1-4d40-a16a-bfd50179d6ac\r\ngpt attributes=0x8000000000000001\r\nexit\r\n";
+        let exact = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert gpt\r\ncreate partition efi size=100\r\nformat quick fs=fat32 label=EFI\r\nassign letter=S\r\ncreate partition primary\r\nshrink minimum=1024\r\nformat quick fs=ntfs label=Windows\r\nassign letter=W\r\ncreate partition primary\r\nformat quick fs=ntfs label=Recovery\r\nassign letter=R\r\nset id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override\r\ngpt attributes=0x8000000000000001\r\nexit\r\n";
         assert!(
             validate_windows_deploy_script_against_plan(exact, &plan, ['S', 'W', 'R'], false)
                 .is_ok()
         );
+        // Unexpected flag on set id rejected
+        assert!(validate_windows_deploy_script_against_plan(
+            &exact.replace(" override\r\n", " bogus\r\n"),
+            &plan,
+            ['S', 'W', 'R'],
+            false
+        )
+        .is_err());
         // Tampered EFI size rejected
         assert!(validate_windows_deploy_script_against_plan(
             &exact.replace("efi size=100", "efi size=260"),

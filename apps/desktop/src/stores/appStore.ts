@@ -47,6 +47,7 @@ interface AppStoreState {
   history: JobHistoryRecord[];
   recoveryItems: RecoveryDiagnosis[];
   isScanningDisks: boolean;
+  isDeploying: boolean;
   lastScanError: string | null;
   selectedDeviceId: string;
   selectedImageId: string;
@@ -62,6 +63,7 @@ interface AppStoreState {
   refreshDisks: () => Promise<void>;
   refreshImages: () => Promise<void>;
   refreshAuditData: () => Promise<void>;
+  setIsDeploying: (busy: boolean) => void;
   setSelectedDeviceId: (deviceId: string) => void;
   setSelectedImageId: (imageId: string) => void;
   addLocalImage: (
@@ -106,6 +108,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   history: [],
   recoveryItems: [],
   isScanningDisks: false,
+  isDeploying: false,
   lastScanError: null,
   selectedDeviceId: "",
   selectedImageId: "",
@@ -205,6 +208,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       // Preserve last loaded real audit records on transient error.
     }
   },
+  setIsDeploying: (isDeploying) => set({ isDeploying }),
   setSelectedDeviceId: (selectedDeviceId) => {
     set((state) => {
       const disk = state.disks.find(

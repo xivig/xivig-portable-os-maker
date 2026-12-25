@@ -99,6 +99,7 @@ export function DeployView() {
     isScanningDisks,
     lastScanError,
     refreshDisks,
+    setIsDeploying,
     setSelectedDeviceId,
     setSelectedImageId,
     addLocalImage,
@@ -313,6 +314,9 @@ export function DeployView() {
   const handleRunDryRun = async () => {
     setDryRunError(null);
     setExecBusy(true);
+    if (!dryRunMode) {
+      setIsDeploying(true);
+    }
     setLiveProgress({
       jobId: plan.planId,
       stage: "revalidate-disk-identity",
@@ -411,6 +415,10 @@ export function DeployView() {
       }));
     } finally {
       setExecBusy(false);
+      if (!dryRunMode) {
+        setIsDeploying(false);
+        void refreshDisks();
+      }
     }
   };
 

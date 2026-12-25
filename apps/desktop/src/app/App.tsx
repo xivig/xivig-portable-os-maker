@@ -88,15 +88,18 @@ export default function App() {
     }, 5000);
 
     // Hot-plug detection: automatically detect newly plugged/unplugged disks every 4s
-    // and immediately when the app window regains focus.
+    // and immediately when the app window regains focus (paused during real deployments
+    // so PowerShell storage queries never hold handles while DiskPart formats volumes).
     const diskTimer = window.setInterval(() => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && !useAppStore.getState().isDeploying) {
         void refreshDisks();
       }
     }, 4000);
 
     const onFocus = () => {
-      void refreshDisks();
+      if (!useAppStore.getState().isDeploying) {
+        void refreshDisks();
+      }
     };
     window.addEventListener("focus", onFocus);
 

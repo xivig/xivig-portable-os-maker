@@ -231,7 +231,7 @@ pub fn generate_gpt_diskpart_script_with_strategy_and_letters(
             "create partition primary".to_string(),
             "format quick fs=ntfs label=Recovery".to_string(),
             format!("assign letter={winre_letter}"),
-            format!("set id={WINRE_GPT_TYPE_GUID}"),
+            format!("set id={WINRE_GPT_TYPE_GUID} override"),
             format!("gpt attributes={WINRE_GPT_ATTRIBUTES_HEX}"),
         ]);
     }
@@ -380,7 +380,7 @@ mod tests {
             "convert gpt auto-creates the 16 MiB MSR on Windows 10/11; do not duplicate it"
         );
         assert!(script.contains("label=Recovery"));
-        assert!(script.contains("set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac"));
+        assert!(script.contains("set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override"));
     }
 
     #[test]

@@ -217,7 +217,7 @@ pub fn build_clone_migration_plan(
             "create partition primary".to_string(),
             "format quick fs=ntfs label=Recovery".to_string(),
             "assign letter=R".to_string(),
-            format!("set id={WINRE_GPT_TYPE_GUID}"),
+            format!("set id={WINRE_GPT_TYPE_GUID} override"),
             format!("gpt attributes={WINRE_GPT_ATTRIBUTES_HEX}"),
         ]);
     }
