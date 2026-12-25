@@ -1255,3 +1255,47 @@ pre,
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ==================== Execution Summary Notes ==================== */
+
+.xv-note-card {
+  padding: 0.7rem 0.85rem;
+  border-radius: 10px;
+  background: var(--xv-surface-subtle);
+  border: 1px solid var(--xv-border-subtle);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.xv-note-bullets {
+  padding-left: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+
+.xv-note-details > summary {
+  cursor: pointer;
+  color: var(--xv-accent-bright);
+  font-weight: 600;
+  font-size: 0.74rem;
+  user-select: none;
+}
+
+.xv-note-details > summary:hover {
+  text-decoration: underline;
+}
+
+.xv-note-raw {
+  padding: 0.6rem 0.75rem;
+  border-radius: 8px;
+  background: var(--xv-surface-code);
+  color: #cbd5e1;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 0.7rem;
+  line-height: 1.48;
+  max-height: 190px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

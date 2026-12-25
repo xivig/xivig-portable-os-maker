@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useState } from "react";
 import { DeploymentProgressCard } from "../../components/DeploymentProgressCard";
+import { formatExecutionNote } from "../../lib/noteFormatter";
 import {
   confirmRealDeployAlert,
   showDeploySuccessAlert,
@@ -116,6 +117,7 @@ export function DeployView() {
   const [isoBusy, setIsoBusy] = useState(false);
   const [execBusy, setExecBusy] = useState(false);
   const [liveProgress, setLiveProgress] = useState<DeploymentProgressEvent | null>(null);
+  const [scriptCopied, setScriptCopied] = useState(false);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1121,15 +1123,19 @@ export function DeployView() {
           </div>
 
           <div className="row g-3">
-            <div className="col-lg-6">
-              <div className="xv-card h-100">
+            <div className="col-lg-6" style={{ minWidth: 0 }}>
+              <div className="xv-card h-100" style={{ minWidth: 0, overflow: "hidden" }}>
                 <div className="small fw-semibold mb-2">
                   Allowlisted Command Queue ({dryRunReport.commands.length})
                 </div>
                 <div className="d-flex flex-column gap-2">
                   {dryRunReport.commands.map((cmd, idx) => (
-                    <div key={`${cmd.stage}-${idx}`} className="xv-cmd-item">
-                      <div className="d-flex justify-content-between align-items-center mb-1">
+                    <div
+                      key={`${cmd.stage}-${idx}`}
+                      className="xv-cmd-item"
+                      style={{ minWidth: 0, overflow: "hidden" }}
+                    >
+                      <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
                         <span className="font-monospace small fw-semibold">
                           {idx + 1}. {cmd.program}
                         </span>
@@ -1141,7 +1147,10 @@ export function DeployView() {
                           {cmd.stage}
                         </span>
                       </div>
-                      <div className="font-monospace xv-text-secondary" style={{ fontSize: "0.75rem" }}>
+                      <div
+                        className="font-monospace xv-text-secondary"
+                        style={{ fontSize: "0.74rem", overflowWrap: "anywhere" }}
+                      >
                         {cmd.args.join(" ")}
                       </div>
                     </div>
@@ -1150,21 +1159,82 @@ export function DeployView() {
               </div>
             </div>
 
-            <div className="col-lg-6">
-              <div className="xv-card h-100">
-                <div className="small fw-semibold mb-2">
-                  {selectedImage.osFamily === "linux"
-                    ? "Generated UUID-Based /etc/fstab"
-                    : "Generated GPT DiskPart Script"}
+            <div className="col-lg-6" style={{ minWidth: 0 }}>
+              <div className="xv-card h-100 d-flex flex-column gap-3" style={{ minWidth: 0, overflow: "hidden" }}>
+                <div>
+                  <div className="d-flex justify-content-between align-items-center gap-2 mb-2">
+                    <div className="small fw-semibold mb-0">
+                      {selectedImage.osFamily === "linux"
+                        ? "Generated UUID-Based /etc/fstab"
+                        : "Generated GPT DiskPart Script"}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm xv-btn-ghost py-0 px-2"
+                      style={{ fontSize: "0.72rem", borderRadius: "999px" }}
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(dryRunReport.diskpartScript)
+                          .then(() => {
+                            setScriptCopied(true);
+                            window.setTimeout(() => setScriptCopied(false), 1600);
+                          });
+                      }}
+                    >
+                      {scriptCopied ? "Copied" : "Copy Script"}
+                    </button>
+                  </div>
+                  <pre className="font-monospace xv-code-surface mb-0">
+                    {dryRunReport.diskpartScript}
+                  </pre>
                 </div>
-                <pre className="font-monospace xv-code-surface mb-2">
-                  {dryRunReport.diskpartScript}
-                </pre>
-                <ul className="small xv-text-secondary ps-3 mb-0">
-                  {dryRunReport.notes.map((n) => (
-                    <li key={n}>{n}</li>
-                  ))}
-                </ul>
+
+                {dryRunReport.notes.length > 0 && (
+                  <div className="d-flex flex-column gap-2">
+                    <div className="xv-section-label mb-0">
+                      Execution Log Summary ({dryRunReport.notes.length})
+                    </div>
+                    {dryRunReport.notes.map((rawNote, idx) => {
+                      const entry = formatExecutionNote(rawNote);
+                      return (
+                        <div key={`${entry.stage}-${idx}`} className="xv-note-card">
+                          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
+                            <span className="small fw-semibold">{entry.title}</span>
+                            <span
+                              className={`xv-badge ${
+                                entry.severity === "pass"
+                                  ? "xv-badge--safe"
+                                  : entry.severity === "warn"
+                                    ? "xv-badge--warn"
+                                    : "xv-badge--info"
+                              }`}
+                            >
+                              {entry.severity.toUpperCase()}
+                            </span>
+                          </div>
+                          <div className="small xv-text-secondary" style={{ overflowWrap: "anywhere" }}>
+                            {entry.summary}
+                          </div>
+                          {entry.bullets.length > 0 && (
+                            <ul className="xv-note-bullets small xv-text-secondary mt-2 mb-0">
+                              {entry.bullets.map((b) => (
+                                <li key={b}>{b}</li>
+                              ))}
+                            </ul>
+                          )}
+                          {entry.raw.length > 0 && (
+                            <details className="xv-note-details mt-2">
+                              <summary className="small">View raw output</summary>
+                              <pre className="xv-note-raw font-monospace mb-0 mt-2">
+                                {entry.raw}
+                              </pre>
+                            </details>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           </div>
