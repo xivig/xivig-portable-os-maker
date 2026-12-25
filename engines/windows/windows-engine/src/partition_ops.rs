@@ -15,6 +15,7 @@ use portableos_models::{DiskFingerprint, DiskInfo, PartitionStyle};
 use portableos_security::{enforce_pre_write_guard, DestructiveApprovalToken};
 use portableos_storage::StorageProvider;
 use serde::{Deserialize, Serialize};
+use windows_recovery::{WINRE_GPT_ATTRIBUTES_HEX, WINRE_GPT_TYPE_GUID};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -275,6 +276,17 @@ pub fn build_partition_operation_plan(
                 }
                 if let Some(ch) = safe_letter {
                     lines.push(format!("assign letter={ch}"));
+                }
+                if *kind == PartitionCreateKind::Recovery {
+                    if is_removable {
+                        warnings.push(
+                            "Removable USB media: omitting Recovery GPT type GUID and hidden attributes."
+                                .to_string(),
+                        );
+                    } else if disk.partition_style == PartitionStyle::Gpt {
+                        lines.push(format!("set id={WINRE_GPT_TYPE_GUID} override"));
+                        lines.push(format!("gpt attributes={WINRE_GPT_ATTRIBUTES_HEX}"));
+                    }
                 }
             }
             (
@@ -620,5 +632,85 @@ mod tests {
         assert!(fmt
             .diskpart_script
             .contains("format quick fs=exfat label=FastUSB"));
+    }
+
+    #[test]
+    fn sets_winre_guid_with_override_for_recovery_on_fixed_gpt() {
+        let mut fixed = sample_usb();
+        fixed.is_removable = false;
+        let plan = build_partition_operation_plan(
+            &fixed,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Recovery,
+                size_mb: Some(1024),
+                filesystem: Some(PartitionFs::Ntfs),
+                label: Some("Recovery".to_string()),
+                drive_letter: Some('R'),
+            },
+        )
+        .unwrap();
+        assert!(plan.diskpart_script.contains("assign letter=R\r\n"));
+        assert!(plan
+            .diskpart_script
+            .contains("set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override\r\n"));
+        assert!(plan
+            .diskpart_script
+            .contains("gpt attributes=0x8000000000000001\r\n"));
+    }
+
+    #[test]
+    fn builds_resize_delete_convert_and_letter_scripts() {
+        let usb = sample_usb();
+        let shrink = build_partition_operation_plan(
+            &usb,
+            &PartitionAction::ResizePartition {
+                partition_number: 1,
+                shrink_mb: Some(2048),
+                extend: false,
+            },
+        )
+        .unwrap();
+        assert!(shrink.diskpart_script.contains("shrink desired=2048\r\n"));
+
+        let extend = build_partition_operation_plan(
+            &usb,
+            &PartitionAction::ResizePartition {
+                partition_number: 1,
+                shrink_mb: None,
+                extend: true,
+            },
+        )
+        .unwrap();
+        assert!(extend.diskpart_script.contains("extend\r\n"));
+
+        let del = build_partition_operation_plan(
+            &usb,
+            &PartitionAction::DeletePartition {
+                partition_number: 1,
+            },
+        )
+        .unwrap();
+        assert!(del
+            .diskpart_script
+            .contains("delete partition override\r\n"));
+
+        let mbr = build_partition_operation_plan(
+            &usb,
+            &PartitionAction::ConvertStyle {
+                style: PartitionStyle::Mbr,
+            },
+        )
+        .unwrap();
+        assert!(mbr.diskpart_script.contains("convert mbr\r\n"));
+
+        let rem = build_partition_operation_plan(
+            &usb,
+            &PartitionAction::RemoveDriveLetter {
+                partition_number: 1,
+                drive_letter: 'W',
+            },
+        )
+        .unwrap();
+        assert!(rem.diskpart_script.contains("remove letter=W\r\n"));
     }
 }

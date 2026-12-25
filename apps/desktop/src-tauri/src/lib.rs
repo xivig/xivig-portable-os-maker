@@ -21,6 +21,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         commands::get_app_info,
         commands::is_experimental_tools_enabled,
+        commands::is_partition_utility_real_enabled,
         commands::get_worker_diagnostics,
         commands::get_system_telemetry,
         commands::list_disks,
@@ -39,6 +40,7 @@ pub fn run() {
         commands::plan_multi_clone_migration,
         commands::run_multi_clone_migration,
         commands::plan_partition_action,
+        commands::execute_partition_action,
         commands::cancel_active_job,
         commands::get_job_history,
         commands::get_audit_chain_status,
@@ -49,6 +51,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         commands::get_app_info,
         commands::is_experimental_tools_enabled,
+        commands::is_partition_utility_real_enabled,
         commands::get_worker_diagnostics,
         commands::get_system_telemetry,
         commands::list_disks,

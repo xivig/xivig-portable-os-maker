@@ -704,6 +704,11 @@ export async function isExperimentalToolsEnabled(): Promise<boolean> {
   return invoke<boolean>("is_experimental_tools_enabled");
 }
 
+export async function isPartitionUtilityRealEnabled(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("is_partition_utility_real_enabled");
+}
+
 export async function runWindowsReal(params: {
   localImage: ImageMetadata;
   sourceImagePath: string;

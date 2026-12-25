@@ -39,9 +39,13 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{
-    build_clone_migration_plan, build_multi_clone_migration_plan, build_partition_operation_plan,
+    build_clone_migration_plan, build_multi_clone_migration_plan,
     execute_clone_migration_real_streaming, execute_multi_clone_migration_real_streaming,
-    execute_partition_operation_streaming, validate_diskpart_script,
+};
+#[cfg(feature = "partition-utility-real")]
+use windows_engine::{
+    build_partition_operation_plan, execute_partition_operation_streaming,
+    validate_diskpart_script,
 };
 use windows_engine::{
     collect_used_drive_letters, execute_windows_deployment_real_streaming,
@@ -570,17 +574,16 @@ fn run_request(
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
         }
-        #[cfg(feature = "experimental-destructive-tools")]
+        #[cfg(feature = "partition-utility-real")]
         WorkerOperation::PartitionOp {
             target_fingerprint,
             action,
             typed_confirmation,
         } => {
             let disk = storage.revalidate_identity(&target_fingerprint)?;
-
-            // CRITICAL-02 (v1.0 support matrix): Conservative multi-signal media check
-            // (bus type + removable flag + media type + flash/card-reader model signatures).
-            check_v1_target_media_policy(&disk)?;
+            // Note: Partition Utility intentionally permits removable USB flash/SD media
+            // (unlike OS Deployment), while still hard-blocking system/boot/read-only disks
+            // and A:/B:/C: inside `build_partition_operation_plan`.
             let plan = build_partition_operation_plan(&disk, &action)?;
             let canonical = serde_json::to_string(&plan).map_err(|e| {
                 PortableOsError::ParseError(format!("canonical partition json: {e}"))

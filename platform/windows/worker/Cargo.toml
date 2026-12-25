@@ -8,8 +8,9 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
-experimental-destructive-tools = []
+default = ["partition-utility-real"]
+partition-utility-real = []
+experimental-destructive-tools = ["partition-utility-real"]
 
 [[bin]]
 name = "portableos-worker"

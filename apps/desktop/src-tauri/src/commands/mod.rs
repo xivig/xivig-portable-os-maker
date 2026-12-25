@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Instant;
 use tauri::Emitter;
-#[cfg(feature = "experimental-destructive-tools")]
+#[cfg(feature = "partition-utility-real")]
 use windows_engine::execute_partition_operation_streaming;
 use windows_engine::{
     build_clone_migration_plan, build_multi_clone_migration_plan, build_partition_operation_plan,
@@ -40,7 +40,9 @@ use windows_engine::{
     MultiCloneMigrationPlan, PartitionAction, PartitionOperationPlan,
 };
 #[cfg(feature = "experimental-destructive-tools")]
-use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport, PartitionOperationResult};
+use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
+#[cfg(feature = "partition-utility-real")]
+use windows_engine::PartitionOperationResult;
 
 fn ensure_not_simulated_image(meta: &ImageMetadata) -> Result<(), PortableOsError> {
     if meta.id.starts_with("img-")
@@ -199,6 +201,11 @@ pub fn get_app_info() -> AppInfo {
 #[tauri::command]
 pub fn is_experimental_tools_enabled() -> bool {
     cfg!(feature = "experimental-destructive-tools")
+}
+
+#[tauri::command]
+pub fn is_partition_utility_real_enabled() -> bool {
+    cfg!(feature = "partition-utility-real")
 }
 
 #[tauri::command]
@@ -1163,7 +1170,21 @@ pub async fn plan_partition_action(
     tauri::async_runtime::spawn_blocking(move || {
         let storage = WindowsReadOnlyStorageBackend;
         let disk = storage.inspect_disk(&device_id)?;
-        build_partition_operation_plan(&disk, &action)
+        let mut plan = build_partition_operation_plan(&disk, &action)?;
+        let requested_letter = match &action {
+            PartitionAction::CreatePartition { drive_letter, .. } => *drive_letter,
+            PartitionAction::AssignDriveLetter { drive_letter, .. } => Some(*drive_letter),
+            _ => None,
+        };
+        if let Some(ch) = requested_letter.map(|c| c.to_ascii_uppercase()) {
+            let used = collect_used_drive_letters(&storage);
+            if used.contains(&ch) {
+                plan.warnings.push(format!(
+                    "Drive letter {ch}: is currently assigned or reserved in Windows. Pick another free letter to avoid a DiskPart conflict."
+                ));
+            }
+        }
+        Ok(plan)
     })
     .await
     .map_err(|err| {
@@ -1171,7 +1192,7 @@ pub async fn plan_partition_action(
     })?
 }
 
-#[cfg(feature = "experimental-destructive-tools")]
+#[cfg(feature = "partition-utility-real")]
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_partition_action(
@@ -1224,15 +1245,15 @@ pub async fn execute_partition_action(
                 },
             )
         } else {
-            #[cfg(not(feature = "experimental-destructive-tools"))]
+            #[cfg(not(feature = "partition-utility-real"))]
             {
                 let _ = (&store, &action, &typed_confirmation, &approval_id);
                 return Err(PortableOsError::SafetyViolation(
-                    "Real standalone partition execution is disabled in Xivig PortableOS 1.0 (strict 1.0 scope). Rebuild with `--features experimental-destructive-tools` to enable."
+                    "Real standalone partition execution is disabled in this build. Rebuild with `--features partition-utility-real` to enable."
                         .to_string(),
                 ));
             }
-            #[cfg(feature = "experimental-destructive-tools")]
+            #[cfg(feature = "partition-utility-real")]
             {
             let aid = approval_id.as_deref().ok_or_else(|| {
                 PortableOsError::SafetyViolation(

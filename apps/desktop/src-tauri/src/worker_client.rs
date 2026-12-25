@@ -27,8 +27,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_engine::ProgressUpdate;
+#[cfg(any(
+    feature = "experimental-destructive-tools",
+    feature = "partition-utility-real"
+))]
+use windows_engine::PartitionAction;
 #[cfg(feature = "experimental-destructive-tools")]
-use windows_engine::{CloneMode, PartitionAction};
+use windows_engine::CloneMode;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -72,7 +77,7 @@ pub enum WorkerOperationPayload {
         max_concurrency: usize,
         typed_confirmation: String,
     },
-    #[cfg(feature = "experimental-destructive-tools")]
+    #[cfg(feature = "partition-utility-real")]
     PartitionOp {
         target_fingerprint: DiskFingerprint,
         action: PartitionAction,
@@ -88,7 +93,7 @@ impl WorkerOperationPayload {
             WorkerOperationPayload::CloneMigrate { .. } => "clone-migrate",
             #[cfg(feature = "experimental-destructive-tools")]
             WorkerOperationPayload::MultiCloneMigrate { .. } => "multi-clone-migrate",
-            #[cfg(feature = "experimental-destructive-tools")]
+            #[cfg(feature = "partition-utility-real")]
             WorkerOperationPayload::PartitionOp { .. } => "partition-op",
         }
     }
