@@ -10,6 +10,7 @@
 # 7. Sign final NSIS & MSI installers ONCE, verify signatures, write SHA256SUMS.txt + release-manifest.json
 param(
     [switch]$AllowUnsignedDevBuild,
+    [switch]$AllowDirtyWorkingTree,
     [string]$CertThumbprint = "",
     [switch]$UseCertStore,
     [string]$SignCertPfx = ""
@@ -110,6 +111,9 @@ if ($useSignedWorker -and $gitCommit -eq "none") {
 }
 $gitStatus = Invoke-NativeCapture { git status --porcelain }
 $gitWorkingTreeClean = ($LASTEXITCODE -eq 0) -and [string]::IsNullOrWhiteSpace($gitStatus)
+if ($useSignedWorker -and -not $gitWorkingTreeClean -and -not $AllowDirtyWorkingTree) {
+    throw "RELEASE BLOCKED: Production builds require a clean git working tree (uncommitted changes detected). Commit all changes first, or pass -AllowDirtyWorkingTree for local dev testing."
+}
 $windowsSdkVersion = if ($signtool -and ($signtool -match 'Windows Kits\\10\\bin\\(\d+\.\d+\.\d+\.\d+)\\')) { $matches[1] } else { "unknown" }
 $signtoolVersion = if ($signtool -and (Test-Path $signtool)) { [string](Get-Item -LiteralPath $signtool).VersionInfo.FileVersion } else { "unknown" }
 $osVersion = [System.Environment]::OSVersion.VersionString

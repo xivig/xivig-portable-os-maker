@@ -152,6 +152,13 @@ export function PartitionsView() {
   const [filesystem, setFilesystem] = useState<PartitionFs>("fat32");
   const [label, setLabel] = useState("Data");
   const [driveLetter, setDriveLetter] = useState(() => suggestedFreeLetter);
+  const [letterTouched, setLetterTouched] = useState(false);
+
+  useEffect(() => {
+    if (!letterTouched) {
+      setDriveLetter(suggestedFreeLetter);
+    }
+  }, [letterTouched, suggestedFreeLetter]);
   const [targetStyle, setTargetStyle] = useState<PartitionStyle>("GPT");
   const [shrinkMb, setShrinkMb] = useState("1024");
   const [extendMode, setExtendMode] = useState(false);
@@ -682,7 +689,10 @@ export function PartitionsView() {
                       className="form-control form-control-sm font-monospace text-uppercase"
                       placeholder="S"
                       value={driveLetter}
-                      onChange={(e) => setDriveLetter(e.target.value.toUpperCase())}
+                      onChange={(e) => {
+                        setLetterTouched(true);
+                        setDriveLetter(e.target.value.toUpperCase());
+                      }}
                     />
                   </div>
                 </>

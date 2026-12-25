@@ -2295,6 +2295,7 @@ dependencies = [
  "portableos-models",
  "portableos-storage",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

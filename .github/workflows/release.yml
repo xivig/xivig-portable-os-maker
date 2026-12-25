@@ -174,7 +174,7 @@ jobs:
           body: |
             ${{ steps.mode.outputs.signed == 'false' && '> **WARNING:** This is an **unsigned development release candidate** built for testing only — NOT for public production use.' || 'Signed Windows release verified against `SHA256SUMS.txt` and `release-manifest.json`.' }}
 
-            **Scope:** Conventional Windows deployment to verified internal/external HDDs and SSDs. No Windows To Go or cross-computer portable Windows guarantee. Native Linux deployment remains dry-run/experimental.
+            **Scope:** Conventional Windows deployment to verified internal/external HDDs and SSDs, plus real-mode Partition Utility (`partition-utility-real`, default-enabled via signed privileged worker). No Windows To Go or cross-computer portable Windows guarantee. Multi-disk Clone & Migrate dry-run planning/simulation is included; real clone/migration execution remains gated behind `--features experimental-destructive-tools`. Native Linux deployment remains dry-run/experimental.
           files: |
             target/release/Xivig-PortableOS-1.0.0.exe
             target/release/portableos-worker.exe
