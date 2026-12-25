@@ -368,14 +368,30 @@ pub fn parse_cim_disks_json(json: &str) -> Result<Vec<DiskInfo>, PortableOsError
                 .partitions
                 .into_iter()
                 .map(|p| {
-                    let filesystem = parse_filesystem(&p.filesystem);
-                    let role = infer_role(&p, filesystem);
+                    let parsed_fs = parse_filesystem(&p.filesystem);
+                    let role = infer_role(&p, parsed_fs);
+                    let filesystem = if p.filesystem.trim().is_empty() {
+                        match role {
+                            PartitionRole::Msr => FilesystemType::Raw,
+                            PartitionRole::Efi | PartitionRole::Recovery | PartitionRole::Os => {
+                                FilesystemType::Unknown
+                            }
+                            _ => parsed_fs,
+                        }
+                    } else {
+                        parsed_fs
+                    };
                     let used_bytes = p
                         .size_remaining_bytes
                         .map(|rem| p.size_bytes.saturating_sub(rem))
                         .unwrap_or(0);
                     let label = if p.label.trim().is_empty() {
-                        format!("{role:?}")
+                        match role {
+                            PartitionRole::Msr => "MSR".to_string(),
+                            PartitionRole::Efi => "System".to_string(),
+                            PartitionRole::Recovery => "Recovery".to_string(),
+                            _ => format!("{role:?}"),
+                        }
                     } else {
                         p.label
                     };

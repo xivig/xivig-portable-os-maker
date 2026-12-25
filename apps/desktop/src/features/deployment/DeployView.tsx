@@ -868,33 +868,49 @@ export function DeployView() {
                       : "BEFORE · Current on Disk"}
                   </span>
                 </div>
-                <div className="row g-3">
-                  <div className="col-6 col-md-3">
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(118px, 1fr))",
+                    gap: "0.85rem 1.1rem",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
                     <div className="small xv-text-secondary">Label</div>
-                    <div className="fw-bold">{selectedPartition.label}</div>
+                    <div className="fw-bold" style={{ overflowWrap: "anywhere" }}>
+                      {selectedPartition.label}
+                    </div>
                   </div>
-                  <div className="col-6 col-md-2">
+                  <div style={{ minWidth: 0 }}>
                     <div className="small xv-text-secondary">Filesystem</div>
-                    <div className="fw-semibold font-monospace">
+                    <div
+                      className="fw-semibold font-monospace"
+                      style={{ overflowWrap: "anywhere" }}
+                    >
                       {selectedPartition.filesystem}
                     </div>
                   </div>
-                  <div className="col-6 col-md-2">
+                  <div style={{ minWidth: 0 }}>
                     <div className="small xv-text-secondary">Role</div>
                     <div className="text-uppercase fw-semibold">
                       {selectedPartition.role}
                     </div>
                   </div>
-                  <div className="col-6 col-md-3">
+                  <div style={{ minWidth: 0 }}>
                     <div className="small xv-text-secondary">Exact Size</div>
                     <div className="fw-bold font-monospace">
-                      {formatBytesGiB(selectedPartition.sizeBytes)}{" "}
-                      <span className="fw-normal xv-text-secondary small">
-                        ({Math.round(selectedPartition.sizeBytes / 1024 ** 2)} MiB)
-                      </span>
+                      {formatBytesGiB(selectedPartition.sizeBytes)}
+                      {selectedPartition.sizeBytes >= 1024 ** 3 && (
+                        <>
+                          {" "}
+                          <span className="fw-normal xv-text-secondary small">
+                            ({Math.round(selectedPartition.sizeBytes / 1024 ** 2)} MiB)
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
-                  <div className="col-6 col-md-2">
+                  <div style={{ minWidth: 0 }}>
                     <div className="small xv-text-secondary">Disk Share</div>
                     <div className="fw-semibold font-monospace">
                       {(
