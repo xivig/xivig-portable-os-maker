@@ -109,7 +109,7 @@ export function DeployView() {
   } = useAppStore();
 
   const [dryRunMode, setDryRunMode] = useState(true);
-  const [compactOs, setCompactOs] = useState(true);
+  const [compactOs, setCompactOs] = useState(false);
   const [expectedSha256, setExpectedSha256] = useState("");
   const [typedConfirm, setTypedConfirm] = useState("");
   const [externalAck, setExternalAck] = useState(false);
@@ -959,9 +959,9 @@ export function DeployView() {
                       onChange={(e) => setCompactOs(e.target.checked)}
                     />
                     <label htmlFor="deploy-compact-os" className="form-check-label">
-                      <strong>CompactOS + NVMe Scratch</strong>{" "}
+                      <strong>CompactOS compression</strong>{" "}
                       <span className="xv-text-secondary">
-                        (writes ~40% less data — much faster on USB)
+                        (off = fastest; turn on only for small drives — recompression slows HDD/SSD installs)
                       </span>
                     </label>
                   </div>

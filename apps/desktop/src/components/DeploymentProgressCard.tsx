@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { DeploymentProgressEvent } from "../types";
 
 function formatElapsed(seconds: number): string {
@@ -19,11 +20,29 @@ export function DeploymentProgressCard({
   busy,
   onCancel,
 }: DeploymentProgressCardProps) {
+  const [localElapsed, setLocalElapsed] = useState(0);
+  const isError = Boolean(progress?.error);
+  const isDone = Boolean(progress?.done && !isError);
+  const jobId = progress?.jobId;
+
+  useEffect(() => {
+    if (!busy || isDone || isError) return;
+    const startedAt = Date.now();
+    const base = progress?.elapsedSeconds ?? 0;
+    setLocalElapsed(base);
+    const id = window.setInterval(() => {
+      const ticked = base + Math.floor((Date.now() - startedAt) / 1000);
+      setLocalElapsed((prev) => (ticked > prev ? ticked : prev));
+    }, 1000);
+    return () => window.clearInterval(id);
+    // Reset only when a new job starts or active/done/error state flips.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobId, busy, isDone, isError]);
+
   if (!progress && !busy) return null;
 
   const pct = Math.max(0, Math.min(100, progress?.percent ?? 0));
-  const isError = Boolean(progress?.error);
-  const isDone = Boolean(progress?.done && !isError);
+  const displayedElapsed = Math.max(localElapsed, progress?.elapsedSeconds ?? 0);
 
   return (
     <div
@@ -61,7 +80,7 @@ export function DeploymentProgressCard({
         </div>
         <div className="d-flex align-items-center gap-2">
           <span className="xv-badge font-monospace">
-            Elapsed {formatElapsed(progress?.elapsedSeconds ?? 0)}
+            Elapsed {formatElapsed(displayedElapsed)}
           </span>
           <span
             className={`xv-badge fw-bold font-monospace ${

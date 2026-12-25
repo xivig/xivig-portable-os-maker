@@ -490,7 +490,7 @@ pub async fn run_windows_real(
         )?;
 
         let job_id = format!("job-real-{}", plan.plan_id);
-        let use_compact = compact_os.unwrap_or(disk.is_removable);
+        let use_compact = compact_os.unwrap_or(false);
         let scratch = fast_scratch_dir();
         let mut last_percent = 1.0_f32;
         let mut last_stage = DeploymentStage::IdentityRevalidated;
