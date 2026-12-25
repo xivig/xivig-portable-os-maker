@@ -3,7 +3,7 @@
 # 0. Validate production signing inputs & clean stale bundle/installer outputs
 # 1. Build `portableos-worker.exe` -> sign ONCE & verify
 # 2. Build `xivig-portableos-desktop.exe` (`tauri build --no-bundle`) -> sign ONCE & verify
-# 3. Copy signed desktop exe to `Xivig-PortableOS-1.0.0.exe` -> record exact final SHA-256 hashes
+# 3. Copy signed desktop exe to `Xivig-PortableOS-1.1.0.exe` -> record exact final SHA-256 hashes
 # 4. Package with `tauri bundle --bundles nsis,msi --no-binary-patching --no-sign`
 # 5. Extract MSI (via msiexec /a) AND NSIS (via 7z.exe, mandatory in production)
 # 6. Assert BOTH worker & desktop hashes match final signed outputs byte-for-byte + verify signatures
@@ -124,7 +124,7 @@ foreach ($stale in @(
     "target\release\bundle",
     "target\release\wix",
     "target\release\nsis",
-    "target\release\Xivig-PortableOS-1.0.0.exe"
+    "target\release\Xivig-PortableOS-1.1.0.exe"
 )) {
     if (Test-Path $stale) {
         Remove-Item -Recurse -Force $stale
@@ -185,7 +185,7 @@ cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && $buildCmd"
 if ($LASTEXITCODE -ne 0) { throw "Tauri desktop build failed" }
 
 $desktopExe = "target\release\xivig-portableos-desktop.exe"
-$portableExe = "target\release\Xivig-PortableOS-1.0.0.exe"
+$portableExe = "target\release\Xivig-PortableOS-1.1.0.exe"
 if (-not (Test-Path $desktopExe)) { throw "RELEASE BLOCKED: Missing $desktopExe after build" }
 Invoke-CodeSign -TargetPath $desktopExe
 Copy-Item $desktopExe $portableExe -Force
@@ -201,8 +201,8 @@ $bundleCmd = "pnpm --filter @xivig/desktop " + ($bundleArgs -join " ")
 cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && $bundleCmd"
 if ($LASTEXITCODE -ne 0) { throw "Tauri bundle step failed" }
 
-$nsisInstaller = "target\release\bundle\nsis\Xivig PortableOS_1.0.0_x64-setup.exe"
-$msiInstaller = "target\release\bundle\msi\Xivig PortableOS_1.0.0_x64_en-US.msi"
+$nsisInstaller = "target\release\bundle\nsis\Xivig PortableOS_1.1.0_x64-setup.exe"
+$msiInstaller = "target\release\bundle\msi\Xivig PortableOS_1.1.0_x64_en-US.msi"
 foreach ($artifact in @($nsisInstaller, $msiInstaller)) {
     if (-not (Test-Path $artifact)) {
         throw "RELEASE BLOCKED: Required installer was not freshly produced: $artifact"
@@ -324,7 +324,7 @@ $certNotAfterUtc = if ($workerSig.SignerCertificate) { $workerSig.SignerCertific
 $signingTimestamped = ($null -ne $workerSig.TimeStamperCertificate)
 
 $manifest = [ordered]@{
-    version                  = "1.0.0"
+    version                  = "1.1.0"
     signingContract          = "single-sign-no-binary-patching"
     builtAtUtc               = (Get-Date).ToUniversalTime().ToString("o")
     mode                     = if ($useSignedWorker) { "signed-production" } else { "unsigned-dev" }

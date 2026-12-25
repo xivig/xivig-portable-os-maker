@@ -623,7 +623,7 @@ export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
       name: "Xivig PortableOS",
-      version: "1.0.0",
+      version: "1.1.0",
       backendMode: "mock",
       platform: "browser-preview",
       tauriAvailable: false,

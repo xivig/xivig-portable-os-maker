@@ -155,7 +155,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
           path: |
-            target/release/Xivig-PortableOS-1.0.0.exe
+            target/release/Xivig-PortableOS-1.1.0.exe
             target/release/portableos-worker.exe
             target/release/bundle/nsis/*.exe
             target/release/bundle/msi/*.msi
@@ -176,7 +176,7 @@ jobs:
 
             **Scope:** Conventional Windows deployment to verified internal/external HDDs and SSDs, plus real-mode Partition Utility (`partition-utility-real`, default-enabled via signed privileged worker). No Windows To Go or cross-computer portable Windows guarantee. Multi-disk Clone & Migrate dry-run planning/simulation is included; real clone/migration execution remains gated behind `--features experimental-destructive-tools`. Native Linux deployment remains dry-run/experimental.
           files: |
-            target/release/Xivig-PortableOS-1.0.0.exe
+            target/release/Xivig-PortableOS-1.1.0.exe
             target/release/portableos-worker.exe
             target/release/bundle/nsis/*.exe
             target/release/bundle/msi/*.msi
