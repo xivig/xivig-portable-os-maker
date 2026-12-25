@@ -221,24 +221,8 @@ fn build_after_partitions(
 
     let mut out = Vec::new();
     let mut cursor = MIB;
+    let mut next_index = 1u32;
 
-    out.push(PartitionInfo {
-        id: "plan-efi".to_string(),
-        index: Some(1),
-        label: "EFI System".to_string(),
-        filesystem: FilesystemType::Fat32,
-        role: PartitionRole::Efi,
-        offset_bytes: cursor,
-        size_bytes: profile.efi_size_bytes,
-        used_bytes: 0,
-        drive_letter: None,
-        partition_guid: None,
-        is_boot: false,
-        is_system: true,
-    });
-    cursor = align_up_mib(cursor + profile.efi_size_bytes);
-
-    let mut next_index = 2u32;
     if profile.msr_size_bytes > 0 {
         out.push(PartitionInfo {
             id: "plan-msr".to_string(),
@@ -257,6 +241,23 @@ fn build_after_partitions(
         cursor = align_up_mib(cursor + profile.msr_size_bytes);
         next_index += 1;
     }
+
+    out.push(PartitionInfo {
+        id: "plan-efi".to_string(),
+        index: Some(next_index),
+        label: "System".to_string(),
+        filesystem: FilesystemType::Fat32,
+        role: PartitionRole::Efi,
+        offset_bytes: cursor,
+        size_bytes: profile.efi_size_bytes,
+        used_bytes: 0,
+        drive_letter: None,
+        partition_guid: None,
+        is_boot: false,
+        is_system: true,
+    });
+    cursor = align_up_mib(cursor + profile.efi_size_bytes);
+    next_index += 1;
 
     let reserved_tail = if profile.recovery_size_bytes > 0 {
         profile.recovery_size_bytes + MIB
@@ -293,7 +294,7 @@ fn build_after_partitions(
         out.push(PartitionInfo {
             id: "plan-recovery".to_string(),
             index: Some(next_index),
-            label: "WinRE Recovery".to_string(),
+            label: "Recovery".to_string(),
             filesystem: FilesystemType::Ntfs,
             role: PartitionRole::Recovery,
             offset_bytes: cursor,
@@ -512,8 +513,8 @@ mod tests {
         assert!(plan.compatibility.compatible);
         assert!(plan.dry_run_only);
         assert_eq!(plan.after_partitions.len(), 4);
-        assert_eq!(plan.after_partitions[0].role, PartitionRole::Efi);
-        assert_eq!(plan.after_partitions[1].role, PartitionRole::Msr);
+        assert_eq!(plan.after_partitions[0].role, PartitionRole::Msr);
+        assert_eq!(plan.after_partitions[1].role, PartitionRole::Efi);
         assert_eq!(plan.after_partitions[2].role, PartitionRole::Os);
         assert_eq!(plan.after_partitions[3].role, PartitionRole::Recovery);
         assert_eq!(

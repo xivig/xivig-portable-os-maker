@@ -365,24 +365,9 @@ export function buildSimulatedPlan(
     disk.fingerprint.capacityBytes - (MIB + efiBytes + msrBytes + recoveryBytes + MIB)
   );
 
-  const afterPartitions: PartitionInfo[] = [
-    {
-      id: "plan-efi",
-      index: 1,
-      label: "EFI System",
-      filesystem: "FAT32",
-      role: "efi",
-      offsetBytes: MIB,
-      sizeBytes: efiBytes,
-      usedBytes: 0,
-      driveLetter: null,
-      partitionGuid: null,
-      isBoot: false,
-      isSystem: true,
-    },
-  ];
-  let cursor = MIB + efiBytes;
-  let nextIdx = 2;
+  const afterPartitions: PartitionInfo[] = [];
+  let cursor = MIB;
+  let nextIdx = 1;
 
   if (msrBytes > 0) {
     afterPartitions.push({
@@ -401,6 +386,22 @@ export function buildSimulatedPlan(
     });
     cursor += msrBytes;
   }
+
+  afterPartitions.push({
+    id: "plan-efi",
+    index: nextIdx++,
+    label: "System",
+    filesystem: "FAT32",
+    role: "efi",
+    offsetBytes: cursor,
+    sizeBytes: efiBytes,
+    usedBytes: 0,
+    driveLetter: null,
+    partitionGuid: null,
+    isBoot: false,
+    isSystem: true,
+  });
+  cursor += efiBytes;
 
   afterPartitions.push({
     id: "plan-os",
@@ -422,7 +423,7 @@ export function buildSimulatedPlan(
     afterPartitions.push({
       id: "plan-recovery",
       index: nextIdx,
-      label: "WinRE Recovery",
+      label: "Recovery",
       filesystem: "NTFS",
       role: "recovery",
       offsetBytes: cursor,
@@ -824,7 +825,6 @@ export async function runWindowsDryRun(params: {
       params.installMethod
     );
     const efiMb = 100;
-    const msrMb = 16;
     const recoveryMb = 1024;
     const sourcePath =
       params.image.format === "WIM"
@@ -886,13 +886,12 @@ export async function runWindowsDryRun(params: {
       `create partition efi size=${efiMb}`,
       "format quick fs=fat32 label=System",
       "assign letter=S",
-      `create partition msr size=${msrMb}`,
       "create partition primary",
       `shrink minimum=${recoveryMb}`,
       "format quick fs=ntfs label=Windows",
       "assign letter=W",
       "create partition primary",
-      "format quick fs=ntfs label=WinRE",
+      "format quick fs=ntfs label=Recovery",
       "assign letter=R",
       "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac",
       "gpt attributes=0x8000000000000001",

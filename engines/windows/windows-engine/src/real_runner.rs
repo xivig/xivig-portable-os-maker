@@ -354,7 +354,6 @@ pub fn validate_windows_deploy_diskpart_script(
         expect_prefix(&ops, &mut i, "create partition efi size=")?;
         expect_prefix(&ops, &mut i, "format quick fs=fat32")?;
         expect_prefix(&ops, &mut i, "assign letter=")?;
-        expect_prefix(&ops, &mut i, "create partition msr size=")?;
         let os_line = expect_prefix(&ops, &mut i, "create partition primary")?;
         if os_line != "create partition primary" {
             return Err(PortableOsError::SafetyViolation(format!(
@@ -409,16 +408,16 @@ pub fn validate_windows_deploy_diskpart_script(
                 "Removable flash layout must create exactly 3 primary partitions".to_string(),
             ));
         }
-    } else if create_count != 4
+    } else if create_count != 3
         || efi_count != 1
-        || msr_count != 1
-        || created_seq != vec!["efi", "msr", "primary", "primary"]
+        || msr_count != 0
+        || created_seq != vec!["efi", "primary", "primary"]
         || !has_valid_shrink
         || !has_winre_guid
         || !has_winre_attrs
     {
         return Err(PortableOsError::SafetyViolation(
-            "Fixed GPT Windows layout must strictly order EFI (>=100 MiB) -> MSR (>=16 MiB) -> OS primary (shrink >=512 MiB) -> Recovery primary with WinRE GUID/attributes"
+            "Fixed GPT Windows layout must strictly order convert gpt (auto-MSR) -> EFI (>=100 MiB) -> OS primary (shrink >=512 MiB) -> Recovery primary with WinRE GUID/attributes"
                 .to_string(),
         ));
     }
@@ -716,11 +715,12 @@ pub fn validate_windows_deploy_script_against_plan(
             DiskPartOperation::Format {
                 filesystem: DiskPartFs::Ntfs,
                 quick: true,
-                label: Some("winre".to_string()),
+                label: Some("recovery".to_string()),
             },
             DiskPartOperation::AssignLetter { letter: winre_l },
         ]);
     } else {
+        let _ = msr_mb;
         expected.extend([
             DiskPartOperation::CreateEfi { size_mib: efi_mb },
             DiskPartOperation::Format {
@@ -729,7 +729,6 @@ pub fn validate_windows_deploy_script_against_plan(
                 label: Some("system".to_string()),
             },
             DiskPartOperation::AssignLetter { letter: esp_l },
-            DiskPartOperation::CreateMsr { size_mib: msr_mb },
             DiskPartOperation::CreatePrimary { size_mib: None },
             DiskPartOperation::Shrink {
                 minimum_mib: recovery_mb,
@@ -744,7 +743,7 @@ pub fn validate_windows_deploy_script_against_plan(
             DiskPartOperation::Format {
                 filesystem: DiskPartFs::Ntfs,
                 quick: true,
-                label: Some("winre".to_string()),
+                label: Some("recovery".to_string()),
             },
             DiskPartOperation::AssignLetter { letter: winre_l },
             DiskPartOperation::SetRecoveryGuid,
@@ -1416,7 +1415,7 @@ mod tests {
 
     #[test]
     fn enforces_strict_windows_deploy_layout_policy() {
-        let valid_gpt = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert gpt\r\ncreate partition efi size=100\r\nformat quick fs=fat32 label=System\r\nassign letter=S\r\ncreate partition msr size=16\r\ncreate partition primary\r\nshrink minimum=1024\r\nformat quick fs=ntfs label=Windows\r\nassign letter=W\r\ncreate partition primary\r\nformat quick fs=ntfs label=WinRE\r\nassign letter=R\r\nset id=de94bba4-06d1-4d40-a16a-bfd50179d6ac\r\ngpt attributes=0x8000000000000001\r\nexit\r\n";
+        let valid_gpt = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert gpt\r\ncreate partition efi size=100\r\nformat quick fs=fat32 label=System\r\nassign letter=S\r\ncreate partition primary\r\nshrink minimum=1024\r\nformat quick fs=ntfs label=Windows\r\nassign letter=W\r\ncreate partition primary\r\nformat quick fs=ntfs label=Recovery\r\nassign letter=R\r\nset id=de94bba4-06d1-4d40-a16a-bfd50179d6ac\r\ngpt attributes=0x8000000000000001\r\nexit\r\n";
         assert!(validate_windows_deploy_diskpart_script(valid_gpt, 6, false).is_ok());
 
         let mbr_bad = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert mbr\r\nexit\r\n";
@@ -1425,10 +1424,10 @@ mod tests {
         let del_bad = "REM Xivig\r\nselect disk 6\r\nselect partition 1\r\ndelete partition override\r\nexit\r\n";
         assert!(validate_windows_deploy_diskpart_script(del_bad, 6, false).is_err());
 
-        let missing_winre = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert gpt\r\ncreate partition efi size=100\r\nformat quick fs=fat32 label=System\r\ncreate partition msr size=16\r\ncreate partition primary\r\nformat quick fs=ntfs label=Windows\r\ncreate partition primary\r\nformat quick fs=ntfs label=WinRE\r\nexit\r\n";
+        let missing_winre = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert gpt\r\ncreate partition efi size=100\r\nformat quick fs=fat32 label=System\r\ncreate partition primary\r\nformat quick fs=ntfs label=Windows\r\ncreate partition primary\r\nformat quick fs=ntfs label=Recovery\r\nexit\r\n";
         assert!(validate_windows_deploy_diskpart_script(missing_winre, 6, false).is_err());
 
-        let wrong_order = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert gpt\r\ncreate partition msr size=16\r\ncreate partition efi size=100\r\nformat quick fs=fat32 label=System\r\nassign letter=S\r\ncreate partition primary\r\nshrink minimum=1024\r\nformat quick fs=ntfs label=Windows\r\nassign letter=W\r\ncreate partition primary\r\nformat quick fs=ntfs label=WinRE\r\nassign letter=R\r\nset id=de94bba4-06d1-4d40-a16a-bfd50179d6ac\r\ngpt attributes=0x8000000000000001\r\nexit\r\n";
+        let wrong_order = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert gpt\r\ncreate partition msr size=16\r\ncreate partition efi size=100\r\nformat quick fs=fat32 label=System\r\nassign letter=S\r\ncreate partition primary\r\nshrink minimum=1024\r\nformat quick fs=ntfs label=Windows\r\nassign letter=W\r\ncreate partition primary\r\nformat quick fs=ntfs label=Recovery\r\nassign letter=R\r\nset id=de94bba4-06d1-4d40-a16a-bfd50179d6ac\r\ngpt attributes=0x8000000000000001\r\nexit\r\n";
         assert!(validate_windows_deploy_diskpart_script(wrong_order, 6, false).is_err());
 
         let dup_letter = valid_gpt.replace("assign letter=R", "assign letter=W");
@@ -1522,7 +1521,7 @@ mod tests {
             dry_run_only: false,
         };
 
-        let exact = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert gpt\r\ncreate partition efi size=100\r\nformat quick fs=fat32 label=System\r\nassign letter=S\r\ncreate partition msr size=16\r\ncreate partition primary\r\nshrink minimum=1024\r\nformat quick fs=ntfs label=Windows\r\nassign letter=W\r\ncreate partition primary\r\nformat quick fs=ntfs label=WinRE\r\nassign letter=R\r\nset id=de94bba4-06d1-4d40-a16a-bfd50179d6ac\r\ngpt attributes=0x8000000000000001\r\nexit\r\n";
+        let exact = "REM Xivig\r\nselect disk 6\r\nclean\r\nconvert gpt\r\ncreate partition efi size=100\r\nformat quick fs=fat32 label=System\r\nassign letter=S\r\ncreate partition primary\r\nshrink minimum=1024\r\nformat quick fs=ntfs label=Windows\r\nassign letter=W\r\ncreate partition primary\r\nformat quick fs=ntfs label=Recovery\r\nassign letter=R\r\nset id=de94bba4-06d1-4d40-a16a-bfd50179d6ac\r\ngpt attributes=0x8000000000000001\r\nexit\r\n";
         assert!(
             validate_windows_deploy_script_against_plan(exact, &plan, ['S', 'W', 'R'], false)
                 .is_ok()
@@ -1535,9 +1534,12 @@ mod tests {
             false
         )
         .is_err());
-        // Tampered MSR size rejected
+        // Duplicate explicit MSR rejected (convert gpt already creates MSR)
         assert!(validate_windows_deploy_script_against_plan(
-            &exact.replace("msr size=16", "msr size=128"),
+            &exact.replace(
+                "assign letter=S\r\n",
+                "assign letter=S\r\ncreate partition msr size=16\r\n"
+            ),
             &plan,
             ['S', 'W', 'R'],
             false

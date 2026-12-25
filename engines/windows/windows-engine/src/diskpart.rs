@@ -212,21 +212,24 @@ pub fn generate_gpt_diskpart_script_with_strategy_and_letters(
             "format quick fs=ntfs label=Windows".to_string(),
             format!("assign letter={os_letter}"),
             "create partition primary".to_string(),
-            "format quick fs=ntfs label=WinRE".to_string(),
+            "format quick fs=ntfs label=Recovery".to_string(),
             format!("assign letter={winre_letter}"),
         ]);
     } else {
+        // NOTE: `convert gpt` on Windows 10/11 automatically creates Partition 1 (16 MiB MSR /
+        // Reserved) on disks >= 16 GiB, so we must NOT issue an extra `create partition msr`
+        // (which would create a duplicate second 16 MiB Reserved partition).
+        let _ = msr_mb;
         lines.extend([
             format!("create partition efi size={efi_mb}"),
             "format quick fs=fat32 label=System".to_string(),
             format!("assign letter={esp_letter}"),
-            format!("create partition msr size={msr_mb}"),
             "create partition primary".to_string(),
             format!("shrink minimum={recovery_mb}"),
             "format quick fs=ntfs label=Windows".to_string(),
             format!("assign letter={os_letter}"),
             "create partition primary".to_string(),
-            "format quick fs=ntfs label=WinRE".to_string(),
+            "format quick fs=ntfs label=Recovery".to_string(),
             format!("assign letter={winre_letter}"),
             format!("set id={WINRE_GPT_TYPE_GUID}"),
             format!("gpt attributes={WINRE_GPT_ATTRIBUTES_HEX}"),
@@ -370,8 +373,13 @@ mod tests {
         let ext_ssd = make_disk(true, false);
         let script = generate_gpt_diskpart_script_for_disk(&plan, &ext_ssd).expect("script");
         assert!(script.contains("fixed-gpt"));
+        assert!(script.contains("convert gpt"));
         assert!(script.contains("create partition efi size=100"));
-        assert!(script.contains("create partition msr size=16"));
+        assert!(
+            !script.contains("create partition msr"),
+            "convert gpt auto-creates the 16 MiB MSR on Windows 10/11; do not duplicate it"
+        );
+        assert!(script.contains("label=Recovery"));
         assert!(script.contains("set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac"));
     }
 
