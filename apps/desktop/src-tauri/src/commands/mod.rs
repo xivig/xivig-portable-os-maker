@@ -33,6 +33,8 @@ use std::time::Instant;
 use tauri::Emitter;
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::execute_partition_operation_streaming;
+#[cfg(feature = "partition-utility-real")]
+use windows_engine::PartitionOperationResult;
 use windows_engine::{
     build_clone_migration_plan, build_multi_clone_migration_plan, build_partition_operation_plan,
     collect_used_drive_letters, run_multi_clone_migration_dry_run, run_windows_deployment_dry_run,
@@ -41,8 +43,6 @@ use windows_engine::{
 };
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
-#[cfg(feature = "partition-utility-real")]
-use windows_engine::PartitionOperationResult;
 
 fn ensure_not_simulated_image(meta: &ImageMetadata) -> Result<(), PortableOsError> {
     if meta.id.starts_with("img-")

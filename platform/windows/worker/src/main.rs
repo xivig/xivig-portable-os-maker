@@ -44,8 +44,7 @@ use windows_engine::{
 };
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::{
-    build_partition_operation_plan, execute_partition_operation_streaming,
-    validate_diskpart_script,
+    build_partition_operation_plan, execute_partition_operation_streaming, validate_diskpart_script,
 };
 use windows_engine::{
     collect_used_drive_letters, execute_windows_deployment_real_streaming,

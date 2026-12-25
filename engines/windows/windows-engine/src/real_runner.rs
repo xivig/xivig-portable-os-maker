@@ -380,7 +380,8 @@ pub fn validate_windows_deploy_diskpart_script(
         }
         expect_prefix(&ops, &mut i, "format quick fs=ntfs")?;
         expect_prefix(&ops, &mut i, "assign letter=")?;
-        let set_id_line = expect_prefix(&ops, &mut i, "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac")?;
+        let set_id_line =
+            expect_prefix(&ops, &mut i, "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac")?;
         if set_id_line != "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac"
             && set_id_line != "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override"
         {

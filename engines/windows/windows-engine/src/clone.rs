@@ -934,7 +934,8 @@ where
         let phase1_res = (|| -> Result<(Vec<PlannedCommand>, Vec<String>), PortableOsError> {
             storage.revalidate_identity(&tp.target_fingerprint)?;
             validate_diskpart_script(&tp.diskpart_script, Some(disk_num))?;
-            let mut runner = crate::RealWindowsCommandRunner::new(&tp.plan_id, &tp.diskpart_script)?;
+            let mut runner =
+                crate::RealWindowsCommandRunner::new(&tp.plan_id, &tp.diskpart_script)?;
             let mut cmds_run = Vec::new();
             let mut outs = Vec::new();
             for cmd in tp.commands.iter().filter(|c| c.stage == "partition-target") {

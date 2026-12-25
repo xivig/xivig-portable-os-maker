@@ -26,14 +26,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows_engine::ProgressUpdate;
+#[cfg(feature = "experimental-destructive-tools")]
+use windows_engine::CloneMode;
 #[cfg(any(
     feature = "experimental-destructive-tools",
     feature = "partition-utility-real"
 ))]
 use windows_engine::PartitionAction;
-#[cfg(feature = "experimental-destructive-tools")]
-use windows_engine::CloneMode;
+use windows_engine::ProgressUpdate;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
