@@ -3,6 +3,27 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.1.0-rc.1] - 2026-12-26
+### Added
+- **Concurrent Multi-Disk Clone & OS Migration (`feat/multi-disk-clone-migrate`):**
+  - 1-to-many clone and OS migration planner/executor across internal (SATA/NVMe) and external (USB HDD/SSD) destination disks.
+  - Globally unique, collision-free `[ESP, OS, Recovery]` drive-letter allocation per target (unioning live partitions, DOS roots, and `HKLM\SYSTEM\MountedDevices`).
+  - Safe concurrency model: serialized `diskpart.exe` phase (prevents Windows VDS lock conflicts) followed by bounded concurrent `robocopy.exe` + `bcdboot.exe /p` execution (`1..=4`, default `2`) with isolated per-target failure handling (`CancelledSafely` / `RecoveryRequired`).
+  - Upgraded `CloneMigrateView` with multi-target checkboxes, internal/external badges, concurrency selector, expandable DiskPart scripts + Copy Script button, live per-target `multi-clone-progress` bars, and batch outcome summary.
+- **Partition Utility Real Mode (`partition-utility-real`, enabled by default):**
+  - Routed exclusively through the signed, elevated `portableos-worker.exe` with single-use `ApprovalStore` tokens, canonical SHA-256 plan digests, strict DiskPart allowlist validation, and elevated confirmation dialog.
+  - Added Recovery partition GPT type GUID (`override`) + hidden attributes on fixed GPT disks, occupied drive-letter collision warnings, live `deployment-progress` streaming, SweetAlert2 modals, Copy Script button, and automatic free-letter selection on disk load.
+  - Hard-blocks system/boot/read-only disks and `A:/B:/C:` while allowing USB flash/SD media partitioning and formatting.
+- **Hot-Plug Disk Detection:** Automatic 4s visible-window disk polling and window-focus refresh (paused cleanly during real deployments/writes so PowerShell storage queries never hold handles mid-`diskpart.exe`).
+- **Execution Summary Cards:** Collapsible `PASS`/`WARN`/`INFO` summary cards replacing raw DISM/DiskPart output walls, plus Copy Script buttons.
+
+### Fixed
+- **DiskPart WinRE `VDS_E_DEVICE_IN_USE`:** Added `override` to `set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override` and tightened typed/line-level validation in `real_runner.rs`.
+- **GPT Layout Consistency:** Fixed Clone & Migrate to use `PartitionMediaStrategy::from_disk(target)`, always emit `convert gpt` after `clean` on `FixedGpt`, and standardize the 100 MiB FAT32 boot label to `EFI` (with auto-created 16 MiB MSR and 1024 MiB `Recovery`).
+- **Feature-Gate & CI Hardening:** Split `tauri::generate_handler!` in `lib.rs` so `--no-default-features` compiles cleanly; committed `Cargo.lock` (`serde_json`); enforced clean working tree in signed `build-release.ps1` production builds; expanded `ci.yml` feature matrix; applied `cargo fmt --all`.
+
+> **Pre-Release Scope Note:** Real **multi-disk Clone & Migrate** execution remains gated behind `--features experimental-destructive-tools` (dry-run planning & simulation are enabled by default). Public production release requires a CA/HSM code-signing certificate and clean-VM MSI/NSIS hardware matrix sign-off.
+
 ## [1.0.0-preview] - 2026-12-25
 ### Added
 - **Phase 1 — Foundations:** Production monorepo (`apps/desktop`, 14 `crates/`, `engines/windows`, `engines/linux`, `platform/windows`), Tauri 2 least-privilege shell, Bootstrap 5 + Zustand dark emerald UI, CI baseline, and docs.

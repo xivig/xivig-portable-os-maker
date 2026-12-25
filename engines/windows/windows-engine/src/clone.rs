@@ -1,9 +1,22 @@
-//! Disk Clone & OS Migration planner and executor (Windows real & dry-run modes).
+//! Disk Clone & OS Migration planner and executor (single-target & concurrent multi-target).
 //!
 //! Uses safe, alignment-aware GPT partitioning + `robocopy.exe` (NTFS mirror with system exclusions)
-//! + isolated `bcdboot.exe` + WinRE registration so OS migration works cleanly even when moving
-//!   from a larger drive to a smaller SSD/NVMe as long as target capacity exceeds used bytes + overhead.
+//! + isolated `bcdboot.exe /p` so OS migration works cleanly across internal (SATA/NVMe) and
+//!   external (USB HDD/SSD) targets — even when moving from a larger drive to a smaller SSD/NVMe
+//!   as long as target capacity exceeds used bytes + overhead.
+//!
+//! ## Concurrency model for multi-disk clone/migration
+//! - **Disjoint drive-letter allocation**: every target in a batch reserves its own unique
+//!   `[ESP, OS, Recovery]` drive-letter triplet against the live occupied set and earlier targets,
+//!   so concurrent jobs never collide (and never touch `A/B/C`).
+//! - **Serialized DiskPart phase**: Windows Virtual Disk Service (VDS) rejects overlapping
+//!   partitioning calls (`VDS_E_DEVICE_IN_USE`), so `diskpart.exe` runs sequentially per target.
+//! - **Concurrent file-mirror & bootloader phase**: once partitioned, `robocopy.exe` and
+//!   `bcdboot.exe` run in parallel across targets using a bounded worker pool (`1..=4`, default `2`)
+//!   with isolated per-target failure handling.
 
+use crate::diskpart::{allocate_free_drive_letters, PartitionMediaStrategy};
+use crate::real_runner::validate_diskpart_script;
 use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
 use portableos_errors::PortableOsError;
 use portableos_executor::{
@@ -13,11 +26,23 @@ use portableos_models::{DiskFingerprint, DiskInfo, PartitionRole};
 use portableos_security::{enforce_pre_write_guard, DestructiveApprovalToken};
 use portableos_storage::StorageProvider;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use windows_recovery::{WINRE_GPT_ATTRIBUTES_HEX, WINRE_GPT_TYPE_GUID};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
-const OVERHEAD_BYTES: u64 = 4 * GIB; // ESP + MSR + WinRE + safety margin
+const OVERHEAD_BYTES: u64 = 4 * GIB; // ESP + MSR + Recovery + safety margin
+
+/// Default bounded concurrency for multi-disk file mirror + bootloader phases.
+pub const DEFAULT_MAX_CONCURRENT_CLONES: usize = 2;
+/// Hard upper bound on simultaneous target writes to protect USB/SATA buses and source I/O.
+pub const MAX_ALLOWED_CONCURRENT_CLONES: usize = 4;
+
+fn default_clone_letters() -> [char; 3] {
+    ['S', 'W', 'R']
+}
 
 /// Clone or OS migration workflow mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +63,8 @@ pub struct CloneMigrationPlan {
     pub source_os_drive: String,
     pub source_used_bytes: u64,
     pub required_target_bytes: u64,
+    #[serde(default = "default_clone_letters")]
+    pub allocated_letters: [char; 3],
     pub compatible: bool,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -60,11 +87,87 @@ pub struct CloneExecutionReport {
     pub outputs: Vec<String>,
 }
 
-/// Builds a validated `CloneMigrationPlan` without modifying any disk.
-pub fn build_clone_migration_plan(
+/// Multi-target immutable batch plan for cloning/migrating 1 source disk to N target disks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiCloneMigrationPlan {
+    pub batch_id: String,
+    pub mode: CloneMode,
+    pub source_fingerprint: DiskFingerprint,
+    pub source_os_drive: String,
+    pub source_used_bytes: u64,
+    pub max_concurrency: usize,
+    pub all_compatible: bool,
+    pub allocated_letters: Vec<[char; 3]>,
+    pub targets: Vec<CloneMigrationPlan>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+    pub requires_external_caveat_ack: bool,
+    pub confirmation_phrase: String,
+}
+
+/// Live progress update tagged with the target plan & disk number inside a multi-disk batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiProgressUpdate {
+    pub batch_id: String,
+    pub plan_id: String,
+    pub disk_number: u32,
+    pub stage: String,
+    pub program: String,
+    pub stage_percent: Option<f32>,
+    pub message: String,
+}
+
+/// Outcome for a single destination disk inside a multi-disk batch execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiTargetOutcome {
+    pub plan_id: String,
+    pub target_fingerprint: DiskFingerprint,
+    pub allocated_letters: [char; 3],
+    pub status: DeploymentJobStatus,
+    pub dry_run: bool,
+    pub identity_revalidated: bool,
+    pub commands_run: Vec<PlannedCommand>,
+    pub outputs: Vec<String>,
+    pub error: Option<String>,
+    pub elapsed_seconds: u64,
+}
+
+/// Aggregate result returned after executing a multi-disk clone or migration batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiCloneExecutionReport {
+    pub batch_id: String,
+    pub mode: CloneMode,
+    pub dry_run: bool,
+    pub max_concurrency: usize,
+    pub completed_count: usize,
+    pub failed_count: usize,
+    pub skipped_count: usize,
+    pub outcomes: Vec<MultiTargetOutcome>,
+}
+
+/// Normalizes requested batch concurrency into a safe bounded range (`1..=min(target_count, 4)`).
+pub fn normalize_batch_concurrency(requested: usize, target_count: usize) -> usize {
+    if target_count == 0 {
+        return 1;
+    }
+    let eff = if requested == 0 {
+        DEFAULT_MAX_CONCURRENT_CLONES
+    } else {
+        requested
+    };
+    eff.clamp(1, target_count.min(MAX_ALLOWED_CONCURRENT_CLONES))
+}
+
+/// Builds a validated `CloneMigrationPlan` using explicit occupied drive letters so concurrent
+/// batches allocate strictly disjoint `[ESP, OS, Recovery]` triplets.
+pub fn build_clone_migration_plan_with_letters(
     source: &DiskInfo,
     target: &DiskInfo,
     mode: CloneMode,
+    used_letters: &[char],
 ) -> Result<CloneMigrationPlan, PortableOsError> {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -147,6 +250,9 @@ pub fn build_clone_migration_plan(
         );
     }
 
+    let picked = allocate_free_drive_letters(used_letters, 3)?;
+    let [esp_letter, os_letter, winre_letter] = [picked[0], picked[1], picked[2]];
+
     let mode_slug = match mode {
         CloneMode::DiskClone => "clone",
         CloneMode::OsMigration => "migrate",
@@ -165,12 +271,14 @@ pub fn build_clone_migration_plan(
         target.fingerprint.disk_number
     );
 
+    let strategy = PartitionMediaStrategy::from_disk(target);
+    let is_removable_flash = strategy == PartitionMediaStrategy::RemovableFlashSafe;
     let total_mb = (target.fingerprint.capacity_bytes / MIB).max(4096);
     let mut diskpart_lines = vec![
         format!(
             "REM Xivig PortableOS {mode_slug} GPT Script (plan: {plan_id}, mode: {})",
-            if is_external_target {
-                "removable-usb-safe"
+            if is_removable_flash {
+                "removable-flash-safe"
             } else {
                 "fixed-gpt"
             }
@@ -188,35 +296,38 @@ pub fn build_clone_migration_plan(
         "clean".to_string(),
     ];
 
-    if target.partition_style != portableos_models::PartitionStyle::Gpt {
+    // On fixed HDD/SSD targets, DiskPart `clean` always resets GPT to empty/MBR,
+    // so `convert gpt` must always run before `create partition efi`.
+    if !is_removable_flash {
         diskpart_lines.push("convert gpt".to_string());
     }
 
-    if is_external_target {
+    if is_removable_flash {
         let os_mb = total_mb.saturating_sub(100 + 1024 + 64);
         diskpart_lines.extend([
             "create partition primary size=100".to_string(),
             "format quick fs=fat32 label=EFI".to_string(),
-            "assign letter=S".to_string(),
+            format!("assign letter={esp_letter}"),
             format!("create partition primary size={os_mb}"),
             "format quick fs=ntfs label=Windows".to_string(),
-            "assign letter=W".to_string(),
+            format!("assign letter={os_letter}"),
             "create partition primary".to_string(),
             "format quick fs=ntfs label=Recovery".to_string(),
-            "assign letter=R".to_string(),
+            format!("assign letter={winre_letter}"),
         ]);
     } else {
+        // NOTE: `convert gpt` on Windows 10/11 auto-creates Partition 1 (16 MiB MSR / Reserved).
         diskpart_lines.extend([
             "create partition efi size=100".to_string(),
             "format quick fs=fat32 label=EFI".to_string(),
-            "assign letter=S".to_string(),
+            format!("assign letter={esp_letter}"),
             "create partition primary".to_string(),
             "shrink minimum=1024".to_string(),
             "format quick fs=ntfs label=Windows".to_string(),
-            "assign letter=W".to_string(),
+            format!("assign letter={os_letter}"),
             "create partition primary".to_string(),
             "format quick fs=ntfs label=Recovery".to_string(),
-            "assign letter=R".to_string(),
+            format!("assign letter={winre_letter}"),
             format!("set id={WINRE_GPT_TYPE_GUID} override"),
             format!("gpt attributes={WINRE_GPT_ATTRIBUTES_HEX}"),
         ]);
@@ -237,7 +348,7 @@ pub fn build_clone_migration_plan(
             program: "robocopy.exe".to_string(),
             args: vec![
                 format!("{source_os_drive}\\"),
-                r"W:\".to_string(),
+                format!(r"{os_letter}:\"),
                 "/E".to_string(),
                 "/COPYALL".to_string(),
                 "/DCOPY:DAT".to_string(),
@@ -262,8 +373,8 @@ pub fn build_clone_migration_plan(
     }
 
     let bcd_args = build_bcdboot_args(&BcdBootRequest {
-        windows_dir: r"W:\Windows".to_string(),
-        esp_volume: "S:".to_string(),
+        windows_dir: format!(r"{os_letter}:\Windows"),
+        esp_volume: format!("{esp_letter}:"),
         firmware: BootFirmware::Uefi,
         locale: Some("en-US".to_string()),
         preserve_host_boot_order: true,
@@ -283,12 +394,134 @@ pub fn build_clone_migration_plan(
         source_os_drive,
         source_used_bytes,
         required_target_bytes,
+        allocated_letters: [esp_letter, os_letter, winre_letter],
         compatible: errors.is_empty(),
         warnings,
         errors,
         diskpart_script,
         commands,
         requires_external_caveat_ack: is_external_target,
+        confirmation_phrase,
+    })
+}
+
+/// Builds a validated single-target `CloneMigrationPlan` without modifying any disk.
+pub fn build_clone_migration_plan(
+    source: &DiskInfo,
+    target: &DiskInfo,
+    mode: CloneMode,
+) -> Result<CloneMigrationPlan, PortableOsError> {
+    build_clone_migration_plan_with_letters(source, target, mode, &[])
+}
+
+/// Builds a validated multi-target `MultiCloneMigrationPlan` allocating strictly disjoint
+/// `[ESP, OS, Recovery]` drive-letter triplets across every selected internal/external target disk.
+pub fn build_multi_clone_migration_plan(
+    source: &DiskInfo,
+    targets: &[DiskInfo],
+    mode: CloneMode,
+    used_letters: &[char],
+    requested_concurrency: usize,
+) -> Result<MultiCloneMigrationPlan, PortableOsError> {
+    if targets.is_empty() {
+        return Err(PortableOsError::SafetyViolation(
+            "Select at least one destination disk for multi-disk clone/migration.".to_string(),
+        ));
+    }
+
+    let mut seen_uids = HashSet::new();
+    let mut seen_dev_ids = HashSet::new();
+    for target in targets {
+        if !seen_uids.insert(target.fingerprint.unique_id.clone())
+            || !seen_dev_ids.insert(target.fingerprint.device_id.clone())
+        {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Duplicate destination disk selected: Disk {} ({}).",
+                target.fingerprint.disk_number, target.fingerprint.device_id
+            )));
+        }
+    }
+
+    let max_concurrency = normalize_batch_concurrency(requested_concurrency, targets.len());
+    let mut running_used: Vec<char> = used_letters
+        .iter()
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+
+    let mut target_plans = Vec::with_capacity(targets.len());
+    let mut allocated_letters = Vec::with_capacity(targets.len());
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    let mut any_external = false;
+
+    for target in targets {
+        let plan = build_clone_migration_plan_with_letters(source, target, mode, &running_used)?;
+        for ch in plan.allocated_letters {
+            if !running_used.contains(&ch) {
+                running_used.push(ch);
+            }
+        }
+        if !plan.compatible {
+            for e in &plan.errors {
+                errors.push(format!("Disk {}: {e}", target.fingerprint.disk_number));
+            }
+        }
+        if plan.requires_external_caveat_ack {
+            any_external = true;
+        }
+        allocated_letters.push(plan.allocated_letters);
+        target_plans.push(plan);
+    }
+
+    if source.is_system_disk {
+        warnings.push(
+            "Cloning/migrating the live running OS disk to multiple targets concurrently: pagefile/hiberfil/swapfile are excluded; expect shared read bandwidth across targets."
+                .to_string(),
+        );
+    }
+    if targets.len() > 1 {
+        warnings.push(format!(
+            "Partitioning (`diskpart.exe`) runs sequentially for VDS safety; file copy (`robocopy.exe`) & bootloader setup (`bcdboot.exe`) run concurrently across up to {max_concurrency} target(s) at a time."
+        ));
+    }
+
+    let mode_slug = match mode {
+        CloneMode::DiskClone => "clone",
+        CloneMode::OsMigration => "migrate",
+    };
+    let disk_nums: Vec<String> = targets
+        .iter()
+        .map(|t| format!("d{}", t.fingerprint.disk_number))
+        .collect();
+    let batch_id = format!(
+        "{mode_slug}-multi-d{}-to-{}",
+        source.fingerprint.disk_number,
+        disk_nums.join("-")
+    );
+    let confirmation_phrase = format!(
+        "{} MULTI {}",
+        if mode == CloneMode::DiskClone {
+            "CLONE"
+        } else {
+            "MIGRATE"
+        },
+        targets.len()
+    );
+
+    let first = &target_plans[0];
+    Ok(MultiCloneMigrationPlan {
+        batch_id,
+        mode,
+        source_fingerprint: source.fingerprint.clone(),
+        source_os_drive: first.source_os_drive.clone(),
+        source_used_bytes: first.source_used_bytes,
+        max_concurrency,
+        all_compatible: errors.is_empty(),
+        allocated_letters,
+        targets: target_plans,
+        warnings,
+        errors,
+        requires_external_caveat_ack: any_external,
         confirmation_phrase,
     })
 }
@@ -323,6 +556,175 @@ pub fn run_clone_migration_dry_run<S: StorageProvider>(
     })
 }
 
+/// Runs a bounded concurrent dry-run simulation across all targets in a `MultiCloneMigrationPlan`
+/// (zero bytes written), isolating per-target failures so healthy disks still finish.
+pub fn run_multi_clone_migration_dry_run<S, F>(
+    storage: &S,
+    plan: &MultiCloneMigrationPlan,
+    on_progress: F,
+) -> MultiCloneExecutionReport
+where
+    S: StorageProvider + Sync,
+    F: Fn(MultiProgressUpdate) + Sync,
+{
+    let batch_id = plan.batch_id.clone();
+    let worker_count = normalize_batch_concurrency(plan.max_concurrency, plan.targets.len());
+
+    // Pre-mark incompatible targets as Skipped; queue compatible targets for concurrent dry-run.
+    let mut outcomes: Vec<Option<MultiTargetOutcome>> = vec![None; plan.targets.len()];
+    let queue: VecDeque<usize> = plan
+        .targets
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, tp)| {
+            if tp.compatible {
+                Some(idx)
+            } else {
+                outcomes[idx] = Some(MultiTargetOutcome {
+                    plan_id: tp.plan_id.clone(),
+                    target_fingerprint: tp.target_fingerprint.clone(),
+                    allocated_letters: tp.allocated_letters,
+                    status: DeploymentJobStatus::CancelledSafely,
+                    dry_run: true,
+                    identity_revalidated: false,
+                    commands_run: vec![],
+                    outputs: vec![],
+                    error: Some(format!("Incompatible target: {}", tp.errors.join("; "))),
+                    elapsed_seconds: 0,
+                });
+                None
+            }
+        })
+        .collect();
+
+    let queue_arc = Arc::new(Mutex::new(queue));
+    let outcomes_arc = Arc::new(Mutex::new(outcomes));
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let q = Arc::clone(&queue_arc);
+            let out = Arc::clone(&outcomes_arc);
+            let bid = batch_id.clone();
+            let progress_ref = &on_progress;
+            scope.spawn(move || loop {
+                let next_idx = {
+                    let mut guard = match q.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    guard.pop_front()
+                };
+                let Some(idx) = next_idx else {
+                    break;
+                };
+                let tp = &plan.targets[idx];
+                let started = Instant::now();
+                progress_ref(MultiProgressUpdate {
+                    batch_id: bid.clone(),
+                    plan_id: tp.plan_id.clone(),
+                    disk_number: tp.target_fingerprint.disk_number,
+                    stage: "revalidate-disk-identity".to_string(),
+                    program: "simulator".to_string(),
+                    stage_percent: Some(15.0),
+                    message: format!(
+                        "Revalidating Disk {} ({})…",
+                        tp.target_fingerprint.disk_number, tp.target_fingerprint.model
+                    ),
+                });
+
+                let outcome = match run_clone_migration_dry_run(storage, tp) {
+                    Ok(report) => {
+                        progress_ref(MultiProgressUpdate {
+                            batch_id: bid.clone(),
+                            plan_id: tp.plan_id.clone(),
+                            disk_number: tp.target_fingerprint.disk_number,
+                            stage: "complete".to_string(),
+                            program: "simulator".to_string(),
+                            stage_percent: Some(100.0),
+                            message: format!(
+                                "Dry-run completed for Disk {} (letters {}:/{}:/{}:).",
+                                tp.target_fingerprint.disk_number,
+                                tp.allocated_letters[0],
+                                tp.allocated_letters[1],
+                                tp.allocated_letters[2]
+                            ),
+                        });
+                        MultiTargetOutcome {
+                            plan_id: tp.plan_id.clone(),
+                            target_fingerprint: tp.target_fingerprint.clone(),
+                            allocated_letters: tp.allocated_letters,
+                            status: report.status,
+                            dry_run: true,
+                            identity_revalidated: report.identity_revalidated,
+                            commands_run: report.commands_run,
+                            outputs: report.outputs,
+                            error: None,
+                            elapsed_seconds: started.elapsed().as_secs(),
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        progress_ref(MultiProgressUpdate {
+                            batch_id: bid.clone(),
+                            plan_id: tp.plan_id.clone(),
+                            disk_number: tp.target_fingerprint.disk_number,
+                            stage: "failed".to_string(),
+                            program: "error".to_string(),
+                            stage_percent: None,
+                            message: msg.clone(),
+                        });
+                        MultiTargetOutcome {
+                            plan_id: tp.plan_id.clone(),
+                            target_fingerprint: tp.target_fingerprint.clone(),
+                            allocated_letters: tp.allocated_letters,
+                            status: DeploymentJobStatus::CancelledSafely,
+                            dry_run: true,
+                            identity_revalidated: false,
+                            commands_run: vec![],
+                            outputs: vec![],
+                            error: Some(msg),
+                            elapsed_seconds: started.elapsed().as_secs(),
+                        }
+                    }
+                };
+
+                if let Ok(mut guard) = out.lock() {
+                    guard[idx] = Some(outcome);
+                }
+            });
+        }
+    });
+
+    let final_outcomes: Vec<MultiTargetOutcome> = outcomes_arc
+        .lock()
+        .map(|mut g| g.drain(..).flatten().collect())
+        .unwrap_or_default();
+
+    let completed_count = final_outcomes
+        .iter()
+        .filter(|o| o.status == DeploymentJobStatus::Completed)
+        .count();
+    let failed_count = final_outcomes
+        .iter()
+        .filter(|o| o.status != DeploymentJobStatus::Completed)
+        .count();
+    let skipped_count = plan
+        .targets
+        .len()
+        .saturating_sub(completed_count + failed_count);
+
+    MultiCloneExecutionReport {
+        batch_id,
+        mode: plan.mode,
+        dry_run: true,
+        max_concurrency: worker_count,
+        completed_count,
+        failed_count,
+        skipped_count,
+        outcomes: final_outcomes,
+    }
+}
+
 /// Executes a **REAL** clone or OS migration plan using a validated `CommandRunner`
 /// after strict approval-token, typed confirmation phrase, and target identity revalidation.
 pub fn execute_clone_migration_real<S: StorageProvider, R: CommandRunner>(
@@ -345,7 +747,6 @@ pub fn execute_clone_migration_real<S: StorageProvider, R: CommandRunner>(
         )));
     }
 
-    // Wrap into a minimal DeploymentPlan check to reuse `enforce_pre_write_guard`.
     let guard_plan = portableos_models::DeploymentPlan {
         plan_id: plan.plan_id.clone(),
         profile_id: "windows-clone-migrate".to_string(),
@@ -462,10 +863,311 @@ where
     })
 }
 
+/// Executes a **REAL** multi-target clone or OS migration batch inside the elevated worker:
+/// - Phase 1 (serialized): validates scripts, revalidates each disk identity, and runs
+///   `diskpart.exe` sequentially so Windows VDS never hits overlapping volume lock conflicts.
+/// - Phase 2 (concurrent, bounded `1..=4`): runs `robocopy.exe` + `bcdboot.exe` simultaneously
+///   across all partitioned targets, each with its own disjoint `[ESP, OS, Recovery]` letters.
+/// - Per-target failures are isolated and reported in `outcomes` without aborting healthy disks.
+pub fn execute_multi_clone_migration_real_streaming<S, F>(
+    storage: &S,
+    plan: &MultiCloneMigrationPlan,
+    approval: &DestructiveApprovalToken,
+    typed_confirmation: &str,
+    on_progress: F,
+) -> Result<MultiCloneExecutionReport, PortableOsError>
+where
+    S: StorageProvider + Sync,
+    F: Fn(MultiProgressUpdate) + Sync,
+{
+    if !plan.all_compatible {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Multi-disk clone/migration batch has incompatible target(s): {}",
+            plan.errors.join("; ")
+        )));
+    }
+    if typed_confirmation.trim() != plan.confirmation_phrase {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Batch confirmation phrase mismatch (expected `{}`)",
+            plan.confirmation_phrase
+        )));
+    }
+    if !approval.confirmed_destructive {
+        return Err(PortableOsError::SafetyViolation(
+            "Destructive approval token is not confirmed.".to_string(),
+        ));
+    }
+    if plan.requires_external_caveat_ack && !approval.external_caveat_acknowledged {
+        return Err(PortableOsError::SafetyViolation(
+            "External target caveat acknowledgment is required for this batch.".to_string(),
+        ));
+    }
+    if approval.plan_id != plan.batch_id {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Batch approval token plan_id mismatch (expected `{}`, got `{}`)",
+            plan.batch_id, approval.plan_id
+        )));
+    }
+
+    let worker_count = normalize_batch_concurrency(plan.max_concurrency, plan.targets.len());
+    let mut outcomes: Vec<Option<MultiTargetOutcome>> = vec![None; plan.targets.len()];
+    let mut copy_queue: VecDeque<(usize, Instant, Vec<PlannedCommand>, Vec<String>)> =
+        VecDeque::new();
+
+    // Phase 1: Serialized DiskPart across all targets (VDS-safe).
+    for (idx, tp) in plan.targets.iter().enumerate() {
+        let started = Instant::now();
+        let disk_num = tp.target_fingerprint.disk_number;
+        on_progress(MultiProgressUpdate {
+            batch_id: plan.batch_id.clone(),
+            plan_id: tp.plan_id.clone(),
+            disk_number: disk_num,
+            stage: "revalidate-disk-identity".to_string(),
+            program: "security-guard".to_string(),
+            stage_percent: Some(50.0),
+            message: format!(
+                "Revalidating Disk {disk_num} ({}) before partitioning…",
+                tp.target_fingerprint.model
+            ),
+        });
+
+        let phase1_res = (|| -> Result<(Vec<PlannedCommand>, Vec<String>), PortableOsError> {
+            storage.revalidate_identity(&tp.target_fingerprint)?;
+            validate_diskpart_script(&tp.diskpart_script, Some(disk_num))?;
+            let mut runner =
+                crate::RealWindowsCommandRunner::new(&tp.plan_id, &tp.diskpart_script)?;
+            let mut cmds_run = Vec::new();
+            let mut outs = Vec::new();
+            for cmd in tp.commands.iter().filter(|c| c.stage == "partition-target") {
+                let out = runner.execute_streaming(cmd, |u| {
+                    on_progress(MultiProgressUpdate {
+                        batch_id: plan.batch_id.clone(),
+                        plan_id: tp.plan_id.clone(),
+                        disk_number: disk_num,
+                        stage: u.stage,
+                        program: u.program,
+                        stage_percent: u.stage_percent,
+                        message: u.message,
+                    });
+                })?;
+                cmds_run.push(cmd.clone());
+                outs.push(out);
+            }
+            Ok((cmds_run, outs))
+        })();
+
+        match phase1_res {
+            Ok((cmds_run, outs)) => {
+                copy_queue.push_back((idx, started, cmds_run, outs));
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                on_progress(MultiProgressUpdate {
+                    batch_id: plan.batch_id.clone(),
+                    plan_id: tp.plan_id.clone(),
+                    disk_number: disk_num,
+                    stage: "failed".to_string(),
+                    program: "diskpart.exe".to_string(),
+                    stage_percent: None,
+                    message: format!("Disk {disk_num} failed during partitioning: {msg}"),
+                });
+                outcomes[idx] = Some(MultiTargetOutcome {
+                    plan_id: tp.plan_id.clone(),
+                    target_fingerprint: tp.target_fingerprint.clone(),
+                    allocated_letters: tp.allocated_letters,
+                    status: DeploymentJobStatus::RecoveryRequired,
+                    dry_run: false,
+                    identity_revalidated: false,
+                    commands_run: vec![],
+                    outputs: vec![],
+                    error: Some(msg),
+                    elapsed_seconds: started.elapsed().as_secs(),
+                });
+            }
+        }
+    }
+
+    // Phase 2: Bounded concurrent Robocopy + BCDBoot across partitioned targets.
+    let queue_arc = Arc::new(Mutex::new(copy_queue));
+    let outcomes_arc = Arc::new(Mutex::new(outcomes));
+    let batch_id = plan.batch_id.clone();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let q = Arc::clone(&queue_arc);
+            let out = Arc::clone(&outcomes_arc);
+            let bid = batch_id.clone();
+            let progress_ref = &on_progress;
+            scope.spawn(move || loop {
+                let next = {
+                    let mut guard = match q.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    guard.pop_front()
+                };
+                let Some((idx, started, mut cmds_run, mut outs)) = next else {
+                    break;
+                };
+                let tp = &plan.targets[idx];
+                let disk_num = tp.target_fingerprint.disk_number;
+
+                let phase2_res = (|| -> Result<(), PortableOsError> {
+                    storage.revalidate_identity(&tp.target_fingerprint)?;
+                    let mut runner =
+                        crate::RealWindowsCommandRunner::new(&tp.plan_id, &tp.diskpart_script)?;
+                    for cmd in tp.commands.iter().filter(|c| c.stage != "partition-target") {
+                        let out_text = runner.execute_streaming(cmd, |u| {
+                            progress_ref(MultiProgressUpdate {
+                                batch_id: bid.clone(),
+                                plan_id: tp.plan_id.clone(),
+                                disk_number: disk_num,
+                                stage: u.stage,
+                                program: u.program,
+                                stage_percent: u.stage_percent,
+                                message: u.message,
+                            });
+                        })?;
+                        cmds_run.push(cmd.clone());
+                        outs.push(out_text);
+                    }
+                    Ok(())
+                })();
+
+                let outcome = match phase2_res {
+                    Ok(()) => {
+                        progress_ref(MultiProgressUpdate {
+                            batch_id: bid.clone(),
+                            plan_id: tp.plan_id.clone(),
+                            disk_number: disk_num,
+                            stage: "complete".to_string(),
+                            program: "verifier".to_string(),
+                            stage_percent: Some(100.0),
+                            message: format!(
+                                "Completed real clone/migration for Disk {disk_num} ({}:/{}:/{}:).",
+                                tp.allocated_letters[0],
+                                tp.allocated_letters[1],
+                                tp.allocated_letters[2]
+                            ),
+                        });
+                        MultiTargetOutcome {
+                            plan_id: tp.plan_id.clone(),
+                            target_fingerprint: tp.target_fingerprint.clone(),
+                            allocated_letters: tp.allocated_letters,
+                            status: DeploymentJobStatus::Completed,
+                            dry_run: false,
+                            identity_revalidated: true,
+                            commands_run: cmds_run,
+                            outputs: outs,
+                            error: None,
+                            elapsed_seconds: started.elapsed().as_secs(),
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        progress_ref(MultiProgressUpdate {
+                            batch_id: bid.clone(),
+                            plan_id: tp.plan_id.clone(),
+                            disk_number: disk_num,
+                            stage: "failed".to_string(),
+                            program: "error".to_string(),
+                            stage_percent: None,
+                            message: format!(
+                                "RecoveryRequired: Disk {disk_num} failed after partitioning: {msg}"
+                            ),
+                        });
+                        MultiTargetOutcome {
+                            plan_id: tp.plan_id.clone(),
+                            target_fingerprint: tp.target_fingerprint.clone(),
+                            allocated_letters: tp.allocated_letters,
+                            status: DeploymentJobStatus::RecoveryRequired,
+                            dry_run: false,
+                            identity_revalidated: true,
+                            commands_run: cmds_run,
+                            outputs: outs,
+                            error: Some(format!("RecoveryRequired: {msg}")),
+                            elapsed_seconds: started.elapsed().as_secs(),
+                        }
+                    }
+                };
+
+                if let Ok(mut guard) = out.lock() {
+                    guard[idx] = Some(outcome);
+                }
+            });
+        }
+    });
+
+    let final_outcomes: Vec<MultiTargetOutcome> = outcomes_arc
+        .lock()
+        .map(|mut g| g.drain(..).flatten().collect())
+        .unwrap_or_default();
+
+    let completed_count = final_outcomes
+        .iter()
+        .filter(|o| o.status == DeploymentJobStatus::Completed)
+        .count();
+    let failed_count = final_outcomes
+        .iter()
+        .filter(|o| o.status != DeploymentJobStatus::Completed)
+        .count();
+    let skipped_count = plan
+        .targets
+        .len()
+        .saturating_sub(completed_count + failed_count);
+
+    Ok(MultiCloneExecutionReport {
+        batch_id,
+        mode: plan.mode,
+        dry_run: false,
+        max_concurrency: worker_count,
+        completed_count,
+        failed_count,
+        skipped_count,
+        outcomes: final_outcomes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use portableos_models::{BusType, HealthStatus, MediaType, PartitionStyle};
     use portableos_storage::SimulatedStorageBackend;
+
+    fn extra_target(
+        disk_number: u32,
+        bus: BusType,
+        external: bool,
+        removable: bool,
+        capacity_gib: u64,
+    ) -> DiskInfo {
+        DiskInfo {
+            fingerprint: DiskFingerprint {
+                disk_number,
+                device_id: format!(r"\\.\PHYSICALDRIVE{disk_number}"),
+                model: format!("Test Target {disk_number}"),
+                serial: Some(format!("SER-{disk_number}")),
+                capacity_bytes: capacity_gib * GIB,
+                bus_type: bus,
+                unique_id: format!("uid-extra-{disk_number}"),
+            },
+            media_type: if removable {
+                MediaType::Unknown
+            } else {
+                MediaType::Ssd
+            },
+            health_status: HealthStatus::Healthy,
+            temp_celsius: None,
+            wear_percent: None,
+            partition_style: PartitionStyle::Gpt,
+            is_system_disk: false,
+            is_boot_disk: false,
+            is_external: external,
+            is_removable: removable,
+            is_read_only: false,
+            partitions: vec![],
+        }
+    }
 
     #[test]
     fn blocks_cloning_onto_system_disk_or_self() {
@@ -487,11 +1189,122 @@ mod tests {
         assert!(plan.compatible);
         assert!(plan.requires_external_caveat_ack);
         assert_eq!(plan.confirmation_phrase, "MIGRATE DISK 2");
+        assert!(plan.diskpart_script.contains("removable-flash-safe"));
+        let ext_fixed = extra_target(8, BusType::Usb, true, false, 500);
+        let fixed_plan =
+            build_clone_migration_plan(&disks[0], &ext_fixed, CloneMode::OsMigration).unwrap();
+        assert!(fixed_plan.diskpart_script.contains("convert gpt"));
+        assert!(fixed_plan
+            .diskpart_script
+            .contains("set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override"));
 
         let report = run_clone_migration_dry_run(&storage, &plan).unwrap();
         assert_eq!(report.status, DeploymentJobStatus::Completed);
         assert!(report.dry_run);
         assert_eq!(report.commands_run.len(), 3);
+    }
+
+    #[test]
+    fn multi_plan_allocates_disjoint_drive_letters_across_internal_and_external_targets() {
+        let disks = SimulatedStorageBackend::default_fixtures();
+        let source = &disks[0];
+        let targets = vec![
+            extra_target(3, BusType::Sata, false, false, 500),
+            extra_target(4, BusType::Usb, true, false, 500),
+            extra_target(5, BusType::Nvme, false, false, 500),
+        ];
+
+        let batch = build_multi_clone_migration_plan(
+            source,
+            &targets,
+            CloneMode::OsMigration,
+            &['C', 'D', 'S'],
+            3,
+        )
+        .expect("batch plan");
+
+        assert!(batch.all_compatible);
+        assert_eq!(batch.max_concurrency, 3);
+        assert_eq!(batch.confirmation_phrase, "MIGRATE MULTI 3");
+        assert!(batch.requires_external_caveat_ack);
+        assert_eq!(batch.targets.len(), 3);
+
+        let mut seen = HashSet::new();
+        for (idx, tp) in batch.targets.iter().enumerate() {
+            for ch in tp.allocated_letters {
+                assert!(!['A', 'B', 'C', 'D', 'S'].contains(&ch));
+                assert!(
+                    seen.insert(ch),
+                    "drive letter {ch} collided across targets at index {idx}"
+                );
+            }
+            assert!(tp.diskpart_script.contains("convert gpt"));
+            assert!(tp.diskpart_script.contains("create partition efi size=100"));
+            assert!(tp
+                .diskpart_script
+                .contains("set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override"));
+            let os_l = tp.allocated_letters[1];
+            let esp_l = tp.allocated_letters[0];
+            assert!(tp.commands[1].args[1] == format!(r"{os_l}:\"));
+            assert!(tp.commands[2].args.contains(&format!("{esp_l}:")));
+        }
+    }
+
+    #[test]
+    fn multi_plan_rejects_duplicate_and_empty_targets_and_clamps_concurrency() {
+        let disks = SimulatedStorageBackend::default_fixtures();
+        let source = &disks[0];
+        assert!(
+            build_multi_clone_migration_plan(source, &[], CloneMode::DiskClone, &['C'], 2).is_err()
+        );
+
+        let dup = extra_target(7, BusType::Usb, true, false, 500);
+        assert!(build_multi_clone_migration_plan(
+            source,
+            &[dup.clone(), dup],
+            CloneMode::DiskClone,
+            &['C'],
+            2
+        )
+        .is_err());
+
+        assert_eq!(normalize_batch_concurrency(0, 3), 2);
+        assert_eq!(normalize_batch_concurrency(99, 6), 4);
+        assert_eq!(normalize_batch_concurrency(4, 2), 2);
+    }
+
+    #[test]
+    fn multi_dry_run_isolates_failed_target_while_completing_healthy_ones() {
+        let mut fixtures = SimulatedStorageBackend::default_fixtures();
+        let t_ok = extra_target(8, BusType::Sata, false, false, 500);
+        let t_missing = extra_target(9, BusType::Usb, true, false, 500);
+        let source = fixtures[0].clone();
+        fixtures.push(t_ok.clone());
+        let storage = SimulatedStorageBackend::with_disks(fixtures);
+
+        let batch = build_multi_clone_migration_plan(
+            &source,
+            &[t_ok, t_missing],
+            CloneMode::OsMigration,
+            &['C'],
+            2,
+        )
+        .unwrap();
+
+        let events = Mutex::new(Vec::new());
+        let report = run_multi_clone_migration_dry_run(&storage, &batch, |u| {
+            events.lock().unwrap().push((u.disk_number, u.stage));
+        });
+
+        assert_eq!(report.completed_count, 1);
+        assert_eq!(report.failed_count, 1);
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[0].status, DeploymentJobStatus::Completed);
+        assert_eq!(
+            report.outcomes[1].status,
+            DeploymentJobStatus::CancelledSafely
+        );
+        assert!(!events.lock().unwrap().is_empty());
     }
 
     #[test]

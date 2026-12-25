@@ -1,4 +1,7 @@
-use crate::events::{map_overall_percent, DeploymentProgressEvent, PROGRESS_EVENT};
+use crate::events::{
+    map_overall_percent, DeploymentProgressEvent, MultiCloneProgressEvent,
+    MULTI_CLONE_PROGRESS_EVENT, PROGRESS_EVENT,
+};
 use crate::worker_client::{
     inspect_worker_diagnostics, run_elevated_worker, WorkerDiagnostics, WorkerOperationPayload,
 };
@@ -28,14 +31,18 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Instant;
 use tauri::Emitter;
-#[cfg(feature = "experimental-destructive-tools")]
+#[cfg(feature = "partition-utility-real")]
 use windows_engine::execute_partition_operation_streaming;
+#[cfg(feature = "partition-utility-real")]
+use windows_engine::PartitionOperationResult;
 use windows_engine::{
-    build_clone_migration_plan, build_partition_operation_plan, run_windows_deployment_dry_run,
-    ActiveJobCancel, CloneMigrationPlan, CloneMode, PartitionAction, PartitionOperationPlan,
+    build_clone_migration_plan, build_multi_clone_migration_plan, build_partition_operation_plan,
+    collect_used_drive_letters, run_multi_clone_migration_dry_run, run_windows_deployment_dry_run,
+    ActiveJobCancel, CloneMigrationPlan, CloneMode, MultiCloneExecutionReport,
+    MultiCloneMigrationPlan, PartitionAction, PartitionOperationPlan,
 };
 #[cfg(feature = "experimental-destructive-tools")]
-use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport, PartitionOperationResult};
+use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
 
 fn ensure_not_simulated_image(meta: &ImageMetadata) -> Result<(), PortableOsError> {
     if meta.id.starts_with("img-")
@@ -173,6 +180,12 @@ pub enum ApprovalPlanRequest {
         target_device_id: String,
         mode: CloneMode,
     },
+    MultiCloneMigrate {
+        source_device_id: String,
+        target_device_ids: Vec<String>,
+        mode: CloneMode,
+        max_concurrency: usize,
+    },
     PartitionOp {
         device_id: String,
         action: PartitionAction,
@@ -188,6 +201,11 @@ pub fn get_app_info() -> AppInfo {
 #[tauri::command]
 pub fn is_experimental_tools_enabled() -> bool {
     cfg!(feature = "experimental-destructive-tools")
+}
+
+#[tauri::command]
+pub fn is_partition_utility_real_enabled() -> bool {
+    cfg!(feature = "partition-utility-real")
 }
 
 #[tauri::command]
@@ -363,6 +381,44 @@ pub async fn issue_destructive_approval(
                     "clone-migrate",
                     &plan.plan_id,
                     &plan.target_fingerprint,
+                    &plan.confirmation_phrase,
+                    &typed_confirmation,
+                    &json,
+                    plan.requires_external_caveat_ack,
+                    external_caveat_ack,
+                )
+            }
+            ApprovalPlanRequest::MultiCloneMigrate {
+                source_device_id,
+                target_device_ids,
+                mode,
+                max_concurrency,
+            } => {
+                let source = storage.inspect_disk(&source_device_id)?;
+                let mut targets = Vec::with_capacity(target_device_ids.len());
+                for id in &target_device_ids {
+                    targets.push(storage.inspect_disk(id)?);
+                }
+                let used_letters = collect_used_drive_letters(&storage);
+                let plan = build_multi_clone_migration_plan(
+                    &source,
+                    &targets,
+                    mode,
+                    &used_letters,
+                    max_concurrency,
+                )?;
+                let first_fp = plan
+                    .targets
+                    .first()
+                    .map(|t| &t.target_fingerprint)
+                    .ok_or_else(|| {
+                        PortableOsError::SafetyViolation("Empty multi-clone batch".to_string())
+                    })?;
+                let json = canonical_json(&plan)?;
+                store.issue(
+                    "multi-clone-migrate",
+                    &plan.batch_id,
+                    first_fp,
                     &plan.confirmation_phrase,
                     &typed_confirmation,
                     &json,
@@ -870,6 +926,237 @@ pub async fn run_clone_migration(
 }
 
 #[tauri::command]
+pub async fn plan_multi_clone_migration(
+    source_device_id: String,
+    target_device_ids: Vec<String>,
+    mode: CloneMode,
+    max_concurrency: usize,
+) -> Result<MultiCloneMigrationPlan, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = WindowsReadOnlyStorageBackend;
+        let source = storage.inspect_disk(&source_device_id)?;
+        let mut targets = Vec::with_capacity(target_device_ids.len());
+        for id in &target_device_ids {
+            targets.push(storage.inspect_disk(id)?);
+        }
+        let used_letters = collect_used_drive_letters(&storage);
+        build_multi_clone_migration_plan(&source, &targets, mode, &used_letters, max_concurrency)
+    })
+    .await
+    .map_err(|err| {
+        PortableOsError::StorageReadError(format!("multi-clone plan task failed: {err}"))
+    })?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_multi_clone_migration(
+    app: tauri::AppHandle,
+    approvals: tauri::State<'_, ApprovalStore>,
+    source_device_id: String,
+    target_device_ids: Vec<String>,
+    mode: CloneMode,
+    max_concurrency: usize,
+    dry_run: bool,
+    typed_confirmation: String,
+    approval_id: Option<String>,
+) -> Result<MultiCloneExecutionReport, PortableOsError> {
+    let store = approvals.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let storage = WindowsReadOnlyStorageBackend;
+        let source = storage.inspect_disk(&source_device_id)?;
+        let mut targets = Vec::with_capacity(target_device_ids.len());
+        for id in &target_device_ids {
+            targets.push(storage.inspect_disk(id)?);
+        }
+        let used_letters = collect_used_drive_letters(&storage);
+        let plan = build_multi_clone_migration_plan(
+            &source,
+            &targets,
+            mode,
+            &used_letters,
+            max_concurrency,
+        )?;
+        let job_id = format!(
+            "job-{}-{}",
+            if dry_run { "sim" } else { "real" },
+            plan.batch_id
+        );
+        let op_label = match mode {
+            CloneMode::DiskClone => "Multi-Disk Clone",
+            CloneMode::OsMigration => "Multi-Disk OS Migration",
+        };
+
+        let report = if dry_run {
+            let res = run_multi_clone_migration_dry_run(&storage, &plan, |u| {
+                let (mapped, label) = map_overall_percent(&u.stage, u.stage_percent);
+                let _ = app.emit(
+                    MULTI_CLONE_PROGRESS_EVENT,
+                    MultiCloneProgressEvent {
+                        batch_id: u.batch_id,
+                        plan_id: u.plan_id,
+                        disk_number: u.disk_number,
+                        done: u.stage == "complete" || u.stage == "failed",
+                        error: if u.stage == "failed" {
+                            Some(u.message.clone())
+                        } else {
+                            None
+                        },
+                        stage: u.stage,
+                        stage_label: label.to_string(),
+                        percent: mapped.clamp(0.0, 100.0),
+                        active_program: u.program,
+                        message: u.message,
+                        elapsed_seconds: started.elapsed().as_secs(),
+                    },
+                );
+            });
+            let _ = app.emit(
+                PROGRESS_EVENT,
+                DeploymentProgressEvent {
+                    job_id: job_id.clone(),
+                    stage: "complete".to_string(),
+                    stage_label: "Multi Dry-Run Completed".to_string(),
+                    percent: 100.0,
+                    active_program: "simulator".to_string(),
+                    message: format!(
+                        "Multi-disk dry-run finished: {} completed, {} failed.",
+                        res.completed_count, res.failed_count
+                    ),
+                    elapsed_seconds: started.elapsed().as_secs(),
+                    done: true,
+                    error: if res.failed_count > 0 {
+                        Some(format!("{} target(s) failed validation.", res.failed_count))
+                    } else {
+                        None
+                    },
+                },
+            );
+            res
+        } else {
+            #[cfg(not(feature = "experimental-destructive-tools"))]
+            {
+                let _ = (&store, &typed_confirmation, &approval_id);
+                return Err(PortableOsError::SafetyViolation(
+                    "Real Multi-Disk Clone & Migrate execution is disabled in standard v1.0 builds. Rebuild with `--features experimental-destructive-tools` to enable."
+                        .to_string(),
+                ));
+            }
+            #[cfg(feature = "experimental-destructive-tools")]
+            {
+                let aid = approval_id.as_deref().ok_or_else(|| {
+                    PortableOsError::SafetyViolation(
+                        "Backend approval token is required for real multi-disk clone/migration"
+                            .to_string(),
+                    )
+                })?;
+                let first_fp = plan
+                    .targets
+                    .first()
+                    .map(|t| &t.target_fingerprint)
+                    .ok_or_else(|| {
+                        PortableOsError::SafetyViolation("Empty multi-clone batch".to_string())
+                    })?;
+                let plan_json = canonical_json(&plan)?;
+                let (approval, plan_digest) = store.consume(
+                    aid,
+                    "multi-clone-migrate",
+                    &plan.batch_id,
+                    first_fp,
+                    &plan.confirmation_phrase,
+                    &plan_json,
+                )?;
+                let target_fps = plan
+                    .targets
+                    .iter()
+                    .map(|t| t.target_fingerprint.clone())
+                    .collect();
+                let batch_id_for_cb = plan.batch_id.clone();
+
+                let json = run_elevated_worker(
+                    Some(&app),
+                    "multi-clone-migrate",
+                    &approval,
+                    &plan_digest,
+                    WorkerOperationPayload::MultiCloneMigrate {
+                        source_fingerprint: source.fingerprint,
+                        target_fingerprints: target_fps,
+                        mode,
+                        max_concurrency: plan.max_concurrency,
+                        typed_confirmation,
+                    },
+                    |u| {
+                        let mut parts = u.stage.splitn(3, '|');
+                        let (disk_num, plan_id, raw_stage) = match (
+                            parts.next().and_then(|s| s.parse::<u32>().ok()),
+                            parts.next(),
+                            parts.next(),
+                        ) {
+                            (Some(n), Some(pid), Some(st)) => (n, pid.to_string(), st.to_string()),
+                            _ => (0, batch_id_for_cb.clone(), u.stage.clone()),
+                        };
+                        let (mapped, label) = map_overall_percent(&raw_stage, u.stage_percent);
+                        let _ = app.emit(
+                            MULTI_CLONE_PROGRESS_EVENT,
+                            MultiCloneProgressEvent {
+                                batch_id: batch_id_for_cb.clone(),
+                                plan_id,
+                                disk_number: disk_num,
+                                done: raw_stage == "complete" || raw_stage == "failed",
+                                error: if raw_stage == "failed" {
+                                    Some(u.message.clone())
+                                } else {
+                                    None
+                                },
+                                stage: raw_stage,
+                                stage_label: label.to_string(),
+                                percent: mapped.clamp(0.0, 100.0),
+                                active_program: u.program,
+                                message: u.message,
+                                elapsed_seconds: started.elapsed().as_secs(),
+                            },
+                        );
+                    },
+                )?;
+                serde_json::from_str::<MultiCloneExecutionReport>(&json).map_err(|e| {
+                    PortableOsError::ParseError(format!("invalid worker multi-clone JSON: {e}"))
+                })?
+            }
+        };
+
+        if let Some(first) = plan.targets.first() {
+            let rec = JobHistoryRecord::from_fingerprint(
+                &job_id,
+                &plan.batch_id,
+                &first.target_fingerprint,
+                op_label,
+                if report.failed_count == 0 {
+                    "completed"
+                } else {
+                    "failed"
+                },
+                dry_run,
+                &sample_timestamp_utc(),
+                &format!(
+                    "{} completed, {} failed across {} target(s) (concurrency {}).",
+                    report.completed_count,
+                    report.failed_count,
+                    plan.targets.len(),
+                    report.max_concurrency
+                ),
+            );
+            log_audit_record(&rec);
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(|err| {
+        PortableOsError::StorageReadError(format!("multi-clone task failed: {err}"))
+    })?
+}
+
+#[tauri::command]
 pub fn cancel_active_job(cancel_state: tauri::State<'_, ActiveJobCancel>) {
     tracing::warn!("IPC call: cancel_active_job");
     cancel_state.cancel();
@@ -883,7 +1170,21 @@ pub async fn plan_partition_action(
     tauri::async_runtime::spawn_blocking(move || {
         let storage = WindowsReadOnlyStorageBackend;
         let disk = storage.inspect_disk(&device_id)?;
-        build_partition_operation_plan(&disk, &action)
+        let mut plan = build_partition_operation_plan(&disk, &action)?;
+        let requested_letter = match &action {
+            PartitionAction::CreatePartition { drive_letter, .. } => *drive_letter,
+            PartitionAction::AssignDriveLetter { drive_letter, .. } => Some(*drive_letter),
+            _ => None,
+        };
+        if let Some(ch) = requested_letter.map(|c| c.to_ascii_uppercase()) {
+            let used = collect_used_drive_letters(&storage);
+            if used.contains(&ch) {
+                plan.warnings.push(format!(
+                    "Drive letter {ch}: is currently assigned or reserved in Windows. Pick another free letter to avoid a DiskPart conflict."
+                ));
+            }
+        }
+        Ok(plan)
     })
     .await
     .map_err(|err| {
@@ -891,7 +1192,7 @@ pub async fn plan_partition_action(
     })?
 }
 
-#[cfg(feature = "experimental-destructive-tools")]
+#[cfg(feature = "partition-utility-real")]
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_partition_action(
@@ -944,15 +1245,15 @@ pub async fn execute_partition_action(
                 },
             )
         } else {
-            #[cfg(not(feature = "experimental-destructive-tools"))]
+            #[cfg(not(feature = "partition-utility-real"))]
             {
                 let _ = (&store, &action, &typed_confirmation, &approval_id);
                 return Err(PortableOsError::SafetyViolation(
-                    "Real standalone partition execution is disabled in Xivig PortableOS 1.0 (strict 1.0 scope). Rebuild with `--features experimental-destructive-tools` to enable."
+                    "Real standalone partition execution is disabled in this build. Rebuild with `--features partition-utility-real` to enable."
                         .to_string(),
                 ));
             }
-            #[cfg(feature = "experimental-destructive-tools")]
+            #[cfg(feature = "partition-utility-real")]
             {
             let aid = approval_id.as_deref().ok_or_else(|| {
                 PortableOsError::SafetyViolation(

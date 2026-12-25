@@ -59,5 +59,7 @@ jobs:
       - run: cargo build --release -p portableos-worker
       - run: pwsh -NoProfile -Command "if (-not (Select-String -Path 'apps/desktop/src-tauri/tauri.conf.json' -Pattern 'portableos-worker.exe' -Quiet)) { throw 'Missing portableos-worker.exe in bundle.resources' }"
       - run: cargo clippy -p portableos-worker -p xivig-portableos-desktop --all-targets -- -D warnings
+      - run: cargo check -p portableos-worker -p xivig-portableos-desktop --no-default-features
+      - run: cargo check -p portableos-worker -p xivig-portableos-desktop --features experimental-destructive-tools
       - run: cargo check -p xivig-portableos-desktop --features require-signed-worker
       - run: cargo test -p portableos-worker -p xivig-portableos-desktop

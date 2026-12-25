@@ -1,10 +1,12 @@
 # Xivig PortableOS 0.1 — Hardware & Release Verification Matrix
 
-Scope frozen for **RC 0.1 (Verified Windows Deployment Release Candidate)**:
+Scope for branch **`feat/multi-disk-clone-migrate`** (based on RC 0.1):
 - Conventional Windows installation onto verified internal/external HDDs and SSDs.
 - **Out of scope:** Windows To Go / cross-PC portable Windows promises.
 - **Experimental / unavailable:** Native Linux deployment (dry-run planning only).
-- **Gated:** Clone & Migrate and standalone Partition Utility remain compiled out behind default-off `--features experimental-destructive-tools`.
+- **Enabled via signed worker (`partition-utility-real`, default on this branch):** Standalone Partition Utility real mode (hard-blocks system/boot/read-only disks and `A:/B:/C:`; permits removable USB flash/SD media).
+- **Gated (`--features experimental-destructive-tools`):** Real single- and multi-disk Clone & Migrate execution (dry-run planning & concurrent simulation are enabled by default).
+- **Known limitation:** Worker-side mid-operation cancellation is not yet wired for `PartitionOp` or `MultiCloneMigrate` (single-target Windows deployment cancellation is stage-aware).
 
 > **Safety reminder:** Test destructive workflows on disposable virtual disks (VHDX / clean VM) first using `scripts/test-vhdx-safe.ps1 -VerifyGptLayout` from an **elevated** PowerShell prompt before touching physical hardware. Never target the host OS/boot disk.
 

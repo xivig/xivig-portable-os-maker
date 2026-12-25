@@ -1,5 +1,11 @@
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useState } from "react";
 import { DeploymentProgressCard } from "../../components/DeploymentProgressCard";
+import {
+  confirmPartitionActionAlert,
+  showDeploySuccessAlert,
+  showErrorAlert,
+} from "../../lib/alerts";
 import {
   formatBusLabel,
   formatBytesGiB,
@@ -9,7 +15,7 @@ import {
   cancelActiveJob,
   executePartitionAction,
   formatIpcError,
-  isExperimentalToolsEnabled,
+  isPartitionUtilityRealEnabled,
   isTauriRuntime,
   issueDestructiveApproval,
   planPartitionAction,
@@ -67,7 +73,8 @@ function partitionColor(role: PartitionRole): string {
 }
 
 export function PartitionsView() {
-  const { disks, telemetry, refreshDisks, refreshAuditData } = useAppStore();
+  const { disks, telemetry, refreshDisks, refreshAuditData, setIsDeploying } =
+    useAppStore();
   const safeDisks = disks.filter((d) => isSelectableTarget(d));
 
   const [deviceId, setDeviceId] = useState(
@@ -79,11 +86,64 @@ export function PartitionsView() {
   const [tab, setTab] = useState<ActionTab>("create-partition");
   const [selectedPartNum, setSelectedPartNum] = useState<number>(1);
   const [dryRun, setDryRun] = useState(true);
-  const [experimentalEnabled, setExperimentalEnabled] = useState(false);
+  const [realModeEnabled, setRealModeEnabled] = useState(false);
+  const [scriptCopied, setScriptCopied] = useState(false);
 
   useEffect(() => {
-    void isExperimentalToolsEnabled().then(setExperimentalEnabled).catch(() => {});
+    void isPartitionUtilityRealEnabled()
+      .then(setRealModeEnabled)
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<DeploymentProgressEvent>("deployment-progress", (event) => {
+      if (!disposed) {
+        setProgress(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Suggest the first free drive letter from P..Z/O..D not currently mounted on any disk.
+  const suggestedFreeLetter = useMemo(() => {
+    const used = new Set<string>();
+    for (const d of disks) {
+      for (const p of d.partitions) {
+        const ch = p.driveLetter?.trim()[0]?.toUpperCase();
+        if (ch) used.add(ch);
+      }
+    }
+    const candidates = [
+      "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+      "O", "N", "M", "L", "K", "J", "I", "H", "G", "F", "E", "D",
+    ];
+    return candidates.find((c) => !used.has(c)) ?? "P";
+  }, [disks]);
+
+  // Keep selectedPartNum valid when switching disks or after hot-plug/partition changes.
+  useEffect(() => {
+    if (!selectedDisk) return;
+    const valid = selectedDisk.partitions.some(
+      (p) => (p.index ?? 1) === selectedPartNum
+    );
+    if (!valid && selectedDisk.partitions.length > 0) {
+      setSelectedPartNum(selectedDisk.partitions[0]?.index ?? 1);
+    } else if (selectedDisk.partitions.length === 0 && selectedPartNum !== 1) {
+      setSelectedPartNum(1);
+    }
+  }, [selectedDisk, selectedPartNum]);
 
   // Action form fields
   const [createKind, setCreateKind] = useState<PartitionCreateKind>("primary");
@@ -91,7 +151,14 @@ export function PartitionsView() {
   const [useMaxSpace, setUseMaxSpace] = useState(false);
   const [filesystem, setFilesystem] = useState<PartitionFs>("fat32");
   const [label, setLabel] = useState("Data");
-  const [driveLetter, setDriveLetter] = useState("P");
+  const [driveLetter, setDriveLetter] = useState(() => suggestedFreeLetter);
+  const [letterTouched, setLetterTouched] = useState(false);
+
+  useEffect(() => {
+    if (!letterTouched) {
+      setDriveLetter(suggestedFreeLetter);
+    }
+  }, [letterTouched, suggestedFreeLetter]);
   const [targetStyle, setTargetStyle] = useState<PartitionStyle>("GPT");
   const [shrinkMb, setShrinkMb] = useState("1024");
   const [extendMode, setExtendMode] = useState(false);
@@ -199,6 +266,9 @@ export function PartitionsView() {
     setError(null);
     setResult(null);
     setBusy(true);
+    if (!dryRun) {
+      setIsDeploying(true);
+    }
     setProgress({
       jobId: plan.planId,
       stage: "partition-utility",
@@ -211,10 +281,10 @@ export function PartitionsView() {
       error: null,
     });
     try {
-      if (!experimentalEnabled) {
+      if (!realModeEnabled) {
         if (!dryRun) {
           throw new Error(
-            "Real standalone partition execution is compiled out of Xivig PortableOS 1.0 (strict 1.0 scope)."
+            "Real standalone partition execution is disabled in this build. Rebuild with --features partition-utility-real."
           );
         }
         const previewRes: PartitionOperationResult = {
@@ -240,6 +310,14 @@ export function PartitionsView() {
       }
       let approvalId: string | undefined;
       if (!dryRun) {
+        const confirmed = await confirmPartitionActionAlert({
+          disk: selectedDisk,
+          plan,
+        });
+        if (!confirmed) {
+          setProgress(null);
+          return;
+        }
         const issued = await issueDestructiveApproval({
           planRequest: {
             kind: "partition-op",
@@ -271,12 +349,17 @@ export function PartitionsView() {
         error: null,
       });
       if (!dryRun) {
-        void refreshDisks();
+        void showDeploySuccessAlert("Partition Operation Completed", res.summary);
+        setTypedConfirm("");
+        setPlan(null);
       }
       void refreshAuditData();
     } catch (err) {
       const msg = formatIpcError(err);
       setError(msg);
+      if (!dryRun) {
+        void showErrorAlert("Partition Operation Stopped", msg);
+      }
       setProgress((prev) => ({
         jobId: prev?.jobId ?? plan.planId,
         stage: "failed",
@@ -290,6 +373,10 @@ export function PartitionsView() {
       }));
     } finally {
       setBusy(false);
+      if (!dryRun) {
+        setIsDeploying(false);
+        void refreshDisks();
+      }
     }
   };
 
@@ -321,11 +408,11 @@ export function PartitionsView() {
             <button
               type="button"
               className={`xv-segmented-btn ${!dryRun ? "xv-segmented-btn--active-danger" : ""}`}
-              disabled={!experimentalEnabled}
+              disabled={!realModeEnabled}
               title={
-                experimentalEnabled
-                  ? "Enable real execution"
-                  : "Disabled in strict v1.0 scope (compile with --features experimental-destructive-tools)"
+                realModeEnabled
+                  ? "Enable real DiskPart execution via signed privileged worker"
+                  : "Disabled in this build (compile with --features partition-utility-real)"
               }
               onClick={() => setDryRun(false)}
             >
@@ -602,7 +689,10 @@ export function PartitionsView() {
                       className="form-control form-control-sm font-monospace text-uppercase"
                       placeholder="S"
                       value={driveLetter}
-                      onChange={(e) => setDriveLetter(e.target.value.toUpperCase())}
+                      onChange={(e) => {
+                        setLetterTouched(true);
+                        setDriveLetter(e.target.value.toUpperCase());
+                      }}
                     />
                   </div>
                 </>
@@ -813,8 +903,28 @@ export function PartitionsView() {
           ))}
 
           <div>
-            <div className="small fw-semibold mb-1">Exact Generated DiskPart Script</div>
-            <pre className="font-monospace xv-code-surface mb-0">
+            <div className="d-flex justify-content-between align-items-center mb-1">
+              <div className="small fw-semibold">Exact Generated DiskPart Script</div>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary py-0 px-2"
+                onClick={() => {
+                  void navigator.clipboard
+                    ?.writeText(plan.diskpartScript)
+                    .then(() => {
+                      setScriptCopied(true);
+                      window.setTimeout(() => setScriptCopied(false), 1800);
+                    })
+                    .catch(() => {});
+                }}
+              >
+                {scriptCopied ? "Copied" : "Copy Script"}
+              </button>
+            </div>
+            <pre
+              className="font-monospace xv-code-surface mb-0"
+              style={{ overflowWrap: "anywhere" }}
+            >
               {plan.diskpartScript}
             </pre>
           </div>
@@ -867,7 +977,12 @@ export function PartitionsView() {
               {result.dryRun ? "Dry-Run Passed" : "Completed"}
             </span>
           </div>
-          <pre className="font-monospace xv-code-surface mb-0">{result.output}</pre>
+          <pre
+            className="font-monospace xv-code-surface mb-0"
+            style={{ overflowWrap: "anywhere" }}
+          >
+            {result.output}
+          </pre>
         </div>
       )}
     </div>

@@ -6,6 +6,8 @@ import type {
   CloneExecutionReport,
   CloneMigrationPlan,
   CloneMode,
+  MultiCloneExecutionReport,
+  MultiCloneMigrationPlan,
   CompatibilityCheck,
   DeploymentPlan,
   DiskInfo,
@@ -621,7 +623,7 @@ export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
       name: "Xivig PortableOS",
-      version: "1.0.0",
+      version: "1.1.0",
       backendMode: "mock",
       platform: "browser-preview",
       tauriAvailable: false,
@@ -700,6 +702,11 @@ export async function getAuditChainStatus(): Promise<AuditChainStatus> {
 export async function isExperimentalToolsEnabled(): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   return invoke<boolean>("is_experimental_tools_enabled");
+}
+
+export async function isPartitionUtilityRealEnabled(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("is_partition_utility_real_enabled");
 }
 
 export async function runWindowsReal(params: {
@@ -783,6 +790,40 @@ export async function runCloneMigration(params: {
     sourceDeviceId: params.sourceDeviceId,
     targetDeviceId: params.targetDeviceId,
     mode: params.mode,
+    dryRun: params.dryRun,
+    typedConfirmation: params.typedConfirmation,
+    approvalId: params.approvalId ?? null,
+  });
+}
+
+export async function planMultiCloneMigration(params: {
+  sourceDeviceId: string;
+  targetDeviceIds: string[];
+  mode: CloneMode;
+  maxConcurrency: number;
+}): Promise<MultiCloneMigrationPlan> {
+  return invoke<MultiCloneMigrationPlan>("plan_multi_clone_migration", {
+    sourceDeviceId: params.sourceDeviceId,
+    targetDeviceIds: params.targetDeviceIds,
+    mode: params.mode,
+    maxConcurrency: params.maxConcurrency,
+  });
+}
+
+export async function runMultiCloneMigration(params: {
+  sourceDeviceId: string;
+  targetDeviceIds: string[];
+  mode: CloneMode;
+  maxConcurrency: number;
+  dryRun: boolean;
+  typedConfirmation: string;
+  approvalId?: string;
+}): Promise<MultiCloneExecutionReport> {
+  return invoke<MultiCloneExecutionReport>("run_multi_clone_migration", {
+    sourceDeviceId: params.sourceDeviceId,
+    targetDeviceIds: params.targetDeviceIds,
+    mode: params.mode,
+    maxConcurrency: params.maxConcurrency,
     dryRun: params.dryRun,
     typedConfirmation: params.typedConfirmation,
     approvalId: params.approvalId ?? null,

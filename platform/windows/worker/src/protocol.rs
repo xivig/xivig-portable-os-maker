@@ -2,7 +2,9 @@ use portableos_models::{DiskFingerprint, ImageMetadata, InstallMethod};
 use portableos_security::{DestructiveApprovalToken, WorkerAuthEnvelope};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "experimental-destructive-tools")]
-use windows_engine::{CloneMode, PartitionAction};
+use windows_engine::CloneMode;
+#[cfg(feature = "partition-utility-real")]
+use windows_engine::PartitionAction;
 
 /// Strictly minimal, untrusted intent payloads accepted by `portableos-worker.exe`.
 ///
@@ -30,6 +32,14 @@ pub enum WorkerOperation {
         typed_confirmation: String,
     },
     #[cfg(feature = "experimental-destructive-tools")]
+    MultiCloneMigrate {
+        source_fingerprint: DiskFingerprint,
+        target_fingerprints: Vec<DiskFingerprint>,
+        mode: CloneMode,
+        max_concurrency: usize,
+        typed_confirmation: String,
+    },
+    #[cfg(feature = "partition-utility-real")]
     PartitionOp {
         target_fingerprint: DiskFingerprint,
         action: PartitionAction,
@@ -44,6 +54,8 @@ impl WorkerOperation {
             #[cfg(feature = "experimental-destructive-tools")]
             WorkerOperation::CloneMigrate { .. } => "clone-migrate",
             #[cfg(feature = "experimental-destructive-tools")]
+            WorkerOperation::MultiCloneMigrate { .. } => "multi-clone-migrate",
+            #[cfg(feature = "partition-utility-real")]
             WorkerOperation::PartitionOp { .. } => "partition-op",
         }
     }
