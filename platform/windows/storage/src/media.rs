@@ -2,7 +2,7 @@
 //! managed ISO mount/dismount lifecycle, and read-only media inspector (HIGH-02 & HIGH-03).
 
 use crate::ps::run_readonly_powershell;
-use image_inspector::parse_dism_wim_info;
+use image_inspector::{parse_dism_wim_info, read_wim_xml_from_file};
 use portableos_core::{constant_time_eq, sha256_bytes};
 use portableos_errors::PortableOsError;
 use portableos_models::{CpuArchitecture, ImageEdition, ImageFormat, ImageMetadata, OsFamily};
@@ -218,6 +218,16 @@ struct IsoProbeResult {
     has_boot_wim: bool,
 }
 
+fn inspect_wim_editions(wim_path: &str) -> Result<Vec<ImageEdition>, PortableOsError> {
+    // Prefer pure-Rust WIM/ESD/SWM XML header inspection so unelevated UI and elevated
+    // worker return IDENTICAL edition names, architectures, versions, and sizes without
+    // hitting `Dism.exe` Error 740 ("Elevated permissions are required").
+    match read_wim_xml_from_file(Path::new(wim_path)) {
+        Ok(editions) => Ok(editions),
+        Err(_) => run_dism_get_wim_info(wim_path),
+    }
+}
+
 fn run_dism_get_wim_info(wim_path: &str) -> Result<Vec<ImageEdition>, PortableOsError> {
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let dism_exe = Path::new(&system_root).join("System32").join("Dism.exe");
@@ -308,7 +318,7 @@ pub fn inspect_local_image(raw_path: &str) -> Result<(ImageMetadata, String), Po
             "esd" => ImageFormat::Esd,
             _ => ImageFormat::Swm,
         };
-        let editions = run_dism_get_wim_info(clean_path)?;
+        let editions = inspect_wim_editions(clean_path)?;
         return Ok((
             ImageMetadata {
                 id,
@@ -414,7 +424,7 @@ $res | ConvertTo-Json -Compress
         if let (Some(dl), Some(rel)) = (&probe.drive_letter, &probe.image_rel_path) {
             let full_wim = format!("{dl}\\{rel}");
             resolved_source = full_wim.clone();
-            match run_dism_get_wim_info(&full_wim) {
+            match inspect_wim_editions(&full_wim) {
                 Ok(list) => editions = list,
                 Err(err) => dism_error = Some(err.to_string()),
             }
