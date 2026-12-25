@@ -357,6 +357,8 @@ fn run_request(
                 // HIGH-03: Authoritatively use live_meta (editions, format, os_family, size_bytes)
                 // while retaining approved container-level attributes not visible inside a standalone WIM/ESD.
                 live_meta.id = image_metadata.id;
+                live_meta.file_name = image_metadata.file_name;
+                live_meta.display_name = image_metadata.display_name;
                 live_meta.has_efi_boot_loader = image_metadata.has_efi_boot_loader;
                 live_meta.has_boot_wim = image_metadata.has_boot_wim;
                 live_meta.split_part_count = image_metadata.split_part_count;
