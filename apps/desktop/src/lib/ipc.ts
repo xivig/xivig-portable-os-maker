@@ -435,13 +435,21 @@ export function buildSimulatedPlan(
     });
   }
 
+  const isShaNotChecked =
+    !image.sha256Verified && image.sha256.trim().toLowerCase() === "not-checked";
   const checks: CompatibilityCheck[] = [
     {
       code: "image-integrity",
-      severity: image.sha256Verified ? "pass" : "error",
+      severity: image.sha256Verified
+        ? "pass"
+        : isShaNotChecked
+          ? "warning"
+          : "error",
       message: image.sha256Verified
         ? "Image SHA-256 checksum verified."
-        : "Image SHA-256 checksum is unverified.",
+        : isShaNotChecked
+          ? "Image SHA-256 not yet checked — integrity and origin are unverified. Optionally enter an expected SHA-256 before Real Deploy."
+          : "Image SHA-256 checksum is unverified or mismatched.",
     },
     {
       code: "efi-bootloader",
@@ -452,7 +460,8 @@ export function buildSimulatedPlan(
     },
   ];
 
-  let compatible = image.sha256Verified && image.hasEfiBootLoader;
+  let compatible =
+    (image.sha256Verified || isShaNotChecked) && image.hasEfiBootLoader;
   if (disk.isSystemDisk || disk.isBootDisk) {
     compatible = false;
     checks.push({

@@ -942,7 +942,21 @@ export function DeployView() {
                       </span>
                     </label>
                   </div>
-                  {selectedDisk.fingerprint.busType === "usb" && (
+                  {selectedDisk.isRemovable && (
+                    <div
+                      className="small p-2 rounded-2"
+                      style={{
+                        backgroundColor: "rgba(239, 68, 68, 0.1)",
+                        border: "1px solid rgba(239, 68, 68, 0.35)",
+                        color: "var(--xv-text-primary)",
+                      }}
+                    >
+                      <strong>Blocked in v1.0:</strong> Removable / flash USB media is
+                      excluded from real deployment by the privileged worker. Select a
+                      verified internal or external HDD/SSD (Dry-Run remains available).
+                    </div>
+                  )}
+                  {selectedDisk.fingerprint.busType === "usb" && !selectedDisk.isRemovable && (
                     <div
                       className="small p-2 rounded-2"
                       style={{
@@ -951,9 +965,8 @@ export function DeployView() {
                         color: "var(--xv-amber)",
                       }}
                     >
-                      <strong>USB Speed Note:</strong> Cheap USB 2.0 flash sticks write
-                      random Windows files at 0.1–2 MB/s. A USB 3.x SSD / NVMe enclosure
-                      is 10×–30× faster.
+                      <strong>External USB Target:</strong> Conventional Windows install
+                      only; cross-PC portability is not guaranteed.
                     </div>
                   )}
                   {plan.requiresExternalCaveatAck && (
@@ -1000,16 +1013,36 @@ export function DeployView() {
                   />
                 </div>
               )}
+              {!plan.compatibility.compatible && (
+                <div
+                  className="small p-2 rounded-2 mb-2"
+                  role="alert"
+                  style={{
+                    backgroundColor: "rgba(239, 68, 68, 0.1)",
+                    border: "1px solid rgba(239, 68, 68, 0.35)",
+                    color: "var(--xv-text-primary)",
+                  }}
+                >
+                  <div className="fw-semibold mb-1">Blocked by compatibility check:</div>
+                  <ul className="mb-0 ps-3">
+                    {plan.compatibility.checks
+                      .filter((c) => c.severity === "error")
+                      .map((c) => (
+                        <li key={c.code}>{c.message}</li>
+                      ))}
+                  </ul>
+                </div>
+              )}
               <button
                 type="button"
-                className={`btn btn-sm w-100 fw-semibold ${
+                className={`btn btn-sm w-100 fw-semibold text-nowrap ${
                   dryRunMode ? "btn-success" : "btn-danger"
                 }`}
                 disabled={
                   execBusy ||
                   !planApproved ||
                   !plan.compatibility.compatible ||
-                  (!dryRunMode && !isRealReady)
+                  (!dryRunMode && (!isRealReady || selectedDisk.isRemovable))
                 }
                 onClick={() => void handleRunDryRun()}
               >
@@ -1019,7 +1052,7 @@ export function DeployView() {
                     ? planApproved
                       ? "Run Dry-Run Simulation"
                       : "Approve Plan to Continue"
-                    : `EXECUTE REAL DEPLOY (${expectedPhrase})`}
+                    : `Execute Real Deploy — Disk ${selectedDisk.fingerprint.diskNumber}`}
               </button>
               {dryRunError && (
                 <div className="small text-danger mt-2">{dryRunError}</div>

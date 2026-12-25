@@ -69,6 +69,12 @@ pub fn check_compatibility(
             severity: CheckSeverity::Pass,
             message: "Image SHA-256 checksum verified.".to_string(),
         });
+    } else if image.sha256.trim().eq_ignore_ascii_case("not-checked") {
+        checks.push(CompatibilityCheck {
+            code: "image-integrity".to_string(),
+            severity: CheckSeverity::Warning,
+            message: "Image SHA-256 has not been checked against a known checksum — integrity and origin are unverified. Optionally supply an expected SHA-256 before Real Deploy.".to_string(),
+        });
     } else {
         compatible = false;
         checks.push(CompatibilityCheck {
@@ -528,6 +534,33 @@ mod tests {
             .steps
             .iter()
             .any(|s| s.kind == ExecutionStepKind::ConvertPartitionTable));
+    }
+
+    #[test]
+    fn warns_on_unchecked_sha256_and_blocks_failed_checksum() {
+        let disks = SimulatedStorageBackend::default_fixtures();
+        let mut unchecked = simulated_images()[0].clone();
+        unchecked.sha256 = "not-checked".to_string();
+        unchecked.sha256_verified = false;
+        let warn_plan = build_deployment_plan(&unchecked, 6, &disks[1], InstallMethod::SingleBoot)
+            .expect("plan builds");
+        assert!(warn_plan.compatibility.compatible);
+        assert!(warn_plan
+            .compatibility
+            .checks
+            .iter()
+            .any(|c| c.code == "image-integrity" && c.severity == CheckSeverity::Warning));
+
+        let mut mismatch = unchecked;
+        mismatch.sha256 = "deadbeef".to_string();
+        let err_plan = build_deployment_plan(&mismatch, 6, &disks[1], InstallMethod::SingleBoot)
+            .expect("plan builds with error");
+        assert!(!err_plan.compatibility.compatible);
+        assert!(err_plan
+            .compatibility
+            .checks
+            .iter()
+            .any(|c| c.code == "image-integrity" && c.severity == CheckSeverity::Error));
     }
 
     #[test]
