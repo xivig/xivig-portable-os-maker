@@ -607,8 +607,8 @@ export function DeployView() {
               </div>
               <div className="small xv-text-secondary mt-2 text-nowrap">
                 {selectedImage.osFamily === "linux"
-                  ? "EFI System · /boot/efi"
-                  : "EFI System · UEFI (S:)"}
+                  ? "System · /boot/efi"
+                  : "System · UEFI (auto letter)"}
               </div>
             </div>
           </div>
@@ -868,13 +868,7 @@ export function DeployView() {
                       : "BEFORE · Current on Disk"}
                   </span>
                 </div>
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(118px, 1fr))",
-                    gap: "0.85rem 1.1rem",
-                  }}
-                >
+                <div className="xv-part-inspector-grid">
                   <div style={{ minWidth: 0 }}>
                     <div className="small xv-text-secondary">Label</div>
                     <div className="fw-bold" style={{ overflowWrap: "anywhere" }}>

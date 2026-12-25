@@ -1242,3 +1242,16 @@ pre,
   justify-content: center;
   text-align: center;
 }
+
+.xv-part-inspector-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.25fr) minmax(0, 0.85fr) minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 0.75rem 1rem;
+  align-items: start;
+}
+
+@media (max-width: 575.98px) {
+  .xv-part-inspector-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

@@ -53,7 +53,7 @@ export const SIMULATED_DISKS: DiskInfo[] = [
       {
         id: "p0-1",
         index: 1,
-        label: "EFI System",
+        label: "System",
         filesystem: "FAT32",
         role: "efi",
         offsetBytes: MIB,

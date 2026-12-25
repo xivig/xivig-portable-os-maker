@@ -202,7 +202,7 @@ pub fn build_clone_migration_plan(
             "format quick fs=ntfs label=Windows".to_string(),
             "assign letter=W".to_string(),
             "create partition primary".to_string(),
-            "format quick fs=ntfs label=WinRE".to_string(),
+            "format quick fs=ntfs label=Recovery".to_string(),
             "assign letter=R".to_string(),
         ]);
     } else {
@@ -210,13 +210,12 @@ pub fn build_clone_migration_plan(
             "create partition efi size=100".to_string(),
             "format quick fs=fat32 label=System".to_string(),
             "assign letter=S".to_string(),
-            "create partition msr size=16".to_string(),
             "create partition primary".to_string(),
             "shrink minimum=1024".to_string(),
             "format quick fs=ntfs label=Windows".to_string(),
             "assign letter=W".to_string(),
             "create partition primary".to_string(),
-            "format quick fs=ntfs label=WinRE".to_string(),
+            "format quick fs=ntfs label=Recovery".to_string(),
             "assign letter=R".to_string(),
             format!("set id={WINRE_GPT_TYPE_GUID}"),
             format!("gpt attributes={WINRE_GPT_ATTRIBUTES_HEX}"),
