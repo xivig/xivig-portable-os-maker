@@ -3,7 +3,8 @@ use crate::events::{
     MULTI_CLONE_PROGRESS_EVENT, PROGRESS_EVENT,
 };
 use crate::worker_client::{
-    inspect_worker_diagnostics, run_elevated_worker, WorkerDiagnostics, WorkerOperationPayload,
+    inspect_worker_diagnostics, run_elevated_worker_cancellable, WorkerDiagnostics,
+    WorkerOperationPayload,
 };
 use linux_engine::{run_linux_deployment_dry_run, LinuxDistro};
 use portableos_database::{
@@ -561,7 +562,7 @@ pub async fn run_windows_real(
 
         // CRITICAL-02: Every real disk write executes STRICTLY through the scoped
         // privileged worker binary (`portableos-worker.exe`) — never directly in-process.
-        let result = run_elevated_worker(
+        let result = run_elevated_worker_cancellable(
             Some(&app),
             "win-deploy",
             &approval,
@@ -577,6 +578,7 @@ pub async fn run_windows_real(
                 scratch_dir: scratch,
                 typed_confirmation,
             },
+            Some(&cancel),
             |u| {
                 if u.stage_percent == Some(100.0) {
                     if let Some(st) = stage_from_progress(&u.stage) {
@@ -760,6 +762,7 @@ pub async fn plan_clone_migration(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_clone_migration(
     app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, ActiveJobCancel>,
     approvals: tauri::State<'_, ApprovalStore>,
     source_device_id: String,
     target_device_id: String,
@@ -768,7 +771,9 @@ pub async fn run_clone_migration(
     typed_confirmation: String,
     approval_id: Option<String>,
 ) -> Result<CloneExecutionReport, PortableOsError> {
+    let cancel = cancel_state.inner().clone();
     let store = approvals.inner().clone();
+    cancel.reset();
     tauri::async_runtime::spawn_blocking(move || {
         let started = Instant::now();
         let storage = WindowsReadOnlyStorageBackend;
@@ -829,7 +834,7 @@ pub async fn run_clone_migration(
             )?;
 
             let mut last_percent = 1.0_f32;
-            let res = run_elevated_worker(
+            let res = run_elevated_worker_cancellable(
                 Some(&app),
                 "clone-migrate",
                 &approval,
@@ -840,6 +845,7 @@ pub async fn run_clone_migration(
                     mode,
                     typed_confirmation,
                 },
+                Some(&cancel),
                 |u| {
                     let (mapped, label) = map_overall_percent(&u.stage, u.stage_percent);
                     last_percent = last_percent.max(mapped);
@@ -952,6 +958,7 @@ pub async fn plan_multi_clone_migration(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_multi_clone_migration(
     app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, ActiveJobCancel>,
     approvals: tauri::State<'_, ApprovalStore>,
     source_device_id: String,
     target_device_ids: Vec<String>,
@@ -961,7 +968,9 @@ pub async fn run_multi_clone_migration(
     typed_confirmation: String,
     approval_id: Option<String>,
 ) -> Result<MultiCloneExecutionReport, PortableOsError> {
+    let cancel = cancel_state.inner().clone();
     let store = approvals.inner().clone();
+    cancel.reset();
     tauri::async_runtime::spawn_blocking(move || {
         let started = Instant::now();
         let storage = WindowsReadOnlyStorageBackend;
@@ -1074,7 +1083,7 @@ pub async fn run_multi_clone_migration(
                     .collect();
                 let batch_id_for_cb = plan.batch_id.clone();
 
-                let json = run_elevated_worker(
+                let json = run_elevated_worker_cancellable(
                     Some(&app),
                     "multi-clone-migrate",
                     &approval,
@@ -1086,6 +1095,7 @@ pub async fn run_multi_clone_migration(
                         max_concurrency: plan.max_concurrency,
                         typed_confirmation,
                     },
+                    Some(&cancel),
                     |u| {
                         let mut parts = u.stage.splitn(3, '|');
                         let (disk_num, plan_id, raw_stage) = match (
@@ -1270,8 +1280,7 @@ pub async fn execute_partition_action(
                 &plan_json,
             )?;
 
-            let _ = &cancel;
-            run_elevated_worker(
+            run_elevated_worker_cancellable(
                 Some(&app),
                 "part-op",
                 &approval,
@@ -1281,6 +1290,7 @@ pub async fn execute_partition_action(
                     action,
                     typed_confirmation,
                 },
+                Some(&cancel),
                 |u| {
                     let _ = app.emit(
                         PROGRESS_EVENT,

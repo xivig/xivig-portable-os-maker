@@ -18,7 +18,7 @@
 
 mod protocol;
 
-use portableos_core::sha256_str;
+use portableos_core::{constant_time_eq, hmac_sha256_hex, sha256_str};
 use portableos_errors::PortableOsError;
 use portableos_planner::build_deployment_plan;
 use portableos_security::{
@@ -51,7 +51,8 @@ use windows_engine::{
 use windows_engine::{
     collect_used_drive_letters, execute_windows_deployment_real_streaming,
     generate_gpt_diskpart_script_for_disk_with_letters,
-    validate_windows_deploy_script_against_plan, ProgressUpdate, RealWindowsCommandRunner,
+    validate_windows_deploy_script_against_plan, ActiveJobCancel, ProgressUpdate,
+    RealWindowsCommandRunner,
 };
 
 #[cfg(all(windows, feature = "worker-native-confirm"))]
@@ -223,12 +224,37 @@ fn verify_digest(expected: &str, actual: &str) -> Result<(), PortableOsError> {
     Ok(())
 }
 
+fn spawn_cancel_listener(request_id: &str, key: [u8; 32], cancel: std::sync::Arc<ActiveJobCancel>) {
+    let pipe_path = format!(r"\\.\pipe\xivig-cancel-{request_id}");
+    let expected_mac = hmac_sha256_hex(&key, format!("xv-cancel-v1|{request_id}").as_bytes());
+    let _ = std::thread::Builder::new()
+        .name("xv-worker-cancel".to_string())
+        .spawn(move || {
+            for _ in 0..20 {
+                if let Ok(mut file) = OpenOptions::new().read(true).open(&pipe_path) {
+                    let mut buf = [0u8; 128];
+                    if let Ok(n) = file.read(&mut buf) {
+                        if n > 0 {
+                            let line = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                            if constant_time_eq(&line, &expected_mac) {
+                                cancel.cancel();
+                            }
+                        }
+                    }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+}
+
 fn run_request(
     req: WorkerJobRequest,
     pipe: &mut File,
     key: &[u8],
     request_id: &str,
     plan_digest: &str,
+    cancel: &ActiveJobCancel,
 ) -> Result<String, PortableOsError> {
     let storage = WindowsReadOnlyStorageBackend;
 
@@ -441,7 +467,7 @@ fn run_request(
                 &source_image_path,
                 compact_os,
                 scratch_dir.as_deref(),
-                None,
+                Some(cancel),
                 &mut runner,
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
             )?;
@@ -560,6 +586,7 @@ fn run_request(
                 &plan,
                 &req.approval_token,
                 &typed_confirmation,
+                Some(cancel),
                 |u| {
                     let wrapped = ProgressUpdate {
                         stage: format!("{}|{}|{}", u.disk_number, u.plan_id, u.stage),
@@ -615,7 +642,7 @@ fn run_request(
                 false,
                 Some(&req.approval_token),
                 &typed_confirmation,
-                None,
+                Some(cancel),
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
             )?;
             serde_json::to_string(&report)
@@ -743,7 +770,17 @@ fn main() {
         std::process::exit(4);
     }
 
-    match run_request(req, &mut pipe, &key, &request_id, &expected_plan_digest) {
+    let worker_cancel = std::sync::Arc::new(ActiveJobCancel::default());
+    spawn_cancel_listener(&request_id, key, std::sync::Arc::clone(&worker_cancel));
+
+    match run_request(
+        req,
+        &mut pipe,
+        &key,
+        &request_id,
+        &expected_plan_digest,
+        &worker_cancel,
+    ) {
         Ok(output_json) => {
             send_pipe_frame(
                 &mut pipe,

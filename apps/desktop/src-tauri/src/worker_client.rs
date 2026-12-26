@@ -14,7 +14,7 @@
 //!   back over the exact same duplex pipe — ZERO key, request, progress, or result files on disk.
 //! - Compiles out `CloneMigrate` and `PartitionOp` in the default 1.0 build.
 
-use portableos_core::{csprng_bytes, csprng_hex, sha256_str};
+use portableos_core::{csprng_bytes, csprng_hex, hmac_sha256_hex, sha256_str};
 use portableos_errors::PortableOsError;
 use portableos_models::{DiskFingerprint, ImageMetadata, InstallMethod};
 use portableos_security::{
@@ -25,7 +25,11 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::CloneMode;
 #[cfg(any(
@@ -33,7 +37,7 @@ use windows_engine::CloneMode;
     feature = "partition-utility-real"
 ))]
 use windows_engine::PartitionAction;
-use windows_engine::ProgressUpdate;
+use windows_engine::{ActiveJobCancel, ProgressUpdate};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -328,6 +332,30 @@ pub fn run_elevated_worker<F>(
     approval_token: &DestructiveApprovalToken,
     expected_plan_digest: &str,
     operation: WorkerOperationPayload,
+    on_progress: F,
+) -> Result<String, PortableOsError>
+where
+    F: FnMut(ProgressUpdate),
+{
+    run_elevated_worker_cancellable(
+        app,
+        prefix,
+        approval_token,
+        expected_plan_digest,
+        operation,
+        None,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_elevated_worker_cancellable<F>(
+    app: Option<&tauri::AppHandle>,
+    prefix: &str,
+    approval_token: &DestructiveApprovalToken,
+    expected_plan_digest: &str,
+    operation: WorkerOperationPayload,
+    cancel: Option<&ActiveJobCancel>,
     mut on_progress: F,
 ) -> Result<String, PortableOsError>
 where
@@ -420,6 +448,8 @@ $ps.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($netSid, 'FullContr
 $ps.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($sysSid, 'FullControl', 'Allow')))
 $ps.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($adminSid, 'FullControl', 'Allow')))
 $srv = New-Object System.IO.Pipes.NamedPipeServerStream('{pipe_name}', 'InOut', 1, 'Byte', 'Asynchronous', 65536, 65536, $ps)
+$cancelPipeName = 'xivig-cancel-{request_id}'
+$cancelSrv = New-Object System.IO.Pipes.NamedPipeServerStream($cancelPipeName, 'Out', 1, 'Byte', 'Asynchronous', 256, 256, $ps)
 try {{
   $p = Start-Process -FilePath '{worker_str}' -ArgumentList @('--request-id', '{request_id}', '--key-pipe', '{pipe_name}') -Verb RunAs -PassThru
   $ar = $srv.BeginWaitForConnection($null, $null)
@@ -443,20 +473,59 @@ try {{
   $srv.Flush()
   [Array]::Clear($keyBytes, 0, $keyBytes.Length)
   [Array]::Clear($reqBytes, 0, $reqBytes.Length)
+  $cancelReady = $false
+  $cancelAr = $cancelSrv.BeginWaitForConnection($null, $null)
+  $ct = 0
+  while (-not $cancelAr.IsCompleted -and -not $p.HasExited -and $ct -lt 25) {{
+    Start-Sleep -Milliseconds 50
+    $ct++
+  }}
+  if ($cancelAr.IsCompleted) {{
+    try {{
+      $cancelSrv.EndWaitForConnection($cancelAr)
+      [uint32]$cancelPid = 0
+      $cOk = [XvPipeCheck]::GetNamedPipeClientProcessId($cancelSrv.SafePipeHandle, [ref]$cancelPid)
+      if ($cOk -and $cancelPid -eq [uint32]$p.Id) {{
+        $cancelReady = $true
+      }}
+    }} catch {{}}
+  }}
   $sr = New-Object System.IO.StreamReader($srv, [System.Text.Encoding]::UTF8)
+  $pipeTask = $sr.ReadLineAsync()
+  $stdinTask = [Console]::In.ReadLineAsync()
   while ($true) {{
-    $line = $sr.ReadLine()
+    if ($stdinTask -ne $null) {{
+      $idx = [System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]@($pipeTask, $stdinTask))
+      if ($idx -eq 1) {{
+        $sigLine = $stdinTask.Result
+        $stdinTask = $null
+        if (-not [string]::IsNullOrWhiteSpace($sigLine) -and $cancelReady) {{
+          try {{
+            $cb = [System.Text.Encoding]::UTF8.GetBytes($sigLine.Trim() + "`n")
+            $cancelSrv.Write($cb, 0, $cb.Length)
+            $cancelSrv.Flush()
+          }} catch {{}}
+        }}
+        continue
+      }}
+    }} else {{
+      $pipeTask.Wait()
+    }}
+    $line = $pipeTask.Result
     if ($null -eq $line) {{ break }}
     [Console]::Out.WriteLine($line)
     [Console]::Out.Flush()
+    $pipeTask = $sr.ReadLineAsync()
   }}
   $sr.Dispose()
+  $cancelSrv.Dispose()
   $srv.Dispose()
   $p.WaitForExit()
   exit $p.ExitCode
 }} catch {{
   [Array]::Clear($keyBytes, 0, $keyBytes.Length)
   [Array]::Clear($reqBytes, 0, $reqBytes.Length)
+  $cancelSrv.Dispose()
   $srv.Dispose()
   Write-Error $_.Exception.Message
   exit 5
@@ -476,7 +545,9 @@ try {{
         PortableOsError::StorageReadError(format!("failed to launch elevated worker: {e}"))
     })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
+    let cancel_done = Arc::new(AtomicBool::new(false));
+    let cancel_stdin = Arc::new(Mutex::new(child.stdin.take()));
+    if let Some(mut stdin) = cancel_stdin.lock().ok().and_then(|mut g| g.take()) {
         stdin
             .write_all(key_hex.as_bytes())
             .and_then(|_| stdin.write_all(b"\n"))
@@ -486,7 +557,28 @@ try {{
             .map_err(|e| {
                 PortableOsError::StorageReadError(format!("failed writing IPC payload: {e}"))
             })?;
+        if let Ok(mut g) = cancel_stdin.lock() {
+            *g = Some(stdin);
+        }
     }
+    let cancel_watcher = cancel.cloned().map(|c| {
+        let done_flag = Arc::clone(&cancel_done);
+        let stdin_ref = Arc::clone(&cancel_stdin);
+        let cancel_mac = hmac_sha256_hex(&key, format!("xv-cancel-v1|{request_id}").as_bytes());
+        std::thread::spawn(move || {
+            while !done_flag.load(Ordering::Relaxed) {
+                if c.is_cancelled() {
+                    if let Some(mut stdin) = stdin_ref.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = stdin.write_all(cancel_mac.as_bytes());
+                        let _ = stdin.write_all(b"\n");
+                        let _ = stdin.flush();
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        })
+    });
 
     let stderr_handle = child.stderr.take().map(|mut stderr| {
         std::thread::spawn(move || {
@@ -539,6 +631,13 @@ try {{
     let status = child.wait().map_err(|e| {
         PortableOsError::StorageReadError(format!("failed waiting for worker launcher: {e}"))
     })?;
+    cancel_done.store(true, Ordering::Relaxed);
+    if let Ok(mut g) = cancel_stdin.lock() {
+        let _ = g.take();
+    }
+    if let Some(h) = cancel_watcher {
+        let _ = h.join();
+    }
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();

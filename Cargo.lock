@@ -2368,6 +2368,7 @@ dependencies = [
  "portableos-win-storage",
  "serde",
  "serde_json",
+ "tauri-winres",
  "windows-engine",
 ]
 

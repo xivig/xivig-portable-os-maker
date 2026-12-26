@@ -328,6 +328,46 @@ where
         }
     }
 
+    // Best-effort cleanup: unassign temporary EFI & Recovery drive letters so deployed drives
+    // match standard Windows Setup (only the Windows OS partition stays visible in Explorer).
+    if let Ok(post_disk) = storage.inspect_disk(&plan.target_fingerprint.device_id) {
+        if let Some(cleanup_script) =
+            build_cleanup_temp_letters_script(&post_disk, esp_letter, winre_letter)
+        {
+            if validate_diskpart_script(&cleanup_script, Some(plan.target_fingerprint.disk_number))
+                .is_ok()
+            {
+                let cleanup_cmd = PlannedCommand {
+                    program: "diskpart.exe".to_string(),
+                    args: vec![
+                        "/s".to_string(),
+                        format!("<temp>\\{}-cleanup.txt", plan.plan_id),
+                    ],
+                    stage: "cleanup-temp-letters".to_string(),
+                    destructive: false,
+                };
+                match RealWindowsCommandRunner::new(
+                    &format!("{}-cleanup", plan.plan_id),
+                    &cleanup_script,
+                )
+                .and_then(|mut cleanup_runner| {
+                    cleanup_runner.execute_streaming_cancellable(
+                        &cleanup_cmd,
+                        cancel,
+                        &mut on_progress,
+                    )
+                }) {
+                    Ok(out) => notes.push(format!(
+                        "cleanup-temp-letters (hidden EFI {esp_letter}: & Recovery {winre_letter}:): {out}"
+                    )),
+                    Err(err) => notes.push(format!(
+                        "cleanup-temp-letters (warning — temp letters may remain visible until reboot): {err}"
+                    )),
+                }
+            }
+        }
+    }
+
     Ok(DryRunExecutionReport {
         plan_id: plan.plan_id.clone(),
         status: DeploymentJobStatus::Completed,
@@ -337,6 +377,51 @@ where
         verification_passed: true,
         notes,
     })
+}
+
+/// Builds a validated DiskPart script removing temporary drive letters from the deployed
+/// `EFI` and `Recovery` partitions (leaving the `OS` drive letter mounted).
+/// Returns `None` if neither partition currently has an assigned removable-safe letter.
+pub fn build_cleanup_temp_letters_script(
+    disk: &portableos_models::DiskInfo,
+    esp_letter: char,
+    winre_letter: char,
+) -> Option<String> {
+    let disk_num = disk.fingerprint.disk_number;
+    let targets: Vec<(u32, char)> = [esp_letter, winre_letter]
+        .into_iter()
+        .map(|c| c.to_ascii_uppercase())
+        .filter(|c| c.is_ascii_uppercase() && !matches!(c, 'A'..='C'))
+        .filter_map(|letter| {
+            disk.partitions.iter().find_map(|p| {
+                let assigned = p
+                    .drive_letter
+                    .as_deref()
+                    .and_then(|s| s.trim().chars().next())
+                    .map(|c| c.to_ascii_uppercase());
+                if assigned == Some(letter) {
+                    p.index.map(|idx| (idx, letter))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    if targets.is_empty() {
+        return None;
+    }
+
+    let mut lines = vec![
+        format!("REM Xivig PortableOS Cleanup Temporary Letters (Disk {disk_num})"),
+        format!("select disk {disk_num}"),
+    ];
+    for (idx, letter) in targets {
+        lines.push(format!("select partition {idx}"));
+        lines.push(format!("remove letter={letter}"));
+    }
+    lines.push("exit".to_string());
+    Some(lines.join("\r\n") + "\r\n")
 }
 
 /// Executes a **REAL** conventional Windows UEFI/GPT deployment against a validated target disk.
@@ -490,5 +575,63 @@ mod tests {
             r"M:\sources\install.esd",
         );
         assert!(matches!(err, Err(PortableOsError::DiskIdentityMismatch(_))));
+    }
+
+    #[test]
+    fn cleanup_temp_letters_removes_only_efi_and_recovery_never_os_or_c() {
+        let mut disk = SimulatedStorageBackend::default_fixtures()[1].clone();
+        disk.partitions = vec![
+            portableos_models::PartitionInfo {
+                id: "p1".to_string(),
+                index: Some(2),
+                label: "EFI".to_string(),
+                filesystem: portableos_models::FilesystemType::Fat32,
+                role: portableos_models::PartitionRole::Efi,
+                offset_bytes: 0,
+                size_bytes: 100 * 1024 * 1024,
+                used_bytes: 0,
+                drive_letter: Some("S:".to_string()),
+                partition_guid: None,
+                is_boot: false,
+                is_system: true,
+            },
+            portableos_models::PartitionInfo {
+                id: "p2".to_string(),
+                index: Some(3),
+                label: "Windows".to_string(),
+                filesystem: portableos_models::FilesystemType::Ntfs,
+                role: portableos_models::PartitionRole::Os,
+                offset_bytes: 0,
+                size_bytes: 100 * 1024 * 1024 * 1024,
+                used_bytes: 0,
+                drive_letter: Some("W:".to_string()),
+                partition_guid: None,
+                is_boot: false,
+                is_system: false,
+            },
+            portableos_models::PartitionInfo {
+                id: "p3".to_string(),
+                index: Some(4),
+                label: "Recovery".to_string(),
+                filesystem: portableos_models::FilesystemType::Ntfs,
+                role: portableos_models::PartitionRole::Recovery,
+                offset_bytes: 0,
+                size_bytes: 1024 * 1024 * 1024,
+                used_bytes: 0,
+                drive_letter: Some("R:".to_string()),
+                partition_guid: None,
+                is_boot: false,
+                is_system: false,
+            },
+        ];
+
+        let script = build_cleanup_temp_letters_script(&disk, 'S', 'R').expect("cleanup script");
+        assert!(script.contains("select disk 1\r\n"));
+        assert!(script.contains("select partition 2\r\nremove letter=S\r\n"));
+        assert!(script.contains("select partition 4\r\nremove letter=R\r\n"));
+        assert!(!script.contains("remove letter=W"));
+        assert!(validate_diskpart_script(&script, Some(1)).is_ok());
+
+        assert!(build_cleanup_temp_letters_script(&disk, 'C', 'X').is_none());
     }
 }

@@ -874,6 +874,7 @@ pub fn execute_multi_clone_migration_real_streaming<S, F>(
     plan: &MultiCloneMigrationPlan,
     approval: &DestructiveApprovalToken,
     typed_confirmation: &str,
+    cancel: Option<&crate::ActiveJobCancel>,
     on_progress: F,
 ) -> Result<MultiCloneExecutionReport, PortableOsError>
 where
@@ -918,6 +919,32 @@ where
     for (idx, tp) in plan.targets.iter().enumerate() {
         let started = Instant::now();
         let disk_num = tp.target_fingerprint.disk_number;
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            on_progress(MultiProgressUpdate {
+                batch_id: plan.batch_id.clone(),
+                plan_id: tp.plan_id.clone(),
+                disk_number: disk_num,
+                stage: "failed".to_string(),
+                program: "cancel".to_string(),
+                stage_percent: None,
+                message: format!(
+                    "Cancelled before partitioning Disk {disk_num} — target disk untouched."
+                ),
+            });
+            outcomes[idx] = Some(MultiTargetOutcome {
+                plan_id: tp.plan_id.clone(),
+                target_fingerprint: tp.target_fingerprint.clone(),
+                allocated_letters: tp.allocated_letters,
+                status: DeploymentJobStatus::CancelledSafely,
+                dry_run: false,
+                identity_revalidated: false,
+                commands_run: vec![],
+                outputs: vec![],
+                error: Some("Cancelled cleanly before partitioning.".to_string()),
+                elapsed_seconds: 0,
+            });
+            continue;
+        }
         on_progress(MultiProgressUpdate {
             batch_id: plan.batch_id.clone(),
             plan_id: tp.plan_id.clone(),
@@ -939,7 +966,7 @@ where
             let mut cmds_run = Vec::new();
             let mut outs = Vec::new();
             for cmd in tp.commands.iter().filter(|c| c.stage == "partition-target") {
-                let out = runner.execute_streaming(cmd, |u| {
+                let mut emit = |u: crate::ProgressUpdate| {
                     on_progress(MultiProgressUpdate {
                         batch_id: plan.batch_id.clone(),
                         plan_id: tp.plan_id.clone(),
@@ -949,7 +976,8 @@ where
                         stage_percent: u.stage_percent,
                         message: u.message,
                     });
-                })?;
+                };
+                let out = runner.execute_streaming_cancellable(cmd, cancel, &mut emit)?;
                 cmds_run.push(cmd.clone());
                 outs.push(out);
             }
@@ -1013,11 +1041,17 @@ where
                 let disk_num = tp.target_fingerprint.disk_number;
 
                 let phase2_res = (|| -> Result<(), PortableOsError> {
+                    if cancel.is_some_and(|c| c.is_cancelled()) {
+                        return Err(PortableOsError::StorageReadError(
+                            "Cancelled by user after partitioning (target may require reformatting)."
+                                .to_string(),
+                        ));
+                    }
                     storage.revalidate_identity(&tp.target_fingerprint)?;
                     let mut runner =
                         crate::RealWindowsCommandRunner::new(&tp.plan_id, &tp.diskpart_script)?;
                     for cmd in tp.commands.iter().filter(|c| c.stage != "partition-target") {
-                        let out_text = runner.execute_streaming(cmd, |u| {
+                        let mut emit = |u: crate::ProgressUpdate| {
                             progress_ref(MultiProgressUpdate {
                                 batch_id: bid.clone(),
                                 plan_id: tp.plan_id.clone(),
@@ -1027,7 +1061,9 @@ where
                                 stage_percent: u.stage_percent,
                                 message: u.message,
                             });
-                        })?;
+                        };
+                        let out_text =
+                            runner.execute_streaming_cancellable(cmd, cancel, &mut emit)?;
                         cmds_run.push(cmd.clone());
                         outs.push(out_text);
                     }
