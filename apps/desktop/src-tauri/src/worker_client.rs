@@ -456,11 +456,30 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -TypeDefinition @"
 using System;
+using System.IO;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using Microsoft.Win32.SafeHandles;
 public static class XvPipeCheck {{
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetNamedPipeClientProcessId(SafePipeHandle Pipe, out uint ClientProcessId);
+
+    public static void StartCancelForwarder(TextReader reader, NamedPipeServerStream cancelPipe) {{
+        var t = new Thread(() => {{
+            try {{
+                string line = reader.ReadLine();
+                if (!string.IsNullOrWhiteSpace(line) && cancelPipe.IsConnected) {{
+                    byte[] cb = Encoding.UTF8.GetBytes(line.Trim() + "\n");
+                    cancelPipe.Write(cb, 0, cb.Length);
+                    cancelPipe.Flush();
+                }}
+            }} catch {{}}
+        }});
+        t.IsBackground = true;
+        t.Start();
+    }}
 }}
 "@
 $hex = [Console]::In.ReadLine()
@@ -504,7 +523,6 @@ try {{
   $srv.Flush()
   [Array]::Clear($keyBytes, 0, $keyBytes.Length)
   [Array]::Clear($reqBytes, 0, $reqBytes.Length)
-  $cancelReady = $false
   $cancelAr = $cancelSrv.BeginWaitForConnection($null, $null)
   $ct = 0
   while (-not $cancelAr.IsCompleted -and -not $p.HasExited -and $ct -lt 25) {{
@@ -517,36 +535,16 @@ try {{
       [uint32]$cancelPid = 0
       $cOk = [XvPipeCheck]::GetNamedPipeClientProcessId($cancelSrv.SafePipeHandle, [ref]$cancelPid)
       if ($cOk -and $cancelPid -eq [uint32]$p.Id) {{
-        $cancelReady = $true
+        [XvPipeCheck]::StartCancelForwarder([Console]::In, $cancelSrv)
       }}
     }} catch {{}}
   }}
   $sr = New-Object System.IO.StreamReader($srv, [System.Text.Encoding]::UTF8)
-  $pipeTask = $sr.ReadLineAsync()
-  $stdinTask = [Console]::In.ReadLineAsync()
   while ($true) {{
-    if ($stdinTask -ne $null) {{
-      $idx = [System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]@($pipeTask, $stdinTask))
-      if ($idx -eq 1) {{
-        $sigLine = $stdinTask.Result
-        $stdinTask = $null
-        if (-not [string]::IsNullOrWhiteSpace($sigLine) -and $cancelReady) {{
-          try {{
-            $cb = [System.Text.Encoding]::UTF8.GetBytes($sigLine.Trim() + "`n")
-            $cancelSrv.Write($cb, 0, $cb.Length)
-            $cancelSrv.Flush()
-          }} catch {{}}
-        }}
-        continue
-      }}
-    }} else {{
-      $pipeTask.Wait()
-    }}
-    $line = $pipeTask.Result
+    $line = $sr.ReadLine()
     if ($null -eq $line) {{ break }}
     [Console]::Out.WriteLine($line)
     [Console]::Out.Flush()
-    $pipeTask = $sr.ReadLineAsync()
   }}
   $sr.Dispose()
   $cancelSrv.Dispose()
