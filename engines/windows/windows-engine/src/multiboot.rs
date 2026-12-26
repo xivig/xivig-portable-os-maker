@@ -112,7 +112,8 @@ pub fn multiboot_categories() -> Vec<MultibootCategoryInfo> {
         ("Penetration-Testing", "PenTest", "#e879f9"),
         ("Windows-Installers", "Windows", "#38bdf8"),
         ("Windows-PE", "WinPE", "#fb923c"),
-        ("Windows-On-VHD", "WinVHD", "#2dd4bf"),
+        ("Windows-On-VHD", "VHD", "#a3e635"),
+        ("Unlisted ISOs", "Unlisted", "#94a3b8"),
         ("Other-OS", "Other", "#94a3b8"),
     ];
     entries

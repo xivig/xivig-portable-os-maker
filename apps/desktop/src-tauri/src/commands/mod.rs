@@ -39,14 +39,14 @@ use windows_engine::execute_partition_operation_streaming;
 use windows_engine::PartitionOperationResult;
 use windows_engine::{
     add_multiboot_images_root, build_clone_migration_plan, build_multi_clone_migration_plan,
-    build_partition_operation_plan, collect_used_drive_letters, create_drive_backup_root,
-    init_multiboot_layout_root, inspect_zip_backup, multiboot_categories,
+    build_partition_operation_plan, clone_drive_files_root, collect_used_drive_letters,
+    create_drive_backup_root, init_multiboot_layout_root, inspect_zip_backup, multiboot_categories,
     remove_multiboot_image_root, restore_drive_backup_root, run_multi_clone_migration_dry_run,
     run_windows_deployment_dry_run, scan_multiboot_root, validate_non_system_drive_root,
     ActiveJobCancel, BackupArchiveSummary, BackupCreateReport, BackupRestoreReport,
-    CloneMigrationPlan, CloneMode, MultiCloneExecutionReport, MultiCloneMigrationPlan,
-    MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo, MultibootDriveStatus,
-    PartitionAction, PartitionOperationPlan,
+    CloneMigrationPlan, CloneMode, FastCloneReport, MultiCloneExecutionReport,
+    MultiCloneMigrationPlan, MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo,
+    MultibootDriveStatus, PartitionAction, PartitionOperationPlan,
 };
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
@@ -1762,6 +1762,98 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     })
     .await
     .map_err(|err| PortableOsError::StorageReadError(format!("backup open dialog failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn pick_restore_image_or_zip() -> Result<Option<String>, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Select Backup Archive or Disk Image (.zip / .iso / .img)'
+$dlg.Filter = 'Backups & Images (*.zip;*.iso;*.img)|*.zip;*.iso;*.img|ZIP Backups (*.zip)|*.zip|All files (*.*)|*.*'
+$dlg.Multiselect = $false
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write($dlg.FileName)
+}
+"#;
+        let out = run_winforms_dialog_ps(script, "restore-picker")?;
+        if out.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(out))
+        }
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("restore picker failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn fast_clone_drive_files(
+    app: tauri::AppHandle,
+    src_drive_root: String,
+    dst_drive_root: String,
+    verify: bool,
+    dry_run: bool,
+) -> Result<FastCloneReport, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = validate_non_system_drive_root(&src_drive_root)?;
+        let dst = validate_non_system_drive_root(&dst_drive_root)?;
+        let result = clone_drive_files_root(&src, &dst, verify, dry_run, |p| {
+            let _ = app.emit(
+                BACKUP_PROGRESS_EVENT,
+                BackupProgressEvent {
+                    stage: p.stage,
+                    percent: p.percent,
+                    message: p.message,
+                    done: false,
+                    error: None,
+                },
+            );
+        });
+        match &result {
+            Ok(report) => {
+                let _ = app.emit(
+                    BACKUP_PROGRESS_EVENT,
+                    BackupProgressEvent {
+                        stage: "complete".to_string(),
+                        percent: 100.0,
+                        message: report.summary.clone(),
+                        done: true,
+                        error: None,
+                    },
+                );
+                multiboot_audit_record(
+                    &format!("fcl-{}", sample_timestamp_utc().replace(':', "-")),
+                    &dst.to_string_lossy(),
+                    "Fast File Clone",
+                    if report.mismatched_files.is_empty() {
+                        "completed"
+                    } else {
+                        "recovery-required"
+                    },
+                    dry_run,
+                    &report.summary,
+                );
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = app.emit(
+                    BACKUP_PROGRESS_EVENT,
+                    BackupProgressEvent {
+                        stage: "failed".to_string(),
+                        percent: 0.0,
+                        message: msg.clone(),
+                        done: true,
+                        error: Some(msg),
+                    },
+                );
+            }
+        }
+        result
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("fast clone failed: {err}")))?
 }
 
 #[tauri::command]

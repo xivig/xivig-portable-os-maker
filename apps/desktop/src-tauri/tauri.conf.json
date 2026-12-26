@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Xivig OS Studio",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "identifier": "com.xivig.osstudio",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -13,8 +13,8 @@
     "windows": [
       {
         "title": "Xivig OS Studio",
-        "width": 1240,
-        "height": 800,
+        "width": 1060,
+        "height": 860,
         "minWidth": 960,
         "minHeight": 640,
         "resizable": true

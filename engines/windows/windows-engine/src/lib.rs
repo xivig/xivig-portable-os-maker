@@ -12,9 +12,10 @@ pub mod partition_ops;
 pub mod real_runner;
 
 pub use backup::{
-    collect_backup_tree, create_drive_backup_root, inspect_zip_backup, restore_drive_backup_root,
-    BackupArchiveSummary, BackupCreateReport, BackupFileEntry, BackupManifest, BackupProgress,
-    BackupRestoreReport, BACKUP_FORMAT_V1, BACKUP_MANIFEST_NAME,
+    clone_drive_files_root, collect_backup_tree, create_drive_backup_root, inspect_zip_backup,
+    restore_drive_backup_root, BackupArchiveSummary, BackupCreateReport, BackupFileEntry,
+    BackupManifest, BackupProgress, BackupRestoreReport, FastCloneReport, BACKUP_FORMAT_V1,
+    BACKUP_MANIFEST_NAME,
 };
 use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
 pub use clone::{

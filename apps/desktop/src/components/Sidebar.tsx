@@ -119,7 +119,7 @@ export function Sidebar() {
           <div className="xv-brand-title">Xivig</div>
           <div className="xv-brand-sub">
             <span>OS Studio</span>
-            <span className="xv-version-pill">v1.1</span>
+            <span className="xv-version-pill">v1.2</span>
           </div>
         </div>
       </div>

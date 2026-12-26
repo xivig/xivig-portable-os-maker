@@ -702,6 +702,198 @@ where
     })
 }
 
+/// Result returned after fast direct drive-to-drive file cloning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FastCloneReport {
+    pub source_root: String,
+    pub target_root: String,
+    pub dry_run: bool,
+    pub copied_files: usize,
+    pub verified_files: usize,
+    pub mismatched_files: Vec<String>,
+    pub total_bytes: u64,
+    pub summary: String,
+}
+
+/// Directly clones all safe readable files from `src_root` to `dst_root` (skips empty space),
+/// staging each file as `<name>.copying` before atomic rename, with optional SHA-256 verification.
+pub fn clone_drive_files_root<F>(
+    src_root: &Path,
+    dst_root: &Path,
+    verify: bool,
+    dry_run: bool,
+    mut on_progress: F,
+) -> Result<FastCloneReport, PortableOsError>
+where
+    F: FnMut(BackupProgress),
+{
+    let src_norm = src_root.to_string_lossy().to_ascii_lowercase();
+    let dst_norm = dst_root.to_string_lossy().to_ascii_lowercase();
+    if src_norm.trim_end_matches(['\\', '/']) == dst_norm.trim_end_matches(['\\', '/']) {
+        return Err(PortableOsError::InvalidInput(
+            "Source and destination drives cannot be the same.".to_string(),
+        ));
+    }
+
+    on_progress(BackupProgress {
+        stage: "scan".to_string(),
+        percent: 5.0,
+        message: format!("Scanning files on `{}`…", src_root.display()),
+    });
+    let (total_bytes, files) = collect_backup_tree(src_root)?;
+
+    if dry_run {
+        on_progress(BackupProgress {
+            stage: "complete".to_string(),
+            percent: 100.0,
+            message: format!(
+                "[DRY RUN] Would copy {} file(s) ({:.2} MiB) from `{}` → `{}`.",
+                files.len(),
+                total_bytes as f64 / (1024.0 * 1024.0),
+                src_root.display(),
+                dst_root.display()
+            ),
+        });
+        return Ok(FastCloneReport {
+            source_root: src_root.to_string_lossy().to_string(),
+            target_root: dst_root.to_string_lossy().to_string(),
+            dry_run: true,
+            copied_files: files.len(),
+            verified_files: 0,
+            mismatched_files: Vec::new(),
+            total_bytes,
+            summary: format!(
+                "Dry-run OK: {} file(s) ({:.2} MiB) ready to clone to `{}`.",
+                files.len(),
+                total_bytes as f64 / (1024.0 * 1024.0),
+                dst_root.display()
+            ),
+        });
+    }
+
+    fs::create_dir_all(dst_root).map_err(|e| {
+        PortableOsError::StorageReadError(format!("Target drive is not writable: {e}"))
+    })?;
+
+    let mut copied_bytes = 0u64;
+    let mut verified_files = 0usize;
+    let mut mismatched_files = Vec::new();
+    let total_files = files.len().max(1);
+
+    for (idx, (rel, _sz)) in files.iter().enumerate() {
+        let src_file = src_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let dst_file = dst_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = dst_file.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                PortableOsError::StorageReadError(format!("Failed creating directory: {e}"))
+            })?;
+        }
+        let stage_file = dst_file.with_file_name(format!(
+            "{}.copying",
+            dst_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+        ));
+
+        on_progress(BackupProgress {
+            stage: "clone".to_string(),
+            percent: 8.0
+                + ((idx + 1) as f32 / total_files as f32) * (if verify { 60.0 } else { 88.0 }),
+            message: format!("Copying ({}/{}) {rel}", idx + 1, files.len()),
+        });
+
+        let copy_res = (|| -> Result<u64, std::io::Error> {
+            use std::io::Write as _;
+            let mut reader = File::open(&src_file)?;
+            let mut writer = File::create(&stage_file)?;
+            let mut buf = vec![0u8; 4 * 1024 * 1024];
+            let mut n_total = 0u64;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+                n_total += n as u64;
+            }
+            writer.flush()?;
+            let _ = writer.sync_all();
+            drop(writer);
+            let _ = fs::remove_file(&dst_file);
+            fs::rename(&stage_file, &dst_file)?;
+            Ok(n_total)
+        })();
+
+        match copy_res {
+            Ok(n) => copied_bytes += n,
+            Err(err) => {
+                let _ = fs::remove_file(&stage_file);
+                return Err(PortableOsError::StorageReadError(format!(
+                    "Failed copying `{rel}`: {err}"
+                )));
+            }
+        }
+    }
+
+    if verify {
+        for (idx, (rel, _sz)) in files.iter().enumerate() {
+            let src_file = src_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let dst_file = dst_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            on_progress(BackupProgress {
+                stage: "verify".to_string(),
+                percent: 70.0 + ((idx + 1) as f32 / total_files as f32) * 28.0,
+                message: format!("Verifying ({}/{}) {rel}", idx + 1, files.len()),
+            });
+            let src_hash = compute_sha256_hex(&src_file)?;
+            let dst_hash = compute_sha256_hex(&dst_file)?;
+            if src_hash == dst_hash {
+                verified_files += 1;
+            } else {
+                mismatched_files.push(rel.clone());
+            }
+        }
+    }
+
+    let summary = if mismatched_files.is_empty() {
+        format!(
+            "Cloned {} file(s) ({:.2} MiB) to `{}`{}.",
+            files.len(),
+            copied_bytes as f64 / (1024.0 * 1024.0),
+            dst_root.display(),
+            if verify {
+                format!(" — {verified_files} SHA-256 verified")
+            } else {
+                String::new()
+            }
+        )
+    } else {
+        format!(
+            "Cloned {} file(s) with {} checksum mismatch(es) — check target drive/cable.",
+            files.len(),
+            mismatched_files.len()
+        )
+    };
+
+    on_progress(BackupProgress {
+        stage: "complete".to_string(),
+        percent: 100.0,
+        message: summary.clone(),
+    });
+
+    Ok(FastCloneReport {
+        source_root: src_root.to_string_lossy().to_string(),
+        target_root: dst_root.to_string_lossy().to_string(),
+        dry_run: false,
+        copied_files: files.len(),
+        verified_files,
+        mismatched_files,
+        total_bytes: copied_bytes,
+        summary,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,6 +908,33 @@ mod tests {
         ));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn fast_clone_copies_and_verifies_files_between_roots() {
+        let src = temp_dir("clone-src");
+        let dst = temp_dir("clone-dst");
+        fs::create_dir_all(src.join("YUMI").join("System-Tools")).unwrap();
+        fs::write(
+            src.join("YUMI").join("System-Tools").join("tool.iso"),
+            b"ISO-DATA-999",
+        )
+        .unwrap();
+        fs::write(src.join("README.txt"), b"hello").unwrap();
+
+        assert!(clone_drive_files_root(&src, &src, true, false, |_| {}).is_err());
+
+        let rep = clone_drive_files_root(&src, &dst, true, false, |_| {}).unwrap();
+        assert_eq!(rep.copied_files, 2);
+        assert_eq!(rep.verified_files, 2);
+        assert!(rep.mismatched_files.is_empty());
+        assert_eq!(
+            fs::read(dst.join("YUMI").join("System-Tools").join("tool.iso")).unwrap(),
+            b"ISO-DATA-999"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
     }
 
     #[test]

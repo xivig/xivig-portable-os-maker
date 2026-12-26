@@ -9,6 +9,7 @@ import type {
   CloneExecutionReport,
   CloneMigrationPlan,
   CloneMode,
+  FastCloneReport,
   MultiCloneExecutionReport,
   MultiCloneMigrationPlan,
   MultibootAddReport,
@@ -630,7 +631,7 @@ export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
       name: "Xivig OS Studio",
-      version: "1.1.0",
+      version: "1.2.0",
       backendMode: "mock",
       platform: "browser-preview",
       tauriAvailable: false,
@@ -1104,6 +1105,25 @@ export async function pickBackupSaveZip(
 export async function pickBackupOpenZip(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   return invoke<string | null>("pick_backup_open_zip");
+}
+
+export async function pickRestoreImageOrZip(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_restore_image_or_zip");
+}
+
+export async function fastCloneDriveFiles(params: {
+  srcDriveRoot: string;
+  dstDriveRoot: string;
+  verify: boolean;
+  dryRun: boolean;
+}): Promise<FastCloneReport> {
+  return invoke<FastCloneReport>("fast_clone_drive_files", {
+    srcDriveRoot: params.srcDriveRoot,
+    dstDriveRoot: params.dstDriveRoot,
+    verify: params.verify,
+    dryRun: params.dryRun,
+  });
 }
 
 export async function inspectBackupZip(

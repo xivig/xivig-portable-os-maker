@@ -3,6 +3,24 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-27
+### Added
+- **Multiboot USB Studio (`YUMI` / `Ventoy` Compatible):**
+  - Bundled offline 132-distro catalog (`apps/desktop/src/data/distros.json`) with live search, color-coded category filter pills (`Linux`, `Tiny`, `Anon`, `Antivirus`, `System`, `PenTest`, `Windows`, `WinPE`, `VHD`, `Unlisted`), persistence indicators, detail card, and official download/homepage links.
+  - **`GET STARTED` Onboarding Card:** Guided 3-step setup (`Choose a drive`, `Prepare it`, `Add distros`) with `Prepare Selected Drive...` confirmation dialog defaulting **Support Secure Boot to OFF** (to avoid `(0x1A) Security Violation` MOK prompts), plus a **`Secure Boot (0x1A) Help`** modal.
+  - Rust `multiboot` engine managing `YUMI/<Category>/`, `YUMI/Installed.txt`, and `ventoy/ventoy.json` (preserving existing Ventoy bootloaders), atomic `.copying` staging, dry-run validation, duplicate skipping, progress events, and image removal (hard-blocking `A:\`–`C:\`).
+- **Drive Tools — Backup, Restore, Fast Clone & Wipe:**
+  - Redesigned `BackupRestoreView` matching the Drive Tools workflow: `TARGET DRIVE` banner (live YUMI detection), `Quick Operations` 2×2 grid with master `Dry Run Preview` switch, `Save a copy` (`.zip` `yumi-file-backup-v1` via Windows built-in `bsdtar` with optional SHA-256 verification), `Write / Restore` (with `.zip` inspector & `→ Go to Create` shortcut), `Copy to another drive` (new Rust `clone_drive_files_root` atomic fast file clone with SHA-256 check), `Wipe & Format` (routed through the signed privileged worker with filesystem/label picker), `Audit History`, and sticky `Activity & Progress` footer bar with `Copy log`.
+- **Audio Feedback:** Zero-dependency Web Audio API chimes wired into SweetAlert2 alerts with Settings toggle and test buttons.
+
+### Changed
+- Initial launcher window dimensions adjusted from `1240×800` to `1060×860` (`tauri.conf.json`) for a cleaner fit.
+- Added `"Unlisted ISOs"` category alias in `windows-engine::multiboot` for full `yumi-py-studio` compatibility.
+
+### Fixed
+- Fixed `bsdtar 3.8.9` Windows `-C`/`-T` option ordering bug when creating `.zip` backup archives by embedding `-C` directives inside the `-T` file list.
+- Enforced filesystem-specific DiskPart label length limits (`11` chars for FAT32/exFAT, `32` for NTFS) and resolved the PS 5.1 stdin cancel-forwarder deadlock (`XvPipeCheck.StartCancelForwarder`).
+
 ## [1.1.0-rc.1] - 2026-12-26
 ### Added
 - **Concurrent Multi-Disk Clone & OS Migration (`feat/multi-disk-clone-migrate`):**

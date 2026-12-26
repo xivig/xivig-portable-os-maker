@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Swal from "sweetalert2";
 import {
   showDeploySuccessAlert,
@@ -8,29 +8,40 @@ import {
 import { formatBytesGiB, isSelectableTarget } from "../../lib/format";
 import {
   createDriveBackup,
+  executePartitionAction,
+  fastCloneDriveFiles,
   formatIpcError,
   inspectBackupZip,
+  isPartitionUtilityRealEnabled,
   isTauriRuntime,
-  pickBackupOpenZip,
+  issueDestructiveApproval,
   pickBackupSaveZip,
+  pickRestoreImageOrZip,
+  planPartitionAction,
   restoreDriveBackup,
+  scanMultibootDrive,
 } from "../../lib/ipc";
 import { playWarningSound } from "../../lib/sound";
 import { useAppStore } from "../../stores/appStore";
 import type {
   BackupArchiveSummary,
-  BackupCreateReport,
   BackupProgressEvent,
-  BackupRestoreReport,
+  DiskInfo,
+  PartitionFs,
 } from "../../types";
 
 interface MountedDriveOption {
   root: string;
+  letter: string;
   label: string;
   diskNumber: number;
+  deviceId: string;
   model: string;
+  serial: string | null;
   filesystem: string;
   sizeBytes: number;
+  usedBytes: number;
+  disk: DiskInfo;
 }
 
 function normalizeRoot(raw: string): string {
@@ -39,9 +50,20 @@ function normalizeRoot(raw: string): string {
   return `${m[1]!.toUpperCase()}:\\`;
 }
 
+function formatGb(bytes: number): string {
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+}
+
 export function BackupRestoreView() {
   const disks = useAppStore((s) => s.disks);
+  const jobHistory = useAppStore((s) => s.history);
+  const refreshDisks = useAppStore((s) => s.refreshDisks);
   const refreshAuditData = useAppStore((s) => s.refreshAuditData);
+  const setActiveSection = useAppStore((s) => s.setActiveSection);
+
+  const saveCardRef = useRef<HTMLDivElement>(null);
+  const restoreCardRef = useRef<HTMLDivElement>(null);
+  const cloneCardRef = useRef<HTMLDivElement>(null);
 
   const mountedDrives = useMemo<MountedDriveOption[]>(() => {
     const out: MountedDriveOption[] = [];
@@ -53,47 +75,103 @@ export function BackupRestoreView() {
         if (/^[ABC]:\\$/.test(root)) continue;
         out.push({
           root,
-          label: p.label || "USB",
+          letter: root.slice(0, 2),
+          label: p.label || "Data Volume",
           diskNumber: d.fingerprint.diskNumber,
+          deviceId: d.fingerprint.deviceId,
           model: d.fingerprint.model,
+          serial: d.fingerprint.serial,
           filesystem: p.filesystem,
-          sizeBytes: p.sizeBytes,
+          sizeBytes: p.sizeBytes > 0 ? p.sizeBytes : d.fingerprint.capacityBytes,
+          usedBytes: p.usedBytes,
+          disk: d,
         });
       }
     }
     return out;
   }, [disks]);
 
-  const [tab, setTab] = useState<"backup" | "restore">("backup");
-  const [srcRoot, setSrcRoot] = useState("");
-  const [destZip, setDestZip] = useState("");
+  const [selectedRoot, setSelectedRoot] = useState("");
+  const [driveIsYumi, setDriveIsYumi] = useState<boolean>(false);
+  const [dryRun, setDryRun] = useState(false);
+
+  // Card 1: Save a copy
+  const [fastBackup, setFastBackup] = useState(true);
   const [verifyBackup, setVerifyBackup] = useState(true);
-  const [dryRunBackup, setDryRunBackup] = useState(false);
-  const [backupReport, setBackupReport] = useState<BackupCreateReport | null>(null);
 
-  const [restoreZip, setRestoreZip] = useState("");
-  const [dstRoot, setDstRoot] = useState("");
-  const [archiveInfo, setArchiveInfo] = useState<BackupArchiveSummary | null>(null);
-  const [verifyRestore, setVerifyRestore] = useState(true);
-  const [dryRunRestore, setDryRunRestore] = useState(false);
-  const [restoreReport, setRestoreReport] = useState<BackupRestoreReport | null>(null);
+  // Card 2: Write / Restore
+  const [verifyWrite, setVerifyWrite] = useState(true);
+  const [newDiskId, setNewDiskId] = useState(false);
+  const [lastArchive, setLastArchive] = useState<BackupArchiveSummary | null>(null);
 
+  // Card 3: Copy drive to another drive
+  const [fastClone, setFastClone] = useState(true);
+  const [verifyClone, setVerifyClone] = useState(true);
+
+  // Activity footer state
   const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState<BackupProgressEvent | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [activityState, setActivityState] = useState<"IDLE" | "RUNNING" | "DONE" | "ERROR">("IDLE");
+  const [activityText, setActivityText] = useState("Idle");
+  const [activityPercent, setActivityPercent] = useState(0);
+  const [activityLog, setActivityLog] = useState<string[]>([]);
+
+  const pushLog = (line: string) => {
+    const ts = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    setActivityLog((prev) => [`${ts}  ${line}`, ...prev].slice(0, 40));
+  };
 
   useEffect(() => {
-    if (mountedDrives.length > 0) {
-      if (!srcRoot) setSrcRoot(mountedDrives[0]!.root);
-      if (!dstRoot) setDstRoot(mountedDrives[0]!.root);
+    if (!selectedRoot && mountedDrives.length > 0) {
+      setSelectedRoot(mountedDrives[0]!.root);
+    } else if (
+      selectedRoot &&
+      mountedDrives.length > 0 &&
+      !mountedDrives.some((d) => d.root === selectedRoot)
+    ) {
+      setSelectedRoot(mountedDrives[0]!.root);
     }
-  }, [mountedDrives, srcRoot, dstRoot]);
+  }, [mountedDrives, selectedRoot]);
+
+  const selectedDrive = useMemo(
+    () => mountedDrives.find((d) => d.root === selectedRoot) ?? null,
+    [mountedDrives, selectedRoot]
+  );
+
+  // Detect YUMI layout on selected drive (for accurate TARGET DRIVE badge)
+  useEffect(() => {
+    if (!selectedRoot || !isTauriRuntime()) {
+      setDriveIsYumi(false);
+      return;
+    }
+    let active = true;
+    void scanMultibootDrive(selectedRoot)
+      .then((s) => {
+        if (active) setDriveIsYumi(s.hasYumiDir);
+      })
+      .catch(() => {
+        if (active) setDriveIsYumi(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedRoot]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
     void listen<BackupProgressEvent>("backup-progress", (ev) => {
-      setProgress(ev.payload);
+      const p = ev.payload;
+      setActivityPercent(Math.max(0, Math.min(100, p.percent)));
+      setActivityText(p.message);
+      if (p.error) {
+        setActivityState("ERROR");
+        pushLog(`[ERROR] ${p.message}`);
+      } else if (p.done) {
+        setActivityState("DONE");
+        pushLog(`[DONE] ${p.message}`);
+      } else {
+        setActivityState("RUNNING");
+      }
     }).then((fn) => {
       unlisten = fn;
     });
@@ -102,122 +180,220 @@ export function BackupRestoreView() {
     };
   }, []);
 
-  const selectedSrcMeta = mountedDrives.find((d) => d.root === srcRoot);
-
-  const handleBrowseSave = async () => {
-    try {
-      const defName = selectedSrcMeta
-        ? `${selectedSrcMeta.label.replace(/\W+/g, "-") || "usb"}-backup.zip`
-        : "xivig-usb-backup.zip";
-      const path = await pickBackupSaveZip(defName);
-      if (path) setDestZip(path);
-    } catch (err) {
-      await showErrorAlert("Save Dialog Failed", formatIpcError(err));
+  const ensureDriveReady = (): MountedDriveOption | null => {
+    if (!isTauriRuntime()) {
+      void showErrorAlert(
+        "Desktop App Required",
+        "Launch the Xivig OS Studio desktop executable to access physical drives."
+      );
+      return null;
     }
+    if (!selectedDrive) {
+      void showErrorAlert(
+        "No Target Drive Selected",
+        "Plug in a non-system USB/SSD/HDD with a mounted drive letter and select it at the top."
+      );
+      return null;
+    }
+    return selectedDrive;
   };
 
-  const handleBrowseOpen = async () => {
-    setErrorMsg(null);
-    setArchiveInfo(null);
-    setRestoreReport(null);
-    try {
-      const path = await pickBackupOpenZip();
-      if (!path) return;
-      setRestoreZip(path);
-      const summary = await inspectBackupZip(path);
-      setArchiveInfo(summary);
-    } catch (err) {
-      const msg = formatIpcError(err);
-      setErrorMsg(msg);
-      await showErrorAlert("Archive Inspection Failed", msg);
-    }
-  };
+  // ==================== 1. Save a copy (.zip / .img) ====================
+  const handleSaveCopy = async () => {
+    const drive = ensureDriveReady();
+    if (!drive) return;
 
-  const handleCreateBackup = async () => {
-    if (!srcRoot || !destZip.trim()) return;
-    setBusy(true);
-    setErrorMsg(null);
-    setBackupReport(null);
-    setProgress({
-      stage: "scan",
-      percent: 2,
-      message: "Starting backup scan…",
-      done: false,
-      error: null,
-    });
-    try {
-      const report = await createDriveBackup({
-        srcDriveRoot: srcRoot,
-        destZip: destZip.trim(),
-        label: selectedSrcMeta?.label ?? "USB",
-        fsName: selectedSrcMeta?.filesystem ?? "EXFAT",
-        verify: verifyBackup,
-        dryRun: dryRunBackup,
+    if (!fastBackup) {
+      await Swal.fire({
+        icon: "info",
+        iconColor: "#3b82f6",
+        title: "Full Raw .img Backup",
+        html: `
+          <div class="xv-swal-subtitle">
+            Raw sector-by-sector <code>.img</code> imaging requires privileged raw disk access via the signed worker,
+            which is not yet enabled in this build.
+            <br/><br/>
+            Keep <strong>Fast backup (.zip)</strong> checked to save a portable <code>yumi-file-backup-v1</code> archive
+            (skips empty <strong>${formatGb(drive.sizeBytes)}</strong> space with SHA-256 verification), or use
+            <strong>Clone &amp; Migrate</strong> for full OS disk cloning.
+          </div>
+        `,
+        confirmButtonText: "Got it",
+        buttonsStyling: false,
+        customClass: {
+          popup: "xv-swal-popup",
+          title: "xv-swal-title",
+          htmlContainer: "xv-swal-body",
+          confirmButton: "xv-swal-confirm xv-swal-confirm--success",
+        },
       });
-      setBackupReport(report);
+      return;
+    }
+
+    try {
+      const defaultName = `${(drive.label || "usb").replace(/\W+/g, "-")}-backup.zip`;
+      const destZip = await pickBackupSaveZip(defaultName);
+      if (!destZip) return;
+
+      setBusy(true);
+      setActivityState("RUNNING");
+      setActivityPercent(2);
+      setActivityText(`Starting ${dryRun ? "dry-run " : ""}backup of ${drive.letter}…`);
+      pushLog(`[QUEUED] backup ${dryRun ? "(Dry Run)" : "(Safe Read-Only)"} ${drive.letter} → ${destZip}`);
+
+      const report = await createDriveBackup({
+        srcDriveRoot: drive.root,
+        destZip,
+        label: drive.label,
+        fsName: drive.filesystem,
+        verify: verifyBackup,
+        dryRun,
+      });
+
+      setActivityState("DONE");
+      setActivityPercent(100);
+      setActivityText(report.summary);
       void refreshAuditData();
       await showDeploySuccessAlert(
-        dryRunBackup ? "Backup Dry-Run Complete" : "Backup Created",
+        dryRun ? "Backup Dry-Run Complete" : "Backup Saved",
         report.summary
       );
     } catch (err) {
       const msg = formatIpcError(err);
-      setErrorMsg(msg);
+      setActivityState("ERROR");
+      setActivityText(msg);
+      pushLog(`[FAILED] backup ${drive.letter}: ${msg}`);
       await showErrorAlert("Backup Failed", msg);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleRestore = async () => {
-    if (!restoreZip.trim() || !dstRoot) return;
-    if (!dryRunRestore) {
-      playWarningSound();
-      const confirm = await Swal.fire({
-        icon: "warning",
-        iconColor: "#f59e0b",
-        title: `Restore Backup to ${dstRoot}?`,
-        html: `Extracts <strong>${archiveInfo?.fileCount ?? "all"}</strong> file(s) from the archive onto <code>${dstRoot}</code>. Matching files will be overwritten.`,
-        showCancelButton: true,
-        reverseButtons: true,
-        focusCancel: true,
-        confirmButtonText: "Start Restore",
-        cancelButtonText: "Cancel",
-        buttonsStyling: false,
-        customClass: {
-          popup: "xv-swal-popup",
-          title: "xv-swal-title",
-          htmlContainer: "xv-swal-body",
-          confirmButton: "xv-swal-confirm xv-swal-confirm--danger",
-          cancelButton: "xv-swal-cancel",
-          actions: "xv-swal-actions",
-        },
-      });
-      if (!confirm.isConfirmed) return;
-    }
+  // ==================== 2. Write image or restore backup ====================
+  const handleChooseImageRestore = async () => {
+    const drive = ensureDriveReady();
+    if (!drive) return;
 
-    setBusy(true);
-    setErrorMsg(null);
-    setRestoreReport(null);
-    setProgress({
-      stage: "inspect",
-      percent: 5,
-      message: "Inspecting archive entries before extraction…",
-      done: false,
-      error: null,
-    });
     try {
+      const filePath = await pickRestoreImageOrZip();
+      if (!filePath) return;
+
+      const lower = filePath.toLowerCase();
+      if (lower.endsWith(".iso")) {
+        const res = await Swal.fire({
+          icon: "question",
+          iconColor: "#3b82f6",
+          title: "ISO Image Selected",
+          html: `
+            <div class="xv-swal-subtitle">
+              To keep your drive contents and add <code>${filePath.split(/[/\\]/).pop()}</code> alongside other ISOs,
+              use <strong>Multiboot USB</strong>. For clean UEFI/GPT OS installation, use <strong>Deploy OS</strong>.
+            </div>
+          `,
+          showCancelButton: true,
+          showDenyButton: true,
+          confirmButtonText: "Go to Multiboot USB",
+          denyButtonText: "Go to Deploy OS",
+          cancelButtonText: "Cancel",
+          buttonsStyling: false,
+          customClass: {
+            popup: "xv-swal-popup",
+            title: "xv-swal-title",
+            htmlContainer: "xv-swal-body",
+            confirmButton: "xv-swal-confirm xv-swal-confirm--success",
+            denyButton: "xv-swal-cancel me-2",
+            cancelButton: "xv-swal-cancel",
+            actions: "xv-swal-actions",
+          },
+        });
+        if (res.isConfirmed) setActiveSection("multiboot");
+        else if (res.isDenied) setActiveSection("deploy");
+        return;
+      }
+
+      if (lower.endsWith(".img")) {
+        await Swal.fire({
+          icon: "info",
+          iconColor: "#3b82f6",
+          title: "Raw .img Sector Restore",
+          html: `
+            <div class="xv-swal-subtitle">
+              Raw sector-by-sector <code>.img</code> flashing${newDiskId ? " (with new disk ID)" : ""} is not yet
+              exposed through the signed privileged worker in this build.
+              Use a <code>yumi-file-backup-v1</code> <strong>.zip</strong> backup above to restore files cleanly with SHA-256 verification.
+            </div>
+          `,
+          confirmButtonText: "Got it",
+          buttonsStyling: false,
+          customClass: {
+            popup: "xv-swal-popup",
+            title: "xv-swal-title",
+            htmlContainer: "xv-swal-body",
+            confirmButton: "xv-swal-confirm xv-swal-confirm--success",
+          },
+        });
+        return;
+      }
+
+      // .zip backup restore
+      setActivityState("RUNNING");
+      setActivityPercent(5);
+      setActivityText("Inspecting backup archive entries…");
+      const summary = await inspectBackupZip(filePath);
+      setLastArchive(summary);
+
+      if (!dryRun) {
+        playWarningSound();
+        const confirm = await Swal.fire({
+          icon: "warning",
+          iconColor: "#ef4444",
+          title: `Restore Backup to ${drive.letter} (Disk ${drive.diskNumber})?`,
+          html: `
+            <div class="xv-swal-subtitle">
+              Restores <strong>${summary.fileCount}</strong> file(s) (${formatBytesGiB(summary.totalBytes)})
+              from <code>${summary.format}</code> onto <code>${drive.root}</code>.
+              Matching files will be overwritten.
+            </div>
+          `,
+          showCancelButton: true,
+          reverseButtons: true,
+          focusCancel: true,
+          confirmButtonText: "Restore Backup",
+          cancelButtonText: "Cancel",
+          buttonsStyling: false,
+          customClass: {
+            popup: "xv-swal-popup",
+            title: "xv-swal-title",
+            htmlContainer: "xv-swal-body",
+            confirmButton: "xv-swal-confirm xv-swal-confirm--danger",
+            cancelButton: "xv-swal-cancel",
+            actions: "xv-swal-actions",
+          },
+        });
+        if (!confirm.isConfirmed) {
+          setActivityState("IDLE");
+          setActivityPercent(0);
+          setActivityText("Restore cancelled.");
+          return;
+        }
+      }
+
+      setBusy(true);
+      pushLog(`[QUEUED] restore ${dryRun ? "(Dry Run)" : "(Overwrite)"} ${filePath} → ${drive.letter}`);
       const report = await restoreDriveBackup({
-        zipPath: restoreZip.trim(),
-        dstDriveRoot: dstRoot,
-        verify: verifyRestore,
-        dryRun: dryRunRestore,
+        zipPath: filePath,
+        dstDriveRoot: drive.root,
+        verify: verifyWrite,
+        dryRun,
       });
-      setRestoreReport(report);
+
+      setActivityState(report.mismatchedFiles.length === 0 ? "DONE" : "ERROR");
+      setActivityPercent(100);
+      setActivityText(report.summary);
       void refreshAuditData();
       if (report.mismatchedFiles.length === 0) {
         await showDeploySuccessAlert(
-          dryRunRestore ? "Restore Dry-Run Complete" : "Restore Completed",
+          dryRun ? "Restore Dry-Run Validated" : "Backup Restored",
           report.summary
         );
       } else {
@@ -225,338 +401,744 @@ export function BackupRestoreView() {
       }
     } catch (err) {
       const msg = formatIpcError(err);
-      setErrorMsg(msg);
+      setActivityState("ERROR");
+      setActivityText(msg);
+      pushLog(`[FAILED] restore ${drive.letter}: ${msg}`);
       await showErrorAlert("Restore Failed", msg);
     } finally {
       setBusy(false);
     }
   };
 
-  return (
-    <div className="d-flex flex-column gap-3">
-      {/* Header card */}
-      <div className="xv-card p-3">
-        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+  // ==================== 3. Copy this drive to another drive ====================
+  const handleCloneDrive = async () => {
+    const src = ensureDriveReady();
+    if (!src) return;
+
+    const others = mountedDrives.filter((d) => d.root !== src.root);
+    if (!fastClone || others.length === 0) {
+      if (!fastClone) {
+        setActiveSection("clone");
+        return;
+      }
+      const res = await Swal.fire({
+        icon: "info",
+        iconColor: "#3b82f6",
+        title: "No Second Mounted Drive",
+        text: "Connect a second non-system USB/SSD/HDD with a drive letter for fast file cloning, or open Clone & Migrate for full disk migration.",
+        showCancelButton: true,
+        confirmButtonText: "Open Clone & Migrate",
+        cancelButtonText: "Close",
+        buttonsStyling: false,
+        customClass: {
+          popup: "xv-swal-popup",
+          title: "xv-swal-title",
+          htmlContainer: "xv-swal-body",
+          confirmButton: "xv-swal-confirm xv-swal-confirm--success",
+          cancelButton: "xv-swal-cancel",
+          actions: "xv-swal-actions",
+        },
+      });
+      if (res.isConfirmed) setActiveSection("clone");
+      return;
+    }
+
+    const inputOptions: Record<string, string> = {};
+    for (const o of others) {
+      inputOptions[o.root] = `${o.letter} (Disk ${o.diskNumber}) ${o.label} (${o.filesystem}, ${formatGb(o.sizeBytes)})`;
+    }
+
+    playWarningSound();
+    const pick = await Swal.fire({
+      icon: "warning",
+      iconColor: "#ef4444",
+      title: `Clone ${src.letter} to Another Drive`,
+      input: "select",
+      inputOptions,
+      inputLabel: "Choose destination drive (matching files will be overwritten):",
+      showCancelButton: true,
+      reverseButtons: true,
+      focusCancel: true,
+      confirmButtonText: dryRun ? "Validate Clone" : "Start Fast Clone",
+      cancelButtonText: "Cancel",
+      buttonsStyling: false,
+      customClass: {
+        popup: "xv-swal-popup",
+        title: "xv-swal-title",
+        htmlContainer: "xv-swal-body",
+        confirmButton: "xv-swal-confirm xv-swal-confirm--danger",
+        cancelButton: "xv-swal-cancel",
+        actions: "xv-swal-actions",
+      },
+    });
+    if (!pick.isConfirmed || !pick.value) return;
+    const dstRoot = String(pick.value);
+
+    setBusy(true);
+    setActivityState("RUNNING");
+    setActivityPercent(2);
+    setActivityText(`Cloning ${src.letter} → ${dstRoot}…`);
+    pushLog(`[QUEUED] fast_clone ${dryRun ? "(Dry Run)" : "(Real)"} ${src.letter} → ${dstRoot}`);
+
+    try {
+      const rep = await fastCloneDriveFiles({
+        srcDriveRoot: src.root,
+        dstDriveRoot: dstRoot,
+        verify: verifyClone,
+        dryRun,
+      });
+      setActivityState(rep.mismatchedFiles.length === 0 ? "DONE" : "ERROR");
+      setActivityPercent(100);
+      setActivityText(rep.summary);
+      void refreshAuditData();
+      if (rep.mismatchedFiles.length === 0) {
+        await showDeploySuccessAlert(
+          dryRun ? "Fast Clone Dry-Run Validated" : "Drive Cloned",
+          rep.summary
+        );
+      } else {
+        await showErrorAlert("Clone Checksum Mismatches", rep.summary);
+      }
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setActivityState("ERROR");
+      setActivityText(msg);
+      pushLog(`[FAILED] fast_clone ${src.letter} → ${dstRoot}: ${msg}`);
+      await showErrorAlert("Clone Failed", msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ==================== 4. Wipe & Format (via signed worker!) ====================
+  const handleWipeAndFormat = async () => {
+    const drive = ensureDriveReady();
+    if (!drive) return;
+
+    const realEnabled = await isPartitionUtilityRealEnabled().catch(() => false);
+    const maxFat32 = drive.sizeBytes <= 32 * 1024 ** 3;
+
+    playWarningSound();
+    const choice = await Swal.fire({
+      icon: "warning",
+      iconColor: "#dc2626",
+      title: `Wipe & Format Disk ${drive.diskNumber} (${drive.letter})?`,
+      html: `
+        <div class="xv-swal-subtitle mb-2">
+          Erases <strong>ALL partitions and data</strong> on <strong>${drive.model}</strong>
+          (${formatGb(drive.sizeBytes)}, serial <code>${drive.serial ?? "N/A"}</code>) and creates one clean volume.
+          ${dryRun ? "<br/><strong style='color:#2563eb'>Dry Run Preview is ON — zero bytes will be written.</strong>" : ""}
+        </div>
+        <div class="text-start small d-flex flex-column gap-2 mt-2">
           <div>
-            <h2 className="h6 mb-1 fw-bold xv-text-primary">
-              Fast USB Backup &amp; Restore (<code>yumi-file-backup-v1</code>)
-            </h2>
-            <p className="mb-0 small xv-text-secondary">
-              Creates and restores portable <code>.zip</code> backups using Windows built-in{" "}
-              <code>tar.exe</code> (<code>bsdtar</code>) with{" "}
-              <code>__yumi_backup_manifest__.json</code> and optional per-file SHA-256 verification.
-              Every archive entry is checked against path traversal before extraction.
-            </p>
+            <label class="form-label mb-1 fw-semibold">Filesystem</label>
+            <select id="xv-wipe-fs" class="form-select form-select-sm">
+              <option value="exfat" selected>exFAT (recommended for USB &gt; 4 GB ISOs)</option>
+              <option value="ntfs">NTFS</option>
+              ${maxFat32 ? '<option value="fat32">FAT32</option>' : ""}
+            </select>
           </div>
-          <div className="btn-group btn-group-sm" role="group">
-            <button
-              type="button"
-              className={`btn ${tab === "backup" ? "btn-primary" : "btn-outline-secondary"}`}
-              onClick={() => {
-                setTab("backup");
-                setErrorMsg(null);
-              }}
-              disabled={busy}
+          <div>
+            <label class="form-label mb-1 fw-semibold">Volume Label</label>
+            <input id="xv-wipe-label" type="text" class="form-control form-control-sm" value="XIVIG_USB" maxlength="11" />
+          </div>
+        </div>
+      `,
+      showCancelButton: true,
+      reverseButtons: true,
+      focusCancel: true,
+      confirmButtonText: dryRun ? "Validate Wipe Plan" : "Wipe & Format (UAC)",
+      cancelButtonText: "Cancel",
+      buttonsStyling: false,
+      preConfirm: () => {
+        const fsEl = document.getElementById("xv-wipe-fs") as HTMLSelectElement | null;
+        const lblEl = document.getElementById("xv-wipe-label") as HTMLInputElement | null;
+        return {
+          fs: (fsEl?.value ?? "exfat") as PartitionFs,
+          label: (lblEl?.value ?? "XIVIG_USB").trim() || "XIVIG_USB",
+        };
+      },
+      customClass: {
+        popup: "xv-swal-popup",
+        title: "xv-swal-title",
+        htmlContainer: "xv-swal-body",
+        confirmButton: "xv-swal-confirm xv-swal-confirm--danger",
+        cancelButton: "xv-swal-cancel",
+        actions: "xv-swal-actions",
+      },
+    });
+    if (!choice.isConfirmed || !choice.value) return;
+    const { fs, label } = choice.value as { fs: PartitionFs; label: string };
+
+    if (!dryRun && !realEnabled) {
+      await showErrorAlert(
+        "Real Partition Utility Disabled",
+        "This build was compiled without `partition-utility-real`. Enable Dry Run Preview to validate the wipe plan safely."
+      );
+      return;
+    }
+
+    setBusy(true);
+    setActivityState("RUNNING");
+    setActivityPercent(15);
+    setActivityText(`${dryRun ? "Validating" : "Executing"} wipe on Disk ${drive.diskNumber}…`);
+    pushLog(`[QUEUED] wipe_and_format ${dryRun ? "(Dry Run)" : "(Irreversible)"} Disk ${drive.diskNumber} (${drive.letter})`);
+
+    try {
+      const cleanAction = { type: "clean-disk" as const };
+      const cleanPlan = await planPartitionAction({
+        deviceId: drive.deviceId,
+        action: cleanAction,
+      });
+
+      if (dryRun) {
+        const msg = `Dry-run OK: ${cleanPlan.summary} (then create primary ${fs.toUpperCase()} "${label}"). Zero bytes written.`;
+        setActivityState("DONE");
+        setActivityPercent(100);
+        setActivityText(msg);
+        pushLog(`[VALIDATED] ${msg}`);
+        await showDeploySuccessAlert("Wipe & Format Dry-Run Passed", msg);
+        return;
+      }
+
+      // Step 1: Clean disk via signed privileged worker
+      const cleanApproval = await issueDestructiveApproval({
+        planRequest: {
+          kind: "partition-op",
+          device_id: drive.deviceId,
+          action: cleanAction,
+        },
+        typedConfirmation: cleanPlan.confirmationPhrase,
+        externalCaveatAck: true,
+      });
+      await executePartitionAction({
+        deviceId: drive.deviceId,
+        action: cleanAction,
+        dryRun: false,
+        typedConfirmation: cleanPlan.confirmationPhrase,
+        approvalId: cleanApproval.approvalId,
+      });
+
+      setActivityPercent(60);
+      setActivityText(`Creating formatted ${fs.toUpperCase()} partition on Disk ${drive.diskNumber}…`);
+
+      // Step 2: Create single primary formatted partition
+      const createAction = {
+        type: "create-partition" as const,
+        kind: "primary" as const,
+        size_mb: null,
+        filesystem: fs,
+        label: fs === "ntfs" ? label.slice(0, 32) : label.slice(0, 11),
+        drive_letter: drive.letter.slice(0, 1).toUpperCase(),
+      };
+      const createPlan = await planPartitionAction({
+        deviceId: drive.deviceId,
+        action: createAction,
+      });
+      const createApproval = await issueDestructiveApproval({
+        planRequest: {
+          kind: "partition-op",
+          device_id: drive.deviceId,
+          action: createAction,
+        },
+        typedConfirmation: createPlan.confirmationPhrase,
+        externalCaveatAck: true,
+      });
+      await executePartitionAction({
+        deviceId: drive.deviceId,
+        action: createAction,
+        dryRun: false,
+        typedConfirmation: createPlan.confirmationPhrase,
+        approvalId: createApproval.approvalId,
+      });
+
+      void refreshDisks();
+      void refreshAuditData();
+      const doneMsg = `Wiped Disk ${drive.diskNumber} and created ${fs.toUpperCase()} volume "${label}" (${drive.letter}).`;
+      setActivityState("DONE");
+      setActivityPercent(100);
+      setActivityText(doneMsg);
+      pushLog(`[DONE] ${doneMsg}`);
+      await showDeploySuccessAlert("Drive Wiped & Formatted", doneMsg);
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setActivityState("ERROR");
+      setActivityText(msg);
+      pushLog(`[FAILED] wipe Disk ${drive.diskNumber}: ${msg}`);
+      await showErrorAlert("Wipe & Format Failed", msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const recentAuditLines = useMemo(() => {
+    const rows = jobHistory.slice(-5).reverse();
+    if (rows.length === 0) return [];
+    return rows.map((r) => {
+      const tag = r.dryRun ? "Dry-Run" : r.status === "completed" ? "Recorded" : "Irreversible";
+      return `• ${r.timestampUtc}  [${r.status.toUpperCase()}]  ${r.editionName} (${tag})  ${r.targetDeviceId}`;
+    });
+  }, [jobHistory]);
+
+  const handleCopyLog = async () => {
+    const text = [...activityLog, ...recentAuditLines].join("\n") || activityText;
+    try {
+      await navigator.clipboard.writeText(text);
+      setActivityText("Copied activity & audit log to clipboard.");
+    } catch {
+      setActivityText("Clipboard unavailable in this environment.");
+    }
+  };
+
+  const scrollTo = (ref: { current: HTMLDivElement | null }) => {
+    ref.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
+  return (
+    <div className="d-flex flex-column gap-3 pb-2">
+      {/* Page Title */}
+      <div className="d-flex align-items-center justify-content-between">
+        <h2 className="h5 mb-0 fw-bold xv-text-primary">Drive Tools</h2>
+      </div>
+
+      {/* TARGET DRIVE banner (blue left accent bar) */}
+      <div className="xv-dt-target">
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-3">
+          <div className="min-w-0">
+            <div className="xv-dt-target-kicker mb-1">TARGET DRIVE</div>
+            {selectedDrive ? (
+              <>
+                <div className="h6 mb-0 fw-bold xv-text-primary">
+                  {selectedDrive.letter} (Disk {selectedDrive.diskNumber}) &nbsp;{selectedDrive.label}{" "}
+                  <span className="fw-semibold xv-text-secondary">
+                    ({selectedDrive.filesystem}, {formatGb(selectedDrive.sizeBytes)})
+                  </span>
+                </div>
+                <div className="small xv-text-secondary mt-1">
+                  {formatGb(selectedDrive.sizeBytes)} ·{" "}
+                  {driveIsYumi ? "YUMI multiboot drive" : selectedDrive.model} ·{" "}
+                  {selectedDrive.serial ?? "no serial reported"}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="h6 mb-0 fw-bold text-warning">No drive selected</div>
+                <div className="small xv-text-secondary mt-1">
+                  Connect a non-system USB, SSD, or HDD with a mounted drive letter.
+                </div>
+              </>
+            )}
+          </div>
+
+          <div style={{ minWidth: 250 }}>
+            <select
+              className="form-select form-select-sm xv-select"
+              value={selectedRoot}
+              onChange={(e) => setSelectedRoot(e.target.value)}
+              disabled={busy || mountedDrives.length === 0}
+              aria-label="Select target drive"
             >
-              Create Backup
-            </button>
-            <button
-              type="button"
-              className={`btn ${tab === "restore" ? "btn-primary" : "btn-outline-secondary"}`}
-              onClick={() => {
-                setTab("restore");
-                setErrorMsg(null);
-              }}
-              disabled={busy}
-            >
-              Inspect &amp; Restore
-            </button>
+              {mountedDrives.length === 0 && (
+                <option value="">No mounted non-system drives</option>
+              )}
+              {mountedDrives.map((d) => (
+                <option key={d.root} value={d.root}>
+                  {d.letter} (Disk {d.diskNumber}) {d.label} · {formatGb(d.sizeBytes)}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
       </div>
 
-      {errorMsg && (
-        <div className="alert alert-danger py-2 px-3 small mb-0">{errorMsg}</div>
-      )}
+      {/* Quick Operations (2x2 grid) + Dry Run Preview */}
+      <div className="xv-card p-3">
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+          <h3 className="h6 mb-0 fw-bold xv-text-primary">Quick Operations</h3>
+          <label className="form-check d-flex align-items-center gap-2 mb-0 small fw-bold" style={{ color: "#2563eb", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              className="form-check-input mt-0"
+              checked={dryRun}
+              onChange={(e) => setDryRun(e.target.checked)}
+              disabled={busy}
+            />
+            <span>Dry Run Preview (validate plan only, zero disk writes)</span>
+          </label>
+        </div>
 
-      {tab === "backup" ? (
-        <div className="xv-card p-3">
-          <div className="row g-3">
-            <div className="col-12 col-md-6">
-              <label className="form-label small fw-semibold xv-text-secondary mb-1">
-                Source Drive (Non-System)
-              </label>
-              <select
-                className="form-select form-select-sm"
-                value={srcRoot}
-                onChange={(e) => setSrcRoot(e.target.value)}
-                disabled={busy}
-              >
-                {mountedDrives.length === 0 && (
-                  <option value="">No mounted non-system volumes detected</option>
-                )}
-                {mountedDrives.map((d) => (
-                  <option key={d.root} value={d.root}>
-                    {d.root} — {d.label} ({formatBytesGiB(d.sizeBytes)}, {d.filesystem}) · Disk{" "}
-                    {d.diskNumber}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="col-12 col-md-6">
-              <label className="form-label small fw-semibold xv-text-secondary mb-1">
-                Destination Backup Archive (<code>.zip</code>)
-              </label>
-              <div className="input-group input-group-sm">
-                <input
-                  type="text"
-                  className="form-control font-monospace"
-                  placeholder="D:\Backups\usb-backup.zip"
-                  value={destZip}
-                  onChange={(e) => setDestZip(e.target.value)}
-                  disabled={busy}
-                />
+        <div className="row g-2">
+          <div className="col-12 col-md-6">
+            <div className="xv-dt-tile">
+              <div>
+                <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+                  <span className="fw-bold small xv-text-primary">Backup drive</span>
+                  <span className="xv-dt-pill xv-dt-pill--safe">SAFE</span>
+                </div>
+                <div className="small xv-text-secondary">
+                  Save fast .zip or raw .img copy with SHA-256 verify
+                </div>
+              </div>
+              <div>
                 <button
                   type="button"
-                  className="btn btn-outline-primary"
-                  onClick={handleBrowseSave}
-                  disabled={busy || !isTauriRuntime()}
+                  className="xv-dt-btn-primary"
+                  onClick={() => scrollTo(saveCardRef)}
+                  disabled={busy}
                 >
-                  Browse…
+                  <span>↓</span> Backup
                 </button>
               </div>
             </div>
-
-            <div className="col-12 d-flex flex-wrap align-items-center justify-content-between gap-2">
-              <div className="d-flex flex-wrap gap-3">
-                <div className="form-check form-switch mb-0">
-                  <input
-                    id="bk-verify"
-                    type="checkbox"
-                    className="form-check-input"
-                    checked={verifyBackup}
-                    onChange={(e) => setVerifyBackup(e.target.checked)}
-                    disabled={busy}
-                  />
-                  <label className="form-check-label small xv-text-secondary" htmlFor="bk-verify">
-                    Compute &amp; verify SHA-256 checksums
-                  </label>
-                </div>
-                <div className="form-check form-switch mb-0">
-                  <input
-                    id="bk-dryrun"
-                    type="checkbox"
-                    className="form-check-input"
-                    checked={dryRunBackup}
-                    onChange={(e) => setDryRunBackup(e.target.checked)}
-                    disabled={busy}
-                  />
-                  <label className="form-check-label small xv-text-secondary" htmlFor="bk-dryrun">
-                    Dry-Run (scan only)
-                  </label>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                className="btn btn-sm btn-success"
-                onClick={handleCreateBackup}
-                disabled={busy || !srcRoot || !destZip.trim() || !isTauriRuntime()}
-              >
-                {dryRunBackup ? "Scan & Preview Backup" : "Create Backup (.zip)"}
-              </button>
-            </div>
           </div>
 
-          {backupReport && (
-            <div className="mt-3 p-3 rounded border">
-              <div className="d-flex flex-wrap gap-2 mb-2">
-                <span className="xv-badge xv-badge--safe">
-                  {backupReport.dryRun ? "DRY-RUN" : "SAVED"}
-                </span>
-                <span className="xv-badge xv-badge--info">
-                  {backupReport.fileCount} file{backupReport.fileCount === 1 ? "" : "s"}
-                </span>
-                <span className="xv-badge xv-badge--info">
-                  Data: {formatBytesGiB(backupReport.totalBytes)}
-                </span>
-                {backupReport.archiveSizeBytes > 0 && (
-                  <span className="xv-badge xv-badge--info">
-                    ZIP: {formatBytesGiB(backupReport.archiveSizeBytes)}
-                  </span>
-                )}
-                {backupReport.verified && (
-                  <span className="xv-badge xv-badge--safe">SHA-256 Verified</span>
-                )}
+          <div className="col-12 col-md-6">
+            <div className="xv-dt-tile">
+              <div>
+                <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+                  <span className="fw-bold small xv-text-primary">Restore / Write</span>
+                  <span className="xv-dt-pill xv-dt-pill--danger">ERASES DISK</span>
+                </div>
+                <div className="small xv-text-secondary">
+                  Restore saved backup or flash .iso/.img to USB
+                </div>
               </div>
-              <div className="small xv-text-primary">{backupReport.summary}</div>
-            </div>
-          )}
-        </div>
-      ) : (
-        <div className="xv-card p-3">
-          <div className="row g-3">
-            <div className="col-12 col-md-6">
-              <label className="form-label small fw-semibold xv-text-secondary mb-1">
-                Backup Archive (<code>.zip</code>)
-              </label>
-              <div className="input-group input-group-sm">
-                <input
-                  type="text"
-                  className="form-control font-monospace"
-                  placeholder="Select a yumi-file-backup-v1 or plain .zip"
-                  value={restoreZip}
-                  onChange={(e) => setRestoreZip(e.target.value)}
-                  disabled={busy}
-                />
+              <div>
                 <button
                   type="button"
-                  className="btn btn-outline-primary"
-                  onClick={handleBrowseOpen}
-                  disabled={busy || !isTauriRuntime()}
+                  className="xv-dt-btn-danger"
+                  onClick={() => scrollTo(restoreCardRef)}
+                  disabled={busy}
                 >
-                  Browse &amp; Inspect…
+                  <span>↑</span> Restore...
                 </button>
               </div>
             </div>
+          </div>
 
-            <div className="col-12 col-md-6">
-              <label className="form-label small fw-semibold xv-text-secondary mb-1">
-                Target Restore Drive (Non-System)
-              </label>
-              <select
-                className="form-select form-select-sm"
-                value={dstRoot}
-                onChange={(e) => setDstRoot(e.target.value)}
-                disabled={busy}
-              >
-                {mountedDrives.length === 0 && (
-                  <option value="">No mounted non-system volumes detected</option>
-                )}
-                {mountedDrives.map((d) => (
-                  <option key={d.root} value={d.root}>
-                    {d.root} — {d.label} ({formatBytesGiB(d.sizeBytes)}, {d.filesystem}) · Disk{" "}
-                    {d.diskNumber}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {archiveInfo && (
-              <div className="col-12">
-                <div className="p-3 rounded border">
-                  <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
-                    <span className="small fw-bold xv-text-primary">Archive Inspector</span>
-                    <div className="d-flex flex-wrap gap-2">
-                      <span className="xv-badge xv-badge--info">{archiveInfo.format}</span>
-                      {archiveInfo.hasYumi && (
-                        <span className="xv-badge xv-badge--safe">YUMI Layout</span>
-                      )}
-                      {archiveInfo.hasVentoy && (
-                        <span className="xv-badge xv-badge--safe">Ventoy Config</span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="row g-2 small">
-                    <div className="col-6 col-md-3">
-                      <div className="xv-text-secondary">Files</div>
-                      <div className="fw-semibold font-monospace">{archiveInfo.fileCount}</div>
-                    </div>
-                    <div className="col-6 col-md-3">
-                      <div className="xv-text-secondary">Uncompressed</div>
-                      <div className="fw-semibold font-monospace">
-                        {formatBytesGiB(archiveInfo.totalBytes)}
-                      </div>
-                    </div>
-                    <div className="col-6 col-md-3">
-                      <div className="xv-text-secondary">Archive Size</div>
-                      <div className="fw-semibold font-monospace">
-                        {formatBytesGiB(archiveInfo.archiveSizeBytes)}
-                      </div>
-                    </div>
-                    <div className="col-6 col-md-3">
-                      <div className="xv-text-secondary">Manifest SHA-256</div>
-                      <div className="fw-semibold font-monospace">
-                        {archiveInfo.manifestEntries} entries
-                      </div>
-                    </div>
-                  </div>
+          <div className="col-12 col-md-6">
+            <div className="xv-dt-tile">
+              <div>
+                <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+                  <span className="fw-bold small xv-text-primary">Clone drive</span>
+                  <span className="xv-dt-pill xv-dt-pill--danger">ERASES OTHER</span>
+                </div>
+                <div className="small xv-text-secondary">
+                  Duplicate selected drive directly onto second disk
                 </div>
               </div>
-            )}
-
-            <div className="col-12 d-flex flex-wrap align-items-center justify-content-between gap-2">
-              <div className="d-flex flex-wrap gap-3">
-                <div className="form-check form-switch mb-0">
-                  <input
-                    id="rst-verify"
-                    type="checkbox"
-                    className="form-check-input"
-                    checked={verifyRestore}
-                    onChange={(e) => setVerifyRestore(e.target.checked)}
-                    disabled={busy}
-                  />
-                  <label className="form-check-label small xv-text-secondary" htmlFor="rst-verify">
-                    Verify SHA-256 after restore
-                  </label>
-                </div>
-                <div className="form-check form-switch mb-0">
-                  <input
-                    id="rst-dryrun"
-                    type="checkbox"
-                    className="form-check-input"
-                    checked={dryRunRestore}
-                    onChange={(e) => setDryRunRestore(e.target.checked)}
-                    disabled={busy}
-                  />
-                  <label className="form-check-label small xv-text-secondary" htmlFor="rst-dryrun">
-                    Dry-Run (validate entries only)
-                  </label>
-                </div>
+              <div>
+                <button
+                  type="button"
+                  className="xv-dt-btn-danger"
+                  onClick={() => scrollTo(cloneCardRef)}
+                  disabled={busy}
+                >
+                  <span>⧉</span> Clone...
+                </button>
               </div>
-
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={handleRestore}
-                disabled={busy || !restoreZip.trim() || !dstRoot || !isTauriRuntime()}
-              >
-                {dryRunRestore ? "Validate Restore" : "Restore to Drive"}
-              </button>
             </div>
           </div>
 
-          {restoreReport && (
-            <div className="mt-3 p-3 rounded border">
-              <div className="small fw-semibold xv-text-primary mb-1">{restoreReport.summary}</div>
-              {restoreReport.mismatchedFiles.length > 0 && (
-                <ul className="small text-danger mb-0 mt-1 font-monospace">
-                  {restoreReport.mismatchedFiles.map((f) => (
-                    <li key={f}>{f}</li>
-                  ))}
-                </ul>
-              )}
+          <div className="col-12 col-md-6">
+            <div className="xv-dt-tile">
+              <div>
+                <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+                  <span className="fw-bold small xv-text-primary">Diagnostics &amp; Recovery</span>
+                  <span className="xv-dt-pill xv-dt-pill--info">REPORTS</span>
+                </div>
+                <div className="small xv-text-secondary">
+                  Search logs, error recovery hints &amp; audit history
+                </div>
+              </div>
+              <div>
+                <button
+                  type="button"
+                  className="xv-dt-btn-outline"
+                  onClick={() => setActiveSection("recovery")}
+                >
+                  <span>∿</span> Diagnostics...
+                </button>
+              </div>
             </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Card 1: Save a copy of this drive */}
+      <div ref={saveCardRef} className="xv-card p-3">
+        <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+          <h3 className="h6 mb-0 fw-bold xv-text-primary">Save a copy of this drive</h3>
+          <span className="xv-dt-pill xv-dt-pill--safe">SAFE · READ-ONLY</span>
+        </div>
+        <p className="small xv-text-secondary mb-1">
+          Saves files &amp; folders as a compact .zip backup (fast), or a full sector-by-sector .img
+          copy you can restore later.
+        </p>
+        {selectedDrive && (
+          <p className="small xv-text-secondary mb-2">
+            {fastBackup
+              ? `Fast Backup (.zip): files & folders only (skips empty ${formatGb(selectedDrive.sizeBytes)} volume space).`
+              : `Full raw image (.img): ~${formatGb(selectedDrive.sizeBytes)} — whole drive size, not just used data.`}
+          </p>
+        )}
+
+        <div className="d-flex flex-column gap-1 mb-3">
+          <label className="form-check small xv-text-primary mb-0">
+            <input
+              type="checkbox"
+              className="form-check-input"
+              checked={fastBackup}
+              onChange={(e) => setFastBackup(e.target.checked)}
+              disabled={busy}
+            />
+            <span className="form-check-label">
+              Fast backup — save files &amp; folders only as .zip (skips empty disk space)
+            </span>
+          </label>
+          <label className="form-check small xv-text-primary mb-0">
+            <input
+              type="checkbox"
+              className="form-check-input"
+              checked={verifyBackup}
+              onChange={(e) => setVerifyBackup(e.target.checked)}
+              disabled={busy}
+            />
+            <span className="form-check-label">
+              Check the saved file afterwards (verifies files or full image)
+            </span>
+          </label>
+        </div>
+
+        <button
+          type="button"
+          className="xv-dt-btn-primary"
+          onClick={handleSaveCopy}
+          disabled={busy || !selectedDrive}
+        >
+          <span>↓</span> {dryRun ? "Preview Backup..." : "Save Copy..."}
+        </button>
+      </div>
+
+      {/* Card 2: Write an image or restore backup */}
+      <div ref={restoreCardRef} className="xv-card p-3">
+        <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+          <h3 className="h6 mb-0 fw-bold xv-text-primary">Write an image or restore backup</h3>
+          <span className="xv-dt-pill xv-dt-pill--danger">ERASES THE WHOLE DISK</span>
+        </div>
+        <p className="small xv-text-secondary mb-2">
+          Writes an .iso/.img disk image, or restores a .zip file backup saved above onto this drive.
+        </p>
+
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+          <span className="small xv-text-secondary">
+            Want to keep your YUMI drive and add an ISO alongside the others instead?
+          </span>
+          <button
+            type="button"
+            className="xv-dt-btn-soft"
+            onClick={() => setActiveSection("multiboot")}
+          >
+            → Go to Create
+          </button>
+        </div>
+
+        <div className="d-flex flex-column gap-1 mb-3">
+          <label className="form-check small xv-text-primary mb-0">
+            <input
+              type="checkbox"
+              className="form-check-input"
+              checked={verifyWrite}
+              onChange={(e) => setVerifyWrite(e.target.checked)}
+              disabled={busy}
+            />
+            <span className="form-check-label">Check the drive afterwards (recommended)</span>
+          </label>
+          <label className="form-check small xv-text-primary mb-0">
+            <input
+              type="checkbox"
+              className="form-check-input"
+              checked={newDiskId}
+              onChange={(e) => setNewDiskId(e.target.checked)}
+              disabled={busy}
+            />
+            <span className="form-check-label">
+              Give the drive a new disk ID afterwards (only when restoring a copy while the original
+              drive is still plugged in)
+            </span>
+          </label>
+        </div>
+
+        <div className="d-flex flex-wrap align-items-center gap-2">
+          <button
+            type="button"
+            className="xv-dt-btn-outline"
+            onClick={handleChooseImageRestore}
+            disabled={busy || !selectedDrive}
+          >
+            <span>↑</span> Choose Image...
+          </button>
+          {lastArchive && (
+            <span className="small xv-text-secondary font-monospace">
+              Last inspected: {lastArchive.format} · {lastArchive.fileCount} files (
+              {formatBytesGiB(lastArchive.totalBytes)})
+              {lastArchive.hasYumi ? " · YUMI" : ""}
+              {lastArchive.hasVentoy ? " · Ventoy" : ""}
+            </span>
           )}
         </div>
-      )}
+      </div>
 
-      {progress && (
-        <div className="xv-card p-3">
-          <div className="d-flex justify-content-between small mb-1">
-            <span className="fw-semibold xv-text-primary text-uppercase">{progress.stage}</span>
-            <span className="font-monospace">{progress.percent.toFixed(0)}%</span>
+      {/* Card 3: Copy this drive to another drive */}
+      <div ref={cloneCardRef} className="xv-card p-3">
+        <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+          <h3 className="h6 mb-0 fw-bold xv-text-primary">Copy this drive to another drive</h3>
+          <span className="xv-dt-pill xv-dt-pill--danger">ERASES THE OTHER DISK</span>
+        </div>
+        <p className="small xv-text-secondary mb-2">
+          Copies this drive straight onto a second drive, with no file in between.
+        </p>
+
+        <div className="d-flex flex-column gap-1 mb-3">
+          <label className="form-check small xv-text-primary mb-0">
+            <input
+              type="checkbox"
+              className="form-check-input"
+              checked={fastClone}
+              onChange={(e) => setFastClone(e.target.checked)}
+              disabled={busy}
+            />
+            <span className="form-check-label">
+              Fast clone — format &amp; copy used files only (skips empty disk space)
+            </span>
+          </label>
+          <label className="form-check small xv-text-primary mb-0">
+            <input
+              type="checkbox"
+              className="form-check-input"
+              checked={verifyClone}
+              onChange={(e) => setVerifyClone(e.target.checked)}
+              disabled={busy}
+            />
+            <span className="form-check-label">
+              Check the copy afterwards (verifies files or full sectors)
+            </span>
+          </label>
+        </div>
+
+        <button
+          type="button"
+          className="xv-dt-btn-outline"
+          onClick={handleCloneDrive}
+          disabled={busy || !selectedDrive}
+        >
+          <span>⧉</span> Choose Other Drive...
+        </button>
+      </div>
+
+      {/* Card 4: Wipe and reformat this drive */}
+      <div className="xv-card p-3">
+        <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+          <h3 className="h6 mb-0 fw-bold xv-text-primary">Wipe and reformat this drive</h3>
+          <span className="xv-dt-pill xv-dt-pill--danger">ERASES THE WHOLE DISK</span>
+        </div>
+        <p className="small xv-text-secondary mb-3">
+          Erases the whole disk — any other volumes or partitions on it too — and formats it from
+          scratch as one plain drive (no YUMI). Use it when a drive is corrupted or won&apos;t
+          prepare, or you want a clean start.
+        </p>
+        <button
+          type="button"
+          className="xv-dt-btn-danger"
+          onClick={handleWipeAndFormat}
+          disabled={busy || !selectedDrive}
+        >
+          <span>🗑</span> {dryRun ? "Preview Wipe & Format" : "Wipe & Format"}
+        </button>
+      </div>
+
+      {/* Card 5: Backup & Operation Audit History */}
+      <div className="xv-card p-3">
+        <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+          <h3 className="h6 mb-0 fw-bold xv-text-primary">Backup &amp; Operation Audit History</h3>
+          <span className="xv-dt-pill xv-dt-pill--info">AUDIT TRAIL</span>
+        </div>
+        <p className="small xv-text-secondary mb-2">
+          Recent backups, restores, wipes, and verification digests recorded cleanly on disk.
+        </p>
+        <div className="xv-dt-audit-log mb-3">
+          {recentAuditLines.length > 0
+            ? recentAuditLines.join("\n")
+            : "No recorded disk operations yet."}
+        </div>
+        <div className="d-flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="xv-dt-btn-outline"
+            onClick={() => void refreshAuditData()}
+          >
+            <span>↻</span> Refresh History
+          </button>
+          <button
+            type="button"
+            className="xv-dt-btn-primary"
+            onClick={() => setActiveSection("history")}
+          >
+            <span>∿</span> Open Diagnostics Explorer...
+          </button>
+        </div>
+      </div>
+
+      {/* Sticky Activity & Progress Footer */}
+      <div className="xv-dt-footer">
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+          <div className="d-flex align-items-center gap-2 min-w-0 flex-grow-1">
+            <span className="fw-bold small xv-text-primary text-nowrap">
+              ∿ Activity &amp; Progress
+            </span>
+            <span
+              className={`xv-dt-pill ${
+                activityState === "RUNNING"
+                  ? "xv-dt-pill--info"
+                  : activityState === "DONE"
+                    ? "xv-dt-pill--safe"
+                    : activityState === "ERROR"
+                      ? "xv-dt-pill--danger"
+                      : "xv-dt-pill--idle"
+              }`}
+            >
+              {activityState}
+            </span>
+            <span className="small xv-text-secondary text-truncate">{activityText}</span>
           </div>
-          <div className="progress" style={{ height: 8 }}>
+          <div className="d-flex align-items-center gap-2">
+            <button type="button" className="xv-dt-btn-outline py-1 px-3" onClick={handleCopyLog}>
+              Copy log
+            </button>
+            <button
+              type="button"
+              className="xv-dt-btn-outline py-1 px-3"
+              onClick={() => setActiveSection("recovery")}
+            >
+              Diagnostics...
+            </button>
+          </div>
+        </div>
+        {(activityState === "RUNNING" || activityPercent > 0) && (
+          <div className="progress mt-2" style={{ height: 6 }}>
             <div
-              className={`progress-bar ${progress.error ? "bg-danger" : progress.done ? "bg-success" : "progress-bar-striped progress-bar-animated"}`}
-              style={{ width: `${Math.max(2, Math.min(100, progress.percent))}%` }}
+              className={`progress-bar ${
+                activityState === "ERROR"
+                  ? "bg-danger"
+                  : activityState === "DONE"
+                    ? "bg-success"
+                    : "progress-bar-striped progress-bar-animated"
+              }`}
+              style={{ width: `${Math.max(2, Math.min(100, activityPercent))}%` }}
             />
           </div>
-          <div className="small xv-text-secondary mt-1 font-monospace">{progress.message}</div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

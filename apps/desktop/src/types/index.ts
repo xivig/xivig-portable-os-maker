@@ -523,6 +523,17 @@ export interface BackupRestoreReport {
   summary: string;
 }
 
+export interface FastCloneReport {
+  sourceRoot: string;
+  targetRoot: string;
+  dryRun: boolean;
+  copiedFiles: number;
+  verifiedFiles: number;
+  mismatchedFiles: string[];
+  totalBytes: number;
+  summary: string;
+}
+
 export interface BackupProgressEvent {
   stage: string;
   percent: number;

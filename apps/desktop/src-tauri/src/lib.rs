@@ -55,9 +55,11 @@ pub fn run() {
         commands::remove_multiboot_image,
         commands::pick_backup_save_zip,
         commands::pick_backup_open_zip,
+        commands::pick_restore_image_or_zip,
         commands::inspect_backup_zip,
         commands::create_drive_backup,
-        commands::restore_drive_backup
+        commands::restore_drive_backup,
+        commands::fast_clone_drive_files
     ]);
 
     #[cfg(all(
@@ -99,9 +101,11 @@ pub fn run() {
         commands::remove_multiboot_image,
         commands::pick_backup_save_zip,
         commands::pick_backup_open_zip,
+        commands::pick_restore_image_or_zip,
         commands::inspect_backup_zip,
         commands::create_drive_backup,
-        commands::restore_drive_backup
+        commands::restore_drive_backup,
+        commands::fast_clone_drive_files
     ]);
 
     #[cfg(feature = "experimental-destructive-tools")]
@@ -141,9 +145,11 @@ pub fn run() {
         commands::remove_multiboot_image,
         commands::pick_backup_save_zip,
         commands::pick_backup_open_zip,
+        commands::pick_restore_image_or_zip,
         commands::inspect_backup_zip,
         commands::create_drive_backup,
-        commands::restore_drive_backup
+        commands::restore_drive_backup,
+        commands::fast_clone_drive_files
     ]);
 
     builder
