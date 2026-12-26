@@ -53,6 +53,7 @@ interface AppStoreState {
   history: JobHistoryRecord[];
   recoveryItems: RecoveryDiagnosis[];
   isScanningDisks: boolean;
+  isManualRefreshing: boolean;
   isDeploying: boolean;
   lastScanError: string | null;
   selectedDeviceId: string;
@@ -68,10 +69,11 @@ interface AppStoreState {
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setSoundEnabled: (enabled: boolean) => void;
-  refreshTelemetry: () => Promise<void>;
-  refreshDisks: () => Promise<void>;
+  refreshTelemetry: (opts?: { silent?: boolean }) => Promise<void>;
+  refreshDisks: (opts?: { silent?: boolean }) => Promise<void>;
   refreshImages: () => Promise<void>;
   refreshAuditData: () => Promise<void>;
+  refreshDashboardManual: () => Promise<void>;
   setIsDeploying: (busy: boolean) => void;
   setSelectedDeviceId: (deviceId: string) => void;
   setSelectedImageId: (imageId: string) => void;
@@ -120,6 +122,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   history: [],
   recoveryItems: [],
   isScanningDisks: false,
+  isManualRefreshing: false,
   isDeploying: false,
   lastScanError: null,
   selectedDeviceId: "",
@@ -148,11 +151,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     persistSoundEnabled(soundEnabled);
     set({ soundEnabled });
   },
-  refreshTelemetry: async () => {
+  refreshTelemetry: async (opts) => {
     if (!isTauriRuntime() || get().isPollingTelemetry) {
       return;
     }
-    set({ isPollingTelemetry: true, tauriAvailable: true });
+    if (!opts?.silent) {
+      set({ isPollingTelemetry: true, tauriAvailable: true });
+    } else {
+      set({ tauriAvailable: true });
+    }
     try {
       const telemetry = await getSystemTelemetry();
       set({ telemetry, telemetryError: null, isPollingTelemetry: false });
@@ -163,35 +170,66 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
     }
   },
-  refreshDisks: async () => {
+  refreshDisks: async (opts) => {
     if (!isTauriRuntime() || get().isScanningDisks) {
       return;
     }
-    set({ isScanningDisks: true, lastScanError: null });
+    if (!opts?.silent) {
+      set({ isScanningDisks: true, lastScanError: null });
+    }
     try {
       const disks = await listDisks();
+      const prev = get().disks;
+      const diskSig = (arr: DiskInfo[]) =>
+        arr
+          .map(
+            (d) =>
+              `${d.fingerprint.uniqueId}|${d.fingerprint.diskNumber}|${d.partitionStyle}|${d.isReadOnly}|${d.partitions
+                .map((p) => `${p.index}:${p.driveLetter ?? ""}:${p.filesystem}:${p.sizeBytes}:${p.label}`)
+                .join(",")}`
+          )
+          .join(";");
+      const unchanged = opts?.silent && diskSig(prev) === diskSig(disks);
       const currentSelected = get().selectedDeviceId;
       const stillExists = disks.some(
         (d) => d.fingerprint.deviceId === currentSelected
       );
       const fallbackDisk =
         disks.find((d) => !d.isSystemDisk && !d.isBootDisk) ?? disks[0];
-      set({
-        disks,
-        isScanningDisks: false,
-        selectedDeviceId: stillExists
-          ? currentSelected
-          : (fallbackDisk?.fingerprint.deviceId ?? ""),
-        selectedPartitionId: stillExists
-          ? get().selectedPartitionId
-          : (fallbackDisk?.partitions[0]?.id ?? null),
-      });
+      if (unchanged) {
+        set({ isScanningDisks: false, lastScanError: null });
+      } else {
+        set({
+          disks,
+          isScanningDisks: false,
+          lastScanError: null,
+          selectedDeviceId: stillExists
+            ? currentSelected
+            : (fallbackDisk?.fingerprint.deviceId ?? ""),
+          selectedPartitionId: stillExists
+            ? get().selectedPartitionId
+            : (fallbackDisk?.partitions[0]?.id ?? null),
+        });
+      }
     } catch (err) {
       set((state) => ({
         disks: state.disks,
         isScanningDisks: false,
         lastScanError: formatIpcError(err),
       }));
+    }
+  },
+  refreshDashboardManual: async () => {
+    if (get().isManualRefreshing) return;
+    set({ isManualRefreshing: true });
+    try {
+      await Promise.all([
+        get().refreshTelemetry(),
+        get().refreshDisks(),
+        get().refreshAuditData(),
+      ]);
+    } finally {
+      set({ isManualRefreshing: false });
     }
   },
   refreshImages: async () => {

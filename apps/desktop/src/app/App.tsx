@@ -94,21 +94,22 @@ export default function App() {
     void refreshAuditData();
 
     const telemetryTimer = window.setInterval(() => {
-      void refreshTelemetry();
-    }, 5000);
+      if (document.visibilityState === "visible") {
+        void refreshTelemetry({ silent: true });
+      }
+    }, 6000);
 
-    // Hot-plug detection: automatically detect newly plugged/unplugged disks every 4s
-    // and immediately when the app window regains focus (paused during real deployments
-    // so PowerShell storage queries never hold handles while DiskPart formats volumes).
+    // Hot-plug detection: silently detect newly plugged/unplugged disks every 6s
+    // and immediately when the app window regains focus (never toggles Refresh button UI).
     const diskTimer = window.setInterval(() => {
       if (document.visibilityState === "visible" && !useAppStore.getState().isDeploying) {
-        void refreshDisks();
+        void refreshDisks({ silent: true });
       }
-    }, 4000);
+    }, 6000);
 
     const onFocus = () => {
       if (!useAppStore.getState().isDeploying) {
-        void refreshDisks();
+        void refreshDisks({ silent: true });
       }
     };
     window.addEventListener("focus", onFocus);

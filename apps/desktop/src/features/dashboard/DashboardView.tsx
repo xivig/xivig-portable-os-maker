@@ -14,6 +14,21 @@ function formatUptime(totalSeconds: number): string {
   return `${mins}m`;
 }
 
+function formatTotalStorage(bytes: number): string {
+  const gib = bytes / 1024 ** 3;
+  if (gib >= 1024) {
+    return `${(gib / 1024).toFixed(2)} TiB`;
+  }
+  return `${gib.toLocaleString(undefined, { maximumFractionDigits: 1 })} GiB`;
+}
+
+function formatSampleTime(iso?: string): string {
+  if (!iso) return "Waiting for sample";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
 interface RadialRingProps {
   percent: number;
   gradientId: string;
@@ -62,7 +77,7 @@ function RadialRing({
           strokeDasharray={circumference}
           strokeDashoffset={offset}
           transform="rotate(-90 34 34)"
-          style={{ transition: "stroke-dashoffset 0.5s cubic-bezier(0.22, 1, 0.36, 1)" }}
+          style={{ transition: "stroke-dashoffset 0.55s cubic-bezier(0.22, 1, 0.36, 1)" }}
         />
       </svg>
       <div className="xv-ring-value">{label}</div>
@@ -75,18 +90,19 @@ export function DashboardView() {
     tauriAvailable,
     telemetry,
     telemetryError,
-    isPollingTelemetry,
     disks,
     history,
     isScanningDisks,
+    isManualRefreshing,
     lastScanError,
     setActiveSection,
-    refreshTelemetry,
-    refreshDisks,
-    refreshAuditData,
+    setMultibootSubTab,
+    setBackupSubTab,
+    refreshDashboardManual,
   } = useAppStore();
 
   const safeTargetCount = disks.filter((d) => isSelectableTarget(d)).length;
+  const protectedCount = Math.max(0, disks.length - safeTargetCount);
   const totalDiskBytes = disks.reduce(
     (sum, d) => sum + d.fingerprint.capacityBytes,
     0
@@ -96,19 +112,18 @@ export function DashboardView() {
       ? Math.round((telemetry.memoryUsedBytes / telemetry.memoryTotalBytes) * 100)
       : 0;
   const cpuPct = telemetry ? Math.round(telemetry.cpuLoadPercent) : 0;
-
-  const handleRefreshAll = () => {
-    void refreshTelemetry();
-    void refreshDisks();
-    void refreshAuditData();
-  };
+  const passedJobs = history.filter(
+    (h) => h.status.toLowerCase() === "completed"
+  ).length;
+  const auditPassPct =
+    history.length > 0 ? Math.round((passedJobs / history.length) * 100) : 0;
 
   return (
     <div className="d-flex flex-column gap-4">
-      {/* Host Cockpit Header Banner */}
+      {/* Steady, non-shifting Host Cockpit Banner */}
       <div className="xv-hero-card">
-        <div className="d-flex flex-wrap justify-content-between align-items-center gap-3">
-          <div>
+        <div className="d-flex flex-wrap flex-md-nowrap justify-content-between align-items-center gap-3">
+          <div className="min-w-0">
             <div className="xv-eyebrow">
               <span
                 className="xv-status-dot xv-status-dot--live"
@@ -116,19 +131,19 @@ export function DashboardView() {
               />
               Live Host Telemetry
             </div>
-            <h1 className="xv-page-title">
+            <h1 className="xv-page-title text-truncate">
               {telemetry ? telemetry.hostname : "Host System Telemetry"}
             </h1>
             <div className="small xv-text-secondary mt-1">
               {telemetry
-                ? `${telemetry.osName} (${telemetry.osVersion}) · Uptime ${formatUptime(telemetry.uptimeSeconds)}`
+                ? `${telemetry.osName} (${telemetry.osVersion}) · Uptime ${formatUptime(telemetry.uptimeSeconds)} · Updated ${formatSampleTime(telemetry.sampledAtUtc)}`
                 : tauriAvailable
                   ? "Sampling live Windows CIM telemetry…"
                   : "Browser preview has no OS access — launch the desktop .exe for real-time telemetry."}
             </div>
           </div>
 
-          <div className="d-flex flex-wrap align-items-center gap-2">
+          <div className="d-flex flex-wrap flex-md-nowrap align-items-center gap-2 flex-shrink-0">
             {telemetry && (
               <span
                 className={`xv-badge ${
@@ -140,54 +155,81 @@ export function DashboardView() {
             )}
             {telemetry && (
               <span className="xv-badge xv-badge--info">
-                {telemetry.isWinpe ? "WinPE Environment" : "Windows Host"}
+                {telemetry.isWinpe ? "WinPE" : "Windows Host"}
               </span>
             )}
             <button
               type="button"
-              className="btn btn-sm xv-btn-ghost px-3"
-              onClick={handleRefreshAll}
-              disabled={isScanningDisks || isPollingTelemetry}
+              className="btn btn-sm xv-btn-ghost px-3 d-inline-flex align-items-center gap-2"
+              style={{ minWidth: 132, justifyContent: "center" }}
+              onClick={() => void refreshDashboardManual()}
+              disabled={isManualRefreshing}
             >
-              {isScanningDisks || isPollingTelemetry ? "Refreshing…" : "Refresh Live Data"}
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className={isManualRefreshing ? "xv-spin" : ""}
+              >
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+              <span>{isManualRefreshing ? "Syncing…" : "Refresh Data"}</span>
             </button>
           </div>
         </div>
       </div>
 
       {(telemetryError || lastScanError) && (
-        <div className="alert alert-danger py-2 small mb-0" role="alert">
+        <div className="alert alert-danger py-2 small mb-0 rounded-3" role="alert">
           {telemetryError && <div>Telemetry: {telemetryError}</div>}
           {lastScanError && <div>Storage scan: {lastScanError}</div>}
         </div>
       )}
 
-      {/* Live hardware KPI row with SVG radial rings */}
+      {/* Symmetrical Executive KPI Grid */}
       <div className="row g-3">
         <div className="col-xl-3 col-md-6">
           <div className="xv-kpi-card d-flex flex-column justify-content-between gap-2">
             <div className="d-flex justify-content-between align-items-start gap-2">
               <div className="min-w-0">
-                <div className="small xv-text-secondary fw-semibold">CPU Usage</div>
-                <div className="xv-kpi-value mt-2" style={{ fontSize: "1.45rem" }}>
-                  {telemetry
-                    ? cpuPct > 85
-                      ? "High Load"
-                      : cpuPct > 60
-                        ? "Elevated"
-                        : "Optimal"
-                    : "—"}
+                <div className="small xv-text-secondary fw-semibold">CPU Load</div>
+                <div className="xv-kpi-value mt-2">
+                  {telemetry ? `${cpuPct}%` : "—"}
                 </div>
-                <span className="xv-badge mt-2">
-                  {telemetry ? `${telemetry.cpuCores} Threads` : "—"}
-                </span>
+                <div className="d-flex flex-wrap gap-1 mt-2">
+                  <span
+                    className={`xv-badge ${
+                      !telemetry
+                        ? ""
+                        : cpuPct > 85
+                          ? "xv-badge--danger"
+                          : cpuPct > 60
+                            ? "xv-badge--warn"
+                            : "xv-badge--safe"
+                    }`}
+                  >
+                    {telemetry
+                      ? cpuPct > 85
+                        ? "High Load"
+                        : cpuPct > 60
+                          ? "Elevated"
+                          : "Optimal"
+                      : "Pending"}
+                  </span>
+                </div>
               </div>
               <RadialRing
                 percent={cpuPct}
                 gradientId="xv-ring-cpu"
                 startColor={cpuPct > 85 ? "#ef4444" : "#6366f1"}
                 endColor={cpuPct > 85 ? "#f59e0b" : "#38bdf8"}
-                label={telemetry ? `${cpuPct}%` : "—"}
+                label={telemetry ? `${telemetry.cpuCores}T` : "—"}
               />
             </div>
             <div className="small xv-text-secondary text-truncate">
@@ -201,16 +243,22 @@ export function DashboardView() {
             <div className="d-flex justify-content-between align-items-start gap-2">
               <div className="min-w-0">
                 <div className="small xv-text-secondary fw-semibold">Memory (RAM)</div>
-                <div className="xv-kpi-value mt-2" style={{ fontSize: "1.55rem" }}>
+                <div className="xv-kpi-value mt-2" style={{ fontSize: "1.52rem" }}>
                   {telemetry ? formatBytesGiB(telemetry.memoryUsedBytes) : "—"}
                 </div>
-                <span className="xv-badge xv-badge--info mt-2">
-                  {telemetry
-                    ? memPct > 85
-                      ? "Pressure"
-                      : "Healthy"
-                    : "—"}
-                </span>
+                <div className="mt-2">
+                  <span
+                    className={`xv-badge ${
+                      !telemetry
+                        ? ""
+                        : memPct > 85
+                          ? "xv-badge--warn"
+                          : "xv-badge--info"
+                    }`}
+                  >
+                    {telemetry ? (memPct > 85 ? "Pressure" : "Healthy") : "Pending"}
+                  </span>
+                </div>
               </div>
               <RadialRing
                 percent={memPct}
@@ -229,18 +277,25 @@ export function DashboardView() {
         </div>
 
         <div className="col-xl-3 col-md-6">
-          <div className="xv-kpi-card d-flex flex-column justify-content-between">
+          <div className="xv-kpi-card d-flex flex-column justify-content-between gap-2">
             <div>
-              <div className="d-flex justify-content-between align-items-center mb-1">
+              <div className="d-flex justify-content-between align-items-center gap-2 mb-1">
                 <span className="small xv-text-secondary fw-semibold">Physical Disks</span>
                 <span className="xv-badge xv-badge--safe">
                   {safeTargetCount} Eligible
                 </span>
               </div>
-              <div className="xv-kpi-value my-2">{disks.length}</div>
+              <div className="d-flex align-items-baseline gap-2 my-2">
+                <span className="xv-kpi-value">{disks.length}</span>
+                {protectedCount > 0 && (
+                  <span className="small xv-text-secondary">
+                    · {protectedCount} locked
+                  </span>
+                )}
+              </div>
               <div className="small xv-text-secondary mb-3">
                 {disks.length > 0
-                  ? `${formatBytesGiB(totalDiskBytes)} total capacity`
+                  ? `${formatTotalStorage(totalDiskBytes)} total capacity`
                   : tauriAvailable
                     ? "Scanning physical storage…"
                     : "No live disks in browser preview"}
@@ -259,16 +314,23 @@ export function DashboardView() {
         </div>
 
         <div className="col-xl-3 col-md-6">
-          <div className="xv-kpi-card xv-kpi-card--orchid d-flex flex-column justify-content-between">
+          <div className="xv-kpi-card xv-kpi-card--orchid d-flex flex-column justify-content-between gap-2">
             <div>
-              <div className="d-flex justify-content-between align-items-center mb-1">
-                <span className="small xv-text-secondary fw-semibold">Audit History</span>
-                <span className="xv-badge">Live JSONL</span>
+              <div className="d-flex justify-content-between align-items-center gap-2 mb-1">
+                <span className="small xv-text-secondary fw-semibold">Audit Trail</span>
+                <span className="xv-badge xv-badge--info">SHA-256 Chain</span>
               </div>
-              <div className="xv-kpi-value my-2">{history.length}</div>
+              <div className="d-flex align-items-baseline gap-2 my-2">
+                <span className="xv-kpi-value">{history.length}</span>
+                {history.length > 0 && (
+                  <span className="small xv-text-secondary">
+                    · {auditPassPct}% ok
+                  </span>
+                )}
+              </div>
               <div className="small xv-text-secondary mb-3">
                 {history.length > 0
-                  ? "Recorded deployment checks"
+                  ? `${passedJobs} completed · ${history.length - passedJobs} other`
                   : "No jobs logged yet"}
               </div>
             </div>
@@ -276,8 +338,8 @@ export function DashboardView() {
               <div
                 className="xv-meter-fill"
                 style={{
-                  width: history.length > 0 ? "100%" : "0%",
-                  background: "linear-gradient(90deg, var(--xv-orchid), var(--xv-accent))",
+                  width: `${history.length > 0 ? Math.max(8, auditPassPct) : 0}%`,
+                  background: "linear-gradient(90deg, var(--xv-success), var(--xv-accent))",
                 }}
               />
             </div>
@@ -285,10 +347,15 @@ export function DashboardView() {
         </div>
       </div>
 
-      {/* Live detected storage table */}
+      {/* Live Connected Storage Devices */}
       <div className="xv-panel">
-        <div className="d-flex justify-content-between align-items-center mb-3">
-          <div className="xv-section-label mb-0">Live Connected Storage Devices</div>
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+          <div>
+            <div className="xv-section-label mb-0">Live Connected Storage Devices</div>
+            <div className="small xv-text-secondary">
+              Silent background hot-plug monitor active · System &amp; boot disks hard-locked
+            </div>
+          </div>
           <button
             type="button"
             className="btn btn-sm xv-btn-ghost px-3"
@@ -304,7 +371,7 @@ export function DashboardView() {
               {isScanningDisks
                 ? "Querying physical disks via read-only Windows Storage CIM…"
                 : tauriAvailable
-                  ? "No disks returned yet. Click Refresh Live Data or check elevated permissions."
+                  ? "No disks returned yet. Click Refresh Data or check permissions."
                   : "Launch Xivig OS Studio desktop (.exe) to inspect real connected storage devices."}
             </div>
           </div>
@@ -319,7 +386,7 @@ export function DashboardView() {
                   <th>Serial</th>
                   <th>Capacity</th>
                   <th>Table</th>
-                  <th>Partitions</th>
+                  <th>Parts</th>
                   <th>Policy</th>
                 </tr>
               </thead>
@@ -368,16 +435,15 @@ export function DashboardView() {
         )}
       </div>
 
-      {/* Quick actions */}
+      {/* Executive Workstation Launchpad */}
       <div className="row g-3">
-        <div className="col-md-4">
+        <div className="col-xl-3 col-md-6">
           <div className="xv-card xv-card--interactive h-100 d-flex flex-column justify-content-between">
             <div>
               <div className="xv-eyebrow mb-1">Deployment</div>
-              <h2 className="h6 fw-bold mb-1">OS Deployment Planner</h2>
+              <h2 className="h6 fw-bold mb-1">Deploy OS</h2>
               <p className="small xv-text-secondary mb-3">
-                Verify compatibility, inspect Before / After layouts, and deploy Windows or
-                Linux with identity locks.
+                UEFI/GPT Windows installer with layout preview &amp; identity lock.
               </p>
             </div>
             <button
@@ -385,57 +451,73 @@ export function DashboardView() {
               className="btn btn-sm xv-btn-primary-glow align-self-start px-3"
               onClick={() => setActiveSection("deploy")}
             >
-              Open Deploy Wizard
+              Open Wizard
             </button>
           </div>
         </div>
 
-        <div className="col-md-4">
+        <div className="col-xl-3 col-md-6">
           <div className="xv-card xv-card--interactive h-100 d-flex flex-column justify-content-between">
             <div>
               <div className="xv-eyebrow mb-1" style={{ color: "var(--xv-cyan)" }}>
-                Migration
+                Multiboot
               </div>
-              <h2 className="h6 fw-bold mb-1">Clone &amp; Migrate</h2>
+              <h2 className="h6 fw-bold mb-1">Multiboot USB</h2>
               <p className="small xv-text-secondary mb-3">
-                Used-space migration to faster NVMe/SSD drives with isolated UEFI boot
-                configuration.
+                Verified Ventoy 1.1.19 bootloader, `/NOSB` toggle &amp; ISO library.
               </p>
             </div>
             <button
               type="button"
               className="btn btn-sm xv-btn-ghost align-self-start px-3"
-              onClick={() => setActiveSection("clone")}
+              onClick={() => setMultibootSubTab("browse")}
             >
-              Open Clone Studio →
+              Open Multiboot →
             </button>
           </div>
         </div>
 
-        <div className="col-md-4">
+        <div className="col-xl-3 col-md-6">
           <div className="xv-card xv-card--interactive h-100 d-flex flex-column justify-content-between">
             <div>
               <div className="xv-eyebrow mb-1" style={{ color: "var(--xv-success-bright)" }}>
-                Observability
+                Protection
               </div>
-              <h2 className="h6 fw-bold mb-1">History &amp; Recovery</h2>
+              <h2 className="h6 fw-bold mb-1">Backup &amp; Restore</h2>
               <p className="small xv-text-secondary mb-3">
-                {telemetry
-                  ? `Last live sample: ${telemetry.sampledAtUtc}`
-                  : "Audit records persist to %LOCALAPPDATA%\\XivigOSStudio\\jobs.jsonl."}
+                WAL-journaled `.zip` backups, SHA-256 verify &amp; conflict preview.
               </p>
             </div>
-            <div className="d-flex gap-2">
+            <button
+              type="button"
+              className="btn btn-sm xv-btn-ghost align-self-start px-3"
+              onClick={() => setBackupSubTab("overview")}
+            >
+              Drive Tools →
+            </button>
+          </div>
+        </div>
+
+        <div className="col-xl-3 col-md-6">
+          <div className="xv-card xv-card--interactive h-100 d-flex flex-column justify-content-between">
+            <div>
+              <div className="xv-eyebrow mb-1">Migration</div>
+              <h2 className="h6 fw-bold mb-1">Clone &amp; Recovery</h2>
+              <p className="small xv-text-secondary mb-3">
+                File-level OS migration, audit chain &amp; interrupted checkpoints.
+              </p>
+            </div>
+            <div className="d-flex flex-wrap gap-2">
               <button
                 type="button"
-                className="btn btn-sm xv-btn-ghost"
-                onClick={() => setActiveSection("history")}
+                className="btn btn-sm xv-btn-ghost px-3"
+                onClick={() => setActiveSection("clone")}
               >
-                History
+                Migrate
               </button>
               <button
                 type="button"
-                className="btn btn-sm xv-btn-ghost"
+                className="btn btn-sm xv-btn-ghost px-3"
                 onClick={() => setActiveSection("recovery")}
               >
                 Recovery
