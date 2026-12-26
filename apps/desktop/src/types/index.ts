@@ -365,11 +365,18 @@ export type PartitionAction =
       drive_letter: string;
     };
 
+export type PartitionRiskLevel =
+  | "read-only"
+  | "reversible-config"
+  | "structural-modification"
+  | "data-destructive";
+
 export interface PartitionOperationPlan {
   planId: string;
   targetFingerprint: DiskFingerprint;
   summary: string;
   destructive: boolean;
+  riskLevel?: PartitionRiskLevel;
   confirmationPhrase: string;
   warnings: string[];
   diskpartScript: string;
@@ -382,6 +389,8 @@ export interface PartitionOperationResult {
   summary: string;
   output: string;
   diskpartScript: string;
+  verified?: boolean;
+  verificationNote?: string;
 }
 
 export interface IssuedApproval {

@@ -43,9 +43,10 @@ use windows_engine::{
     collect_used_drive_letters, create_drive_backup_root, detect_ventoy_exe_in,
     has_vtoy_efi_partition, init_multiboot_layout_root, inspect_zip_backup, multiboot_categories,
     remove_multiboot_image_root, restore_drive_backup_root, run_multi_clone_migration_dry_run,
-    run_windows_deployment_dry_run, scan_multiboot_root, validate_non_system_drive_root,
-    ActiveJobCancel, BackupArchiveSummary, BackupCreateReport, BackupRestoreReport,
-    CloneMigrationPlan, CloneMode, FastCloneReport, MultiCloneExecutionReport,
+    run_windows_deployment_dry_run, scan_multiboot_root,
+    validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
+    verify_ventoy_exe_pin, ActiveJobCancel, BackupArchiveSummary, BackupCreateReport,
+    BackupRestoreReport, CloneMigrationPlan, CloneMode, FastCloneReport, MultiCloneExecutionReport,
     MultiCloneMigrationPlan, MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo,
     MultibootDriveStatus, PartitionAction, PartitionOperationPlan, PrepareMultibootReport,
     VentoyBootloaderStatus,
@@ -1720,8 +1721,49 @@ pub async fn prepare_multiboot_drive(
             emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
             return Err(PortableOsError::SafetyViolation(msg));
         }
-        let _ = validate_non_system_drive_root(&drive_root)?;
-        let disk_num = disk.fingerprint.disk_number;
+        let live_disks = storage.list_disks()?;
+        let exe_path = std::env::current_exe().ok();
+        let root_path =
+            validate_non_system_drive_root_against_disks(&drive_root, &live_disks, exe_path.as_deref())
+                .inspect_err(|e| {
+                    let msg = e.to_string();
+                    emit_mb(0.0, msg.clone(), true, Some(msg));
+                })?;
+        // P0 Finding 1: Bind requested drive root to selected disk's actual live partition.
+        verify_drive_root_belongs_to_disk(&disk, &root_path)?;
+
+        // P0 Finding 1: Cryptographically verify Ventoy2Disk.exe SHA-256 against official pin
+        // (or explicit sidecar/env override) BEFORE elevating via UAC!
+        emit_mb(
+            8.0,
+            "Verifying Ventoy2Disk.exe SHA-256 integrity pin…".to_string(),
+            false,
+            None,
+        );
+        let ventoy_sha256 = compute_file_sha256(&ventoy_exe.to_string_lossy()).map_err(|e| {
+            let msg = format!("Failed hashing Ventoy2Disk.exe: {e}");
+            emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
+            PortableOsError::SafetyViolation(msg)
+        })?;
+        let trusted_override = std::env::var("XIVIG_TRUSTED_VENTOY_SHA256").ok().or_else(|| {
+            ventoy_exe
+                .parent()
+                .and_then(|d| std::fs::read_to_string(d.join("ventoy-sha256.txt")).ok())
+        });
+        verify_ventoy_exe_pin(&ventoy_sha256, trusted_override.as_deref()).inspect_err(|e| {
+            let msg = e.to_string();
+            emit_mb(0.0, msg.clone(), true, Some(msg));
+        })?;
+
+        // Revalidate stable target disk identity IMMEDIATELY before elevated execution.
+        let revalidated_disk =
+            storage
+                .revalidate_identity(&disk.fingerprint)
+                .inspect_err(|e| {
+                    let msg = format!("Target disk identity changed before Ventoy launch: {e}");
+                    emit_mb(0.0, msg.clone(), true, Some(msg));
+                })?;
+        let disk_num = revalidated_disk.fingerprint.disk_number;
         let args = build_ventoy_cli_args(disk_num, &fs_name, support_secure_boot, update_only)?;
 
         emit_mb(
@@ -1799,6 +1841,17 @@ pub async fn prepare_multiboot_drive(
         );
         std::thread::sleep(std::time::Duration::from_millis(1800));
         let post_disk = storage.inspect_disk(&device_id)?;
+        // P0 Finding 1: Re-verify stable target identity (unique_id, serial, capacity) post-op.
+        if post_disk.fingerprint.unique_id != revalidated_disk.fingerprint.unique_id
+            || post_disk.fingerprint.serial != revalidated_disk.fingerprint.serial
+            || post_disk.fingerprint.capacity_bytes != revalidated_disk.fingerprint.capacity_bytes
+        {
+            let msg = format!(
+                "Target disk identity changed after Ventoy2Disk.exe completed on Disk {disk_num}."
+            );
+            emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
+            return Err(PortableOsError::DiskIdentityMismatch(msg));
+        }
         if !has_vtoy_efi_partition(&post_disk) {
             let msg = format!(
                 "Ventoy2Disk.exe exited cleanly, but Disk {disk_num} still has no 32 MB `VTOYEFI` boot partition ({} partition(s) detected). Check Antivirus/UAC and retry.",
@@ -1808,6 +1861,8 @@ pub async fn prepare_multiboot_drive(
             return Err(PortableOsError::SafetyViolation(msg));
         }
 
+        // Finding 10 (P1): Never fall back to caller-supplied drive_root after Ventoy runs —
+        // require a verified mounted non-VTOYEFI partition belonging to post_disk.
         let final_root = post_disk
             .partitions
             .iter()
@@ -1815,9 +1870,22 @@ pub async fn prepare_multiboot_drive(
             .find_map(|p| {
                 p.drive_letter
                     .as_deref()
-                    .and_then(|s| validate_non_system_drive_root(s).ok())
+                    .and_then(|s| {
+                        let ch = s.trim().chars().next()?.to_ascii_uppercase();
+                        if ch.is_ascii_uppercase() {
+                            Some(PathBuf::from(format!(r"{ch}:\")))
+                        } else {
+                            None
+                        }
+                    })
             })
-            .unwrap_or_else(|| PathBuf::from(&drive_root));
+            .ok_or_else(|| {
+                let msg = format!(
+                    "Ventoy bootloader verified on Disk {disk_num}, but no mounted data partition letter was reported yet. Re-plug or refresh Disk Management, then click 'Init XIVIG Folders Only'."
+                );
+                emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
+                PortableOsError::DiskIdentityMismatch(msg)
+            })?;
 
         emit_mb(
             88.0,
@@ -1827,9 +1895,10 @@ pub async fn prepare_multiboot_drive(
         );
         let drive_status = init_multiboot_layout_root(&final_root)?;
         let summary = format!(
-            "Installed & verified Ventoy bootloader (`VTOYEFI`) on Disk {disk_num} ({}) — Secure Boot {}, XIVIG layout ready.",
+            "Installed & verified Ventoy bootloader (`VTOYEFI`) on Disk {disk_num} ({}) — Secure Boot {}, sha256={}…, XIVIG layout ready.",
             final_root.display(),
-            if support_secure_boot { "ON" } else { "OFF (/NOSB)" }
+            if support_secure_boot { "ON" } else { "OFF (/NOSB)" },
+            &ventoy_sha256[..12]
         );
         emit_mb(100.0, summary.clone(), true, None);
         multiboot_audit_record(
@@ -1861,12 +1930,18 @@ pub async fn prepare_multiboot_drive(
     .map_err(|err| PortableOsError::StorageReadError(format!("ventoy prepare failed: {err}")))?
 }
 
+fn validate_live_non_system_root(raw: &str) -> Result<PathBuf, PortableOsError> {
+    let disks = WindowsReadOnlyStorageBackend.list_disks()?;
+    let exe = std::env::current_exe().ok();
+    validate_non_system_drive_root_against_disks(raw, &disks, exe.as_deref())
+}
+
 #[tauri::command]
 pub async fn scan_multiboot_drive(
     drive_root: String,
 ) -> Result<MultibootDriveStatus, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let root = validate_non_system_drive_root(&drive_root)?;
+        let root = validate_live_non_system_root(&drive_root)?;
         scan_multiboot_root(&root)
     })
     .await
@@ -1878,7 +1953,7 @@ pub async fn init_multiboot_layout(
     drive_root: String,
 ) -> Result<MultibootDriveStatus, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let root = validate_non_system_drive_root(&drive_root)?;
+        let root = validate_live_non_system_root(&drive_root)?;
         let status = init_multiboot_layout_root(&root)?;
         multiboot_audit_record(
             &format!("init-{}", sample_timestamp_utc().replace(':', "-")),
@@ -1902,7 +1977,7 @@ pub async fn add_multiboot_images(
     dry_run: bool,
 ) -> Result<MultibootAddReport, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let root = validate_non_system_drive_root(&drive_root)?;
+        let root = validate_live_non_system_root(&drive_root)?;
         let result = add_multiboot_images_root(&root, &requests, dry_run, |p| {
             let _ = app.emit(
                 MULTIBOOT_PROGRESS_EVENT,
@@ -1989,7 +2064,7 @@ pub async fn remove_multiboot_image(
     file_name: String,
 ) -> Result<MultibootDriveStatus, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let root = validate_non_system_drive_root(&drive_root)?;
+        let root = validate_live_non_system_root(&drive_root)?;
         let status = remove_multiboot_image_root(&root, &category, &file_name)?;
         multiboot_audit_record(
             &format!("rm-{}", sample_timestamp_utc().replace(':', "-")),
@@ -2101,8 +2176,8 @@ pub async fn fast_clone_drive_files(
     dry_run: bool,
 ) -> Result<FastCloneReport, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let src = validate_non_system_drive_root(&src_drive_root)?;
-        let dst = validate_non_system_drive_root(&dst_drive_root)?;
+        let src = validate_live_non_system_root(&src_drive_root)?;
+        let dst = validate_live_non_system_root(&dst_drive_root)?;
         let result = clone_drive_files_root(&src, &dst, verify, dry_run, |p| {
             let _ = app.emit(
                 BACKUP_PROGRESS_EVENT,
@@ -2194,7 +2269,7 @@ pub async fn create_drive_backup(
     dry_run: bool,
 ) -> Result<BackupCreateReport, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let root = validate_non_system_drive_root(&src_drive_root)?;
+        let root = validate_live_non_system_root(&src_drive_root)?;
         let result = create_drive_backup_root(
             &root,
             std::path::Path::new(dest_zip.trim()),
@@ -2277,7 +2352,7 @@ pub async fn restore_drive_backup(
     dry_run: bool,
 ) -> Result<BackupRestoreReport, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let root = validate_non_system_drive_root(&dst_drive_root)?;
+        let root = validate_live_non_system_root(&dst_drive_root)?;
         let result = restore_drive_backup_root(
             std::path::Path::new(zip_path.trim()),
             &root,

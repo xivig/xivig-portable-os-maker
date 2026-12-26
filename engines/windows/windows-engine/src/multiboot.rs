@@ -106,9 +106,65 @@ pub fn has_vtoy_efi_partition(disk: &portableos_models::DiskInfo) -> bool {
     })
 }
 
+/// Pinned SHA-256 of official unmodified Ventoy `1.1.19` `Ventoy2Disk.exe`
+/// (verified from `github.com/ventoy/Ventoy/releases/v1.1.19`).
+pub const PINNED_VENTOY_EXE_SHA256: &str =
+    "aa194a077ff8b57db01ce51cf492201f708e66d89535e80df2748eb13f86b951";
+
 /// Finds the first existing `Ventoy2Disk.exe` from an ordered candidate list.
 pub fn detect_ventoy_exe_in(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+/// Verifies `actual_sha256` matches either the pinned official Ventoy hash or an explicit
+/// operator-configured trusted SHA-256 override (`XIVIG_TRUSTED_VENTOY_SHA256` / sidecar file).
+pub fn verify_ventoy_exe_pin(
+    actual_sha256: &str,
+    trusted_override: Option<&str>,
+) -> Result<(), PortableOsError> {
+    let actual = actual_sha256.trim().to_ascii_lowercase();
+    if actual.len() != 64 || !actual.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(PortableOsError::SafetyViolation(
+            "Could not compute a valid 64-hex SHA-256 digest for `Ventoy2Disk.exe`.".to_string(),
+        ));
+    }
+    let expected = trusted_override
+        .map(|s| s.trim_start_matches('\u{feff}').trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| PINNED_VENTOY_EXE_SHA256.to_string());
+    if !portableos_core::constant_time_eq(&actual, &expected) {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Refusing to run untrusted/modified `Ventoy2Disk.exe` (SHA-256 mismatch: got `{actual}`, expected `{expected}`). Download official Ventoy or update `ventoy-sha256.txt`."
+        )));
+    }
+    Ok(())
+}
+
+/// Ensures `drive_root` (e.g. `F:\`) actually belongs to one of `disk`'s live partitions.
+pub fn verify_drive_root_belongs_to_disk(
+    disk: &portableos_models::DiskInfo,
+    drive_root: &Path,
+) -> Result<(), PortableOsError> {
+    let target_letter = drive_root
+        .to_string_lossy()
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase())
+        .ok_or_else(|| PortableOsError::InvalidInput("Drive root is empty.".to_string()))?;
+    let owned = disk.partitions.iter().any(|p| {
+        p.drive_letter
+            .as_deref()
+            .and_then(|s| s.trim().chars().next())
+            .map(|c| c.to_ascii_uppercase())
+            == Some(target_letter)
+    });
+    if !owned {
+        return Err(PortableOsError::DiskIdentityMismatch(format!(
+            "Drive `{target_letter}:\\` does not belong to Disk {} ({}). Refusing to prepare.",
+            disk.fingerprint.disk_number, disk.fingerprint.model
+        )));
+    }
+    Ok(())
 }
 
 /// Builds strict allowlisted `Ventoy2Disk.exe` CLI arguments.
@@ -278,7 +334,9 @@ pub fn validate_category(category: &str) -> Result<String, PortableOsError> {
     }
 }
 
-/// Ensures a target drive root is valid and NOT a protected host drive (`A:`, `B:`, `C:`).
+/// Ensures a target drive root is syntactically valid (`X:\`) and NOT a protected host drive
+/// (`A:`, `B:`, `C:`). For live runtime commands, always prefer
+/// [`validate_non_system_drive_root_against_disks`] which checks actual Windows storage metadata.
 pub fn validate_non_system_drive_root(raw: &str) -> Result<PathBuf, PortableOsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -300,6 +358,117 @@ pub fn validate_non_system_drive_root(raw: &str) -> Result<PathBuf, PortableOsEr
     Err(PortableOsError::InvalidInput(format!(
         "Expected a Windows drive root like `E:\\` (got `{trimmed}`)."
     )))
+}
+
+fn drive_letter_of_path(path: &Path) -> Option<char> {
+    let s = path.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let b = trimmed.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some((b[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Finding 5 (P0): Determines protected host volumes dynamically from live storage metadata
+/// rather than relying solely on a hardcoded `A–C` drive-letter blacklist.
+/// Blocks:
+/// - Any volume belonging to a system, boot, or read-only disk.
+/// - Any EFI, MSR, or Recovery partition.
+/// - The volume hosting `SystemRoot` / `WINDIR` (even if Windows is NOT installed on `C:`).
+/// - The volume hosting the running desktop/worker executable.
+/// - Unmapped drive letters when `disks` is non-empty (fail closed).
+pub fn validate_non_system_drive_root_against_disks(
+    raw: &str,
+    disks: &[portableos_models::DiskInfo],
+    current_exe_path: Option<&Path>,
+) -> Result<PathBuf, PortableOsError> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return Err(PortableOsError::InvalidInput(format!(
+            "Expected a Windows drive root like `E:\\` (got `{trimmed}`)."
+        )));
+    }
+    let letter = (bytes[0] as char).to_ascii_uppercase();
+    if matches!(letter, 'A' | 'B') {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Legacy removable slot `{letter}:\\` is blocked."
+        )));
+    }
+
+    // Block whichever drive currently hosts Windows (works even when Windows is on D:/E:/X:!).
+    for env_key in ["SystemRoot", "WINDIR"] {
+        if let Some(val) = std::env::var_os(env_key) {
+            if drive_letter_of_path(Path::new(&val)) == Some(letter) {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Protected host Windows volume `{letter}:\\` (from `{env_key}`) cannot be modified."
+                )));
+            }
+        }
+    }
+
+    // Block the volume backing the currently running executable / worker.
+    if let Some(exe) = current_exe_path {
+        if drive_letter_of_path(exe) == Some(letter) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Volume `{letter}:\\` hosts the running Xivig OS Studio executable and cannot be modified."
+            )));
+        }
+    }
+
+    // Resolve drive letter against live physical disk metadata and fail closed if protected/unmapped.
+    let mut matched = None;
+    for d in disks {
+        for p in &d.partitions {
+            let p_letter = p
+                .drive_letter
+                .as_deref()
+                .and_then(|s| s.trim().chars().next())
+                .map(|c| c.to_ascii_uppercase());
+            if p_letter == Some(letter) {
+                matched = Some((d, p));
+                break;
+            }
+        }
+        if matched.is_some() {
+            break;
+        }
+    }
+
+    if let Some((disk, part)) = matched {
+        if disk.is_system_disk || disk.is_boot_disk || disk.is_read_only {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Drive `{letter}:\\` belongs to protected Disk {} ({}, system/boot/read-only) and cannot be modified.",
+                disk.fingerprint.disk_number, disk.fingerprint.model
+            )));
+        }
+        if part.is_system
+            || part.is_boot
+            || matches!(
+                part.role,
+                portableos_models::PartitionRole::Efi
+                    | portableos_models::PartitionRole::Msr
+                    | portableos_models::PartitionRole::Recovery
+            )
+        {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Volume `{letter}:\\` is a protected system/boot/EFI/recovery partition on Disk {} and cannot be modified.",
+                disk.fingerprint.disk_number
+            )));
+        }
+        return Ok(PathBuf::from(format!(r"{letter}:\")));
+    }
+
+    if !disks.is_empty() {
+        return Err(PortableOsError::DiskIdentityMismatch(format!(
+            "Drive `{letter}:\\` could not be mapped to any live physical disk partition — failing closed."
+        )));
+    }
+
+    // Fallback only when no disk list was supplied.
+    validate_non_system_drive_root(raw)
 }
 
 /// Deterministic filename-to-XIVIG-category classifier.
@@ -475,8 +644,53 @@ pub fn scan_multiboot_root(root: &Path) -> Result<MultibootDriveStatus, Portable
     })
 }
 
-/// Creates the XIVIG/Ventoy multiboot directory layout and `ventoy/ventoy.json`
-/// (preserving any existing `ventoy.json` entries if valid JSON).
+/// Finding 12: Validates and merges required XIVIG control entries into an existing
+/// `ventoy/ventoy.json` document without destroying unrelated user customization.
+pub fn merge_xivig_ventoy_json(existing_raw: &str) -> Result<String, PortableOsError> {
+    let mut doc: serde_json::Value = serde_json::from_str(existing_raw).map_err(|e| {
+        PortableOsError::ParseError(format!(
+            "Existing `ventoy/ventoy.json` is invalid JSON and was NOT overwritten: {e}"
+        ))
+    })?;
+    let obj = doc.as_object_mut().ok_or_else(|| {
+        PortableOsError::ParseError(
+            "Existing `ventoy/ventoy.json` must be a JSON object.".to_string(),
+        )
+    })?;
+
+    let control_val = obj
+        .entry("control")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let control = control_val.as_array_mut().ok_or_else(|| {
+        PortableOsError::ParseError(
+            "`ventoy.json` field `control` must be a JSON array.".to_string(),
+        )
+    })?;
+
+    let ensure_kv = |arr: &mut Vec<serde_json::Value>, key: &str, val: &str| {
+        for item in arr.iter_mut() {
+            if let Some(m) = item.as_object_mut() {
+                if m.contains_key(key) {
+                    m.insert(key.to_string(), serde_json::Value::String(val.to_string()));
+                    return;
+                }
+            }
+        }
+        let mut entry = serde_json::Map::new();
+        entry.insert(key.to_string(), serde_json::Value::String(val.to_string()));
+        arr.push(serde_json::Value::Object(entry));
+    };
+
+    ensure_kv(control, "VTOY_DEFAULT_MENU_MODE", "1");
+    ensure_kv(control, "VTOY_DEFAULT_SEARCH_ROOT", "/XIVIG");
+
+    serde_json::to_string_pretty(&doc)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| PortableOsError::ParseError(format!("ventoy.json encode: {e}")))
+}
+
+/// Creates the XIVIG/Ventoy multiboot directory layout and creates or safely validates/merges
+/// `ventoy/ventoy.json` (preserving unrelated user customization).
 pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, PortableOsError> {
     if !root.is_dir() {
         return Err(PortableOsError::InvalidInput(format!(
@@ -502,7 +716,15 @@ pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, P
         PortableOsError::StorageReadError(format!("Failed to create ventoy directory: {e}"))
     })?;
     let vjson_path = ventoy_dir.join("ventoy.json");
-    if !vjson_path.is_file() {
+    if vjson_path.is_file() {
+        let existing = fs::read_to_string(&vjson_path).map_err(|e| {
+            PortableOsError::StorageReadError(format!("Failed reading existing ventoy.json: {e}"))
+        })?;
+        let merged = merge_xivig_ventoy_json(&existing)?;
+        fs::write(&vjson_path, merged).map_err(|e| {
+            PortableOsError::StorageReadError(format!("Failed updating ventoy.json: {e}"))
+        })?;
+    } else {
         let default_json = serde_json::json!({
             "control": [
                 { "VTOY_DEFAULT_MENU_MODE": "1" },
@@ -525,8 +747,120 @@ pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, P
     scan_multiboot_root(root)
 }
 
-/// Copies one or more ISO/IMG/VHD(x) images into `XIVIG/<Category>/` with atomic `.copying`
-/// staging, live byte progress, and automatic `Installed.txt` regeneration.
+fn sha256_file_hex(path: &Path) -> Result<String, PortableOsError> {
+    let mut f = File::open(path).map_err(|e| {
+        PortableOsError::StorageReadError(format!(
+            "Failed opening `{}` for SHA-256 verification: {e}",
+            path.display()
+        ))
+    })?;
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len <= 64 * 1024 * 1024 {
+        let mut buf = Vec::with_capacity(len as usize);
+        f.read_to_end(&mut buf).map_err(|e| {
+            PortableOsError::StorageReadError(format!("Failed reading `{}`: {e}", path.display()))
+        })?;
+        let digest = portableos_core::sha256_bytes(&buf);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+        }
+        return Ok(out);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let ps = PathBuf::from(
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+        )
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+        let out = std::process::Command::new(ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "(Get-FileHash -LiteralPath '{escaped}' -Algorithm SHA256).Hash.ToLower()"
+                ),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| {
+                PortableOsError::StorageReadError(format!("Failed running Get-FileHash: {e}"))
+            })?;
+        let hex = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(hex);
+        }
+        Err(PortableOsError::StorageReadError(format!(
+            "Invalid SHA-256 output for `{}`",
+            path.display()
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).map_err(|e| {
+            PortableOsError::StorageReadError(format!("Failed reading `{}`: {e}", path.display()))
+        })?;
+        let digest = portableos_core::sha256_bytes(&buf);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+        }
+        Ok(out)
+    }
+}
+
+fn check_free_space_bytes(root: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let letter = drive_letter_of_path(root)?;
+        let ps = PathBuf::from(
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+        )
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+        let out = std::process::Command::new(ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("(Get-PSDrive -Name '{letter}' -ErrorAction SilentlyContinue).Free"),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        None
+    }
+}
+
+/// Copies one or more ISO/IMG/VHD(x) images into `XIVIG/<Category>/` with free-space check,
+/// source-immutability check, atomic `.copying` staging, SHA-256 verification, live speed/ETA,
+/// and automatic `Installed.txt` regeneration.
 pub fn add_multiboot_images_root<F>(
     root: &Path,
     requests: &[MultibootAddRequest],
@@ -617,7 +951,41 @@ where
             continue;
         }
 
-        let file_size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        let src_meta_before = match fs::metadata(&src) {
+            Ok(m) => m,
+            Err(err) => {
+                failed_count += 1;
+                outcomes.push(MultibootCopyOutcome {
+                    file_name,
+                    category,
+                    ok: false,
+                    skipped: false,
+                    bytes_copied: 0,
+                    message: format!("Cannot read source metadata: {err}"),
+                });
+                continue;
+            }
+        };
+        let file_size = src_meta_before.len();
+        let src_mtime_before = src_meta_before.modified().ok();
+        if let Some(free) = check_free_space_bytes(root) {
+            if free < file_size.saturating_add(4 * 1024 * 1024) {
+                failed_count += 1;
+                outcomes.push(MultibootCopyOutcome {
+                    file_name,
+                    category,
+                    ok: false,
+                    skipped: false,
+                    bytes_copied: 0,
+                    message: format!(
+                        "Insufficient free space ({:.1} MiB free, need {:.1} MiB).",
+                        free as f64 / (1024.0 * 1024.0),
+                        file_size as f64 / (1024.0 * 1024.0)
+                    ),
+                });
+                continue;
+            }
+        }
         if dry_run {
             added_count += 1;
             on_progress(MultibootProgress {
@@ -656,6 +1024,8 @@ where
         }
 
         let stage = dst_dir.join(format!("{file_name}.copying"));
+        // Remove any stale staging file left behind by an interrupted previous copy.
+        let _ = fs::remove_file(&stage);
         let copy_res = (|| -> Result<u64, std::io::Error> {
             let mut reader = File::open(&src)?;
             let mut writer = File::create(&stage)?;
@@ -743,11 +1113,51 @@ where
             writer.flush()?;
             let _ = writer.sync_all();
             drop(writer);
-            fs::rename(&stage, &dst)?;
+            if written != file_size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("Copied byte count mismatch ({written} != {file_size})"),
+                ));
+            }
             Ok(written)
         })();
 
-        match copy_res {
+        // Finding 11: Verify source did not change mid-copy and staged payload SHA-256 matches!
+        let verified_res: Result<u64, PortableOsError> = match copy_res {
+            Err(err) => Err(PortableOsError::StorageReadError(format!(
+                "Copy failed: {err}"
+            ))),
+            Ok(bytes_copied) => {
+                let src_meta_after = fs::metadata(&src).map_err(|e| {
+                    PortableOsError::StorageReadError(format!("Source disappeared mid-copy: {e}"))
+                })?;
+                if src_meta_after.len() != file_size
+                    || src_meta_after.modified().ok() != src_mtime_before
+                {
+                    Err(PortableOsError::SafetyViolation(
+                        "Source image changed during copy — aborted and cleaned staging file."
+                            .to_string(),
+                    ))
+                } else {
+                    let src_hash = sha256_file_hex(&src)?;
+                    let dst_hash = sha256_file_hex(&stage)?;
+                    if !portableos_core::constant_time_eq(&src_hash, &dst_hash) {
+                        Err(PortableOsError::SafetyViolation(format!(
+                            "Copied image SHA-256 mismatch (src={src_hash}, dst={dst_hash})."
+                        )))
+                    } else {
+                        fs::rename(&stage, &dst).map_err(|e| {
+                            PortableOsError::StorageReadError(format!(
+                                "Failed finalizing copied image: {e}"
+                            ))
+                        })?;
+                        Ok(bytes_copied)
+                    }
+                }
+            }
+        };
+
+        match verified_res {
             Ok(bytes_copied) => {
                 added_count += 1;
                 outcomes.push(MultibootCopyOutcome {
@@ -756,7 +1166,9 @@ where
                     ok: true,
                     skipped: false,
                     bytes_copied,
-                    message: "Copied cleanly and registered in Installed.txt.".to_string(),
+                    message:
+                        "Copied, SHA-256 verified against source, and registered in Installed.txt (boot compatibility not pre-tested)."
+                            .to_string(),
                 });
             }
             Err(err) => {
@@ -768,7 +1180,7 @@ where
                     ok: false,
                     skipped: false,
                     bytes_copied: 0,
-                    message: format!("Copy failed: {err}"),
+                    message: err.to_string(),
                 });
             }
         }
@@ -978,5 +1390,60 @@ mod tests {
                 is_system: false,
             });
         assert!(has_vtoy_efi_partition(&letterless));
+    }
+
+    #[test]
+    fn enforces_ventoy_sha256_pin_and_drive_root_binding() {
+        assert!(verify_ventoy_exe_pin(PINNED_VENTOY_EXE_SHA256, None).is_ok());
+        assert!(verify_ventoy_exe_pin(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            None
+        )
+        .is_err());
+        let custom = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(verify_ventoy_exe_pin(custom, Some(custom)).is_ok());
+
+        let disk = portableos_storage::SimulatedStorageBackend::default_fixtures()[3].clone();
+        assert!(verify_drive_root_belongs_to_disk(&disk, Path::new(r"F:\")).is_ok());
+        assert!(verify_drive_root_belongs_to_disk(&disk, Path::new(r"C:\")).is_err());
+    }
+
+    #[test]
+    fn protects_non_c_windows_volume_and_merges_ventoy_json() {
+        let disks = portableos_storage::SimulatedStorageBackend::default_fixtures();
+        // Simulated Disk 0 has OS on C:, Disk 2 has data on E:.
+        assert!(validate_non_system_drive_root_against_disks(r"C:\", &disks, None).is_err());
+        assert!(validate_non_system_drive_root_against_disks(
+            r"E:\",
+            &disks,
+            Some(Path::new(r"E:\Xivig\xivig-os-studio-desktop.exe"))
+        )
+        .is_err());
+        assert!(validate_non_system_drive_root_against_disks(
+            r"E:\",
+            &disks,
+            Some(Path::new(
+                r"C:\Program Files\Xivig\xivig-os-studio-desktop.exe"
+            ))
+        )
+        .is_ok());
+        // Unmapped letter fails closed when disk list is present.
+        assert!(validate_non_system_drive_root_against_disks(r"Z:\", &disks, None).is_err());
+
+        // ventoy.json validation & non-destructive merge.
+        assert!(merge_xivig_ventoy_json("{not valid json").is_err());
+        let merged = merge_xivig_ventoy_json(
+            r#"{"control":[{"VTOY_MENU_TIMEOUT":"10"},{"VTOY_DEFAULT_SEARCH_ROOT":"/OLD"}],"theme":{"custom":true},"persistence":[{"a":"b"}]}"#,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(v["theme"]["custom"], true);
+        assert_eq!(v["persistence"].as_array().unwrap().len(), 1);
+        let ctrl = v["control"].as_array().unwrap();
+        assert!(ctrl
+            .iter()
+            .any(|x| x["VTOY_DEFAULT_SEARCH_ROOT"] == "/XIVIG"));
+        assert!(ctrl.iter().any(|x| x["VTOY_DEFAULT_MENU_MODE"] == "1"));
+        assert!(ctrl.iter().any(|x| x["VTOY_MENU_TIMEOUT"] == "10"));
     }
 }

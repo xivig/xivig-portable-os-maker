@@ -241,6 +241,13 @@ pub fn build_clone_migration_plan_with_letters(
         );
     }
 
+    if mode == CloneMode::DiskClone {
+        warnings.push(
+            "NOTE: This workflow performs file-level OS migration (GPT partition layout + Robocopy + BCDBoot), NOT a raw sector-by-sector physical disk clone. Non-OS data partitions and custom metadata are not copied verbatim."
+                .to_string(),
+        );
+    }
+
     if mode == CloneMode::DiskClone
         && target.fingerprint.capacity_bytes < source.fingerprint.capacity_bytes
     {
@@ -526,6 +533,46 @@ pub fn build_multi_clone_migration_plan(
     })
 }
 
+/// Finding 8: Revalidates BOTH source and target disk fingerprints immediately before
+/// executing a migration/clone, guards against accidental source/target reversal, and
+/// checks that the source OS drive still maps to the source physical disk.
+pub fn verify_source_and_target_identity<S: StorageProvider>(
+    storage: &S,
+    plan: &CloneMigrationPlan,
+) -> Result<(DiskInfo, DiskInfo), PortableOsError> {
+    if plan.source_fingerprint.unique_id == plan.target_fingerprint.unique_id
+        || plan.source_fingerprint.device_id == plan.target_fingerprint.device_id
+    {
+        return Err(PortableOsError::SafetyViolation(
+            "Source and target disks resolve to the same physical device — aborted.".to_string(),
+        ));
+    }
+    let source = storage.revalidate_identity(&plan.source_fingerprint)?;
+    let target = storage.revalidate_identity(&plan.target_fingerprint)?;
+    let src_letter = plan
+        .source_os_drive
+        .trim()
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase());
+    if let Some(letter) = src_letter {
+        let still_owned = source.partitions.iter().any(|p| {
+            p.drive_letter
+                .as_deref()
+                .and_then(|s| s.trim().chars().next())
+                .map(|c| c.to_ascii_uppercase())
+                == Some(letter)
+        });
+        if !still_owned {
+            return Err(PortableOsError::DiskIdentityMismatch(format!(
+                "Source volume `{letter}:` is no longer mapped to source Disk {} ({}) — aborted.",
+                source.fingerprint.disk_number, source.fingerprint.model
+            )));
+        }
+    }
+    Ok((source, target))
+}
+
 /// Runs a dry-run clone or OS migration simulation (zero bytes written).
 pub fn run_clone_migration_dry_run<S: StorageProvider>(
     storage: &S,
@@ -538,7 +585,7 @@ pub fn run_clone_migration_dry_run<S: StorageProvider>(
         )));
     }
 
-    let _revalidated = storage.revalidate_identity(&plan.target_fingerprint)?;
+    let (_src, _tgt) = verify_source_and_target_identity(storage, plan)?;
     let mut runner = DryRunCommandRunner::default();
     let mut outputs = Vec::new();
     for cmd in &plan.commands {
@@ -766,7 +813,8 @@ pub fn execute_clone_migration_real<S: StorageProvider, R: CommandRunner>(
         requires_external_caveat_ack: plan.requires_external_caveat_ack,
         dry_run_only: false,
     };
-    let _revalidated = enforce_pre_write_guard(storage, &guard_plan, approval)?;
+    let (_source_live, _revalidated) = verify_source_and_target_identity(storage, plan)?;
+    let _revalidated_guard = enforce_pre_write_guard(storage, &guard_plan, approval)?;
 
     let mut outputs = Vec::new();
     let mut commands_run = Vec::new();
@@ -842,11 +890,17 @@ where
         requires_external_caveat_ack: plan.requires_external_caveat_ack,
         dry_run_only: false,
     };
-    let _revalidated = enforce_pre_write_guard(storage, &guard_plan, approval)?;
+    let (_source_live, _revalidated) = verify_source_and_target_identity(storage, plan)?;
+    let _revalidated_guard = enforce_pre_write_guard(storage, &guard_plan, approval)?;
 
     let mut outputs = Vec::new();
     let mut commands_run = Vec::new();
     for cmd in &plan.commands {
+        crate::real_runner::validate_diskpart_script(
+            &plan.diskpart_script,
+            Some(plan.target_fingerprint.disk_number),
+        )?;
+        let (_source_live, _target_live) = verify_source_and_target_identity(storage, plan)?;
         let out = runner.execute_streaming(cmd, &mut on_progress)?;
         commands_run.push(cmd.clone());
         outputs.push(out);

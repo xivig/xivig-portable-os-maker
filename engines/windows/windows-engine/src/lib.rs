@@ -23,8 +23,8 @@ pub use clone::{
     build_multi_clone_migration_plan, execute_clone_migration_real,
     execute_clone_migration_real_streaming, execute_multi_clone_migration_real_streaming,
     normalize_batch_concurrency, run_clone_migration_dry_run, run_multi_clone_migration_dry_run,
-    CloneExecutionReport, CloneMigrationPlan, CloneMode, MultiCloneExecutionReport,
-    MultiCloneMigrationPlan, MultiProgressUpdate, MultiTargetOutcome,
+    verify_source_and_target_identity, CloneExecutionReport, CloneMigrationPlan, CloneMode,
+    MultiCloneExecutionReport, MultiCloneMigrationPlan, MultiProgressUpdate, MultiTargetOutcome,
     DEFAULT_MAX_CONCURRENT_CLONES, MAX_ALLOWED_CONCURRENT_CLONES,
 };
 pub use diskpart::{
@@ -37,15 +37,18 @@ pub use diskpart::{
 use dism_adapter::{build_apply_image_args, DismApplyRequest};
 pub use multiboot::{
     add_multiboot_images_root, build_ventoy_cli_args, detect_ventoy_exe_in, has_vtoy_efi_partition,
-    init_multiboot_layout_root, match_distro_category, multiboot_categories,
-    remove_multiboot_image_root, safe_rel_path, scan_multiboot_root, validate_category,
-    validate_non_system_drive_root, MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo,
+    init_multiboot_layout_root, match_distro_category, merge_xivig_ventoy_json,
+    multiboot_categories, remove_multiboot_image_root, safe_rel_path, scan_multiboot_root,
+    validate_category, validate_non_system_drive_root,
+    validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
+    verify_ventoy_exe_pin, MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo,
     MultibootCopyOutcome, MultibootDriveStatus, MultibootInstalledItem, MultibootProgress,
-    PrepareMultibootReport, VentoyBootloaderStatus, MULTIBOOT_EXTENSIONS,
+    PrepareMultibootReport, VentoyBootloaderStatus, MULTIBOOT_EXTENSIONS, PINNED_VENTOY_EXE_SHA256,
 };
 pub use partition_ops::{
-    build_partition_operation_plan, execute_partition_operation_streaming, PartitionAction,
-    PartitionCreateKind, PartitionFs, PartitionOperationPlan, PartitionOperationResult,
+    build_partition_operation_plan, execute_partition_operation_streaming,
+    verify_partition_operation_result, PartitionAction, PartitionCreateKind, PartitionFs,
+    PartitionOperationPlan, PartitionOperationResult, PartitionRiskLevel,
 };
 use portableos_errors::PortableOsError;
 use portableos_executor::{

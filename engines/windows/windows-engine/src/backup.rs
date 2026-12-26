@@ -247,6 +247,29 @@ fn should_skip_root_dir(name: &str) -> bool {
     )
 }
 
+/// Safety limits guarding archive inspection & extraction against zip bombs.
+pub const MAX_BACKUP_ENTRIES: usize = 50_000;
+pub const MAX_SINGLE_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub const MAX_TOTAL_EXPANDED_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+pub const MAX_COMPRESSION_RATIO: u64 = 200;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_tree_recursive(
     base: &Path,
     cur: &Path,
@@ -255,10 +278,19 @@ fn collect_tree_recursive(
     let entries = fs::read_dir(cur).map_err(|e| {
         PortableOsError::StorageReadError(format!("Failed to read `{}`: {e}", cur.display()))
     })?;
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed reading directory entry in `{}`: {e}",
+                cur.display()
+            ))
+        })?;
         let p = entry.path();
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
+            return Err(PortableOsError::StorageReadError(format!(
+                "Encountered non-UTF8 filename in `{}` — refusing incomplete backup.",
+                cur.display()
+            )));
         };
         if cur == base && should_skip_root_dir(name) {
             continue;
@@ -266,26 +298,57 @@ fn collect_tree_recursive(
         if name == BACKUP_MANIFEST_NAME || name.ends_with(".copying") || name.ends_with(".part") {
             continue;
         }
-        if p.is_dir() {
+        // P0 Finding 2: Use symlink_metadata and hard-reject symlinks, junctions & reparse points.
+        let meta = fs::symlink_metadata(&p).map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed inspecting metadata for `{}`: {e}",
+                p.display()
+            ))
+        })?;
+        if is_reparse_or_symlink(&meta) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Refusing to traverse symlink/junction/reparse point during backup: `{}`",
+                p.display()
+            )));
+        }
+        if meta.is_dir() {
             collect_tree_recursive(base, &p, out)?;
-        } else if p.is_file() {
-            if let Ok(rel) = p.strip_prefix(base) {
-                let rel_posix = rel.to_string_lossy().replace('\\', "/");
-                if let Some(safe) = safe_rel_path(&rel_posix) {
-                    let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                    out.push((safe, sz));
-                }
-            }
+        } else if meta.is_file() {
+            let rel = p.strip_prefix(base).map_err(|e| {
+                PortableOsError::StorageReadError(format!(
+                    "Failed computing relative path for `{}`: {e}",
+                    p.display()
+                ))
+            })?;
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            let safe = safe_rel_path(&rel_posix).ok_or_else(|| {
+                PortableOsError::SafetyViolation(format!(
+                    "Refusing unsafe filename during backup scan: `{rel_posix}`"
+                ))
+            })?;
+            out.push((safe, meta.len()));
+        } else {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Refusing special non-regular filesystem entry during backup: `{}`",
+                p.display()
+            )));
         }
     }
     Ok(())
 }
 
-/// Collects all safe, readable files relative to `src_root`, skipping system folders/temp files.
+/// Collects all safe, readable regular files relative to `src_root`, rejecting reparse points
+/// and failing loudly on any directory/metadata error.
 pub fn collect_backup_tree(src_root: &Path) -> Result<(u64, Vec<(String, u64)>), PortableOsError> {
-    if !src_root.is_dir() {
-        return Err(PortableOsError::InvalidInput(format!(
-            "Source directory is not accessible: `{}`",
+    let root_meta = fs::symlink_metadata(src_root).map_err(|e| {
+        PortableOsError::InvalidInput(format!(
+            "Source directory is not accessible: `{}` ({e})",
+            src_root.display()
+        ))
+    })?;
+    if is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Source root must be a real directory (not a symlink/reparse point): `{}`",
             src_root.display()
         )));
     }
@@ -318,11 +381,37 @@ fn run_tar(args: &[String]) -> Result<Vec<u8>, PortableOsError> {
     Ok(out.stdout)
 }
 
+/// Parses one `bsdtar -tvf` line into `(mode_char, size_bytes, entry_name)`.
+/// Format: `<mode> <links> <uid> <gid> <size> <mon> <day> <time/year> <name...>`
+fn parse_bsdtar_verbose_line(line: &str) -> Result<(char, u64, String), PortableOsError> {
+    let mut rest = line.trim_start();
+    let mut cols = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let Some(pos) = rest.find(char::is_whitespace) else {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Unrecognized archive listing line rejected: `{line}`"
+            )));
+        };
+        cols.push(&rest[..pos]);
+        rest = rest[pos..].trim_start();
+    }
+    let mode_char = cols[0].chars().next().unwrap_or('?');
+    let size = cols[4].parse::<u64>().map_err(|_| {
+        PortableOsError::SafetyViolation(format!(
+            "Invalid archive member size in listing: `{line}`"
+        ))
+    })?;
+    Ok((mode_char, size, rest.trim_end().to_string()))
+}
+
 /// Inspects a `.zip` backup archive for Xivig OS Studio.
-/// Rejects any archive containing unsafe path-traversal or reserved entries.
+/// Enforces entry-type allowlist (regular files & directories ONLY — rejects symlinks,
+/// hard links, device nodes, FIFOs), zip-bomb limits, duplicate detection, path-traversal
+/// checks, and strict manifest ↔ archive member consistency.
 pub fn inspect_zip_backup(
     zip_path: &Path,
 ) -> Result<(BackupArchiveSummary, Option<BackupManifest>), PortableOsError> {
+    use std::collections::HashSet;
     if !zip_path.is_file() {
         return Err(PortableOsError::InvalidInput(format!(
             "Backup archive not found: `{}`",
@@ -330,38 +419,89 @@ pub fn inspect_zip_backup(
         )));
     }
     let zip_str = zip_path.to_string_lossy().to_string();
-    let archive_size_bytes = fs::metadata(zip_path).map(|m| m.len()).unwrap_or(0);
-    let list_bytes = run_tar(&["-tf".to_string(), zip_str.clone()])?;
+    let archive_size_bytes = fs::metadata(zip_path)
+        .map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed inspecting archive metadata `{}`: {e}",
+                zip_path.display()
+            ))
+        })?
+        .len();
+    // P0 Finding 3: Use `-tvf` so EVERY entry's POSIX type byte & size are validated!
+    let list_bytes = run_tar(&["-tvf".to_string(), zip_str.clone()])?;
     let list_text = String::from_utf8_lossy(&list_bytes);
 
     let mut has_manifest = false;
-    let mut file_count = 0usize;
+    let mut entry_count = 0usize;
+    let mut total_expanded = 0u64;
     let mut has_ventoy = false;
     let mut has_xivig = false;
+    let mut seen_paths = HashSet::<String>::new();
+    let mut member_sizes = BTreeMap::<String, u64>::new();
 
     for raw_line in list_text.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line.ends_with('/') {
+        if line.is_empty() {
             continue;
         }
-        let clean = line.strip_prefix("./").unwrap_or(line);
+        entry_count += 1;
+        if entry_count > MAX_BACKUP_ENTRIES {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Archive exceeds maximum allowed entry count ({MAX_BACKUP_ENTRIES})."
+            )));
+        }
+        let (mode_char, size, name) = parse_bsdtar_verbose_line(line)?;
+        if !matches!(mode_char, '-' | 'd') || name.contains(" -> ") || name.contains(" link to ") {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Unsafe archive entry type (`{mode_char}`) rejected: `{name}`"
+            )));
+        }
+        if size > MAX_SINGLE_FILE_BYTES {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Archive entry `{name}` exceeds max single-file limit ({MAX_SINGLE_FILE_BYTES} bytes)."
+            )));
+        }
+        if mode_char == 'd' || name.ends_with('/') {
+            continue;
+        }
+        let clean = name.strip_prefix("./").unwrap_or(&name);
         if clean == BACKUP_MANIFEST_NAME {
             has_manifest = true;
             continue;
         }
         let Some(safe) = safe_rel_path(clean) else {
             return Err(PortableOsError::SafetyViolation(format!(
-                "Unsafe entry path rejected inside backup archive: `{line}`"
+                "Unsafe entry path rejected inside backup archive: `{name}`"
             )));
         };
         let lower = safe.to_ascii_lowercase();
+        if !seen_paths.insert(lower.clone()) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Duplicate normalized archive entry rejected: `{safe}`"
+            )));
+        }
+        total_expanded = total_expanded.saturating_add(size);
+        if total_expanded > MAX_TOTAL_EXPANDED_BYTES {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Archive exceeds maximum total expanded size ({MAX_TOTAL_EXPANDED_BYTES} bytes)."
+            )));
+        }
         if lower.starts_with("ventoy/") {
             has_ventoy = true;
         }
         if lower.starts_with("xivig/") {
             has_xivig = true;
         }
-        file_count += 1;
+        member_sizes.insert(safe, size);
+    }
+
+    if archive_size_bytes > 0
+        && total_expanded > 16 * 1024 * 1024
+        && (total_expanded / archive_size_bytes) > MAX_COMPRESSION_RATIO
+    {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Archive compression ratio exceeds safety limit ({MAX_COMPRESSION_RATIO}:1 — possible zip bomb)."
+        )));
     }
 
     let manifest = if has_manifest {
@@ -369,10 +509,38 @@ pub fn inspect_zip_backup(
             "-xOf".to_string(),
             zip_str.clone(),
             BACKUP_MANIFEST_NAME.to_string(),
-        ])
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<BackupManifest>(&bytes).ok());
-        raw_manifest.filter(|m| m.format == BACKUP_FORMAT_V1)
+        ])?;
+        let parsed: BackupManifest = serde_json::from_slice(&raw_manifest).map_err(|e| {
+            PortableOsError::SafetyViolation(format!("Corrupt backup manifest JSON: {e}"))
+        })?;
+        if parsed.format != BACKUP_FORMAT_V1 {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Unsupported backup manifest format `{}` (expected `{BACKUP_FORMAT_V1}`).",
+                parsed.format
+            )));
+        }
+        // Strict manifest ↔ archive member consistency check.
+        if parsed.files.len() != member_sizes.len() {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Archive member count ({}) does not match manifest entries ({}).",
+                member_sizes.len(),
+                parsed.files.len()
+            )));
+        }
+        for (rel, entry) in &parsed.files {
+            let Some(&actual_sz) = member_sizes.get(rel) else {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Archive is missing file listed in manifest: `{rel}`"
+                )));
+            };
+            if actual_sz != entry.size {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Archive size mismatch for `{rel}` (archive={actual_sz}, manifest={}).",
+                    entry.size
+                )));
+            }
+        }
+        Some(parsed)
     } else {
         None
     };
@@ -398,8 +566,8 @@ pub fn inspect_zip_backup(
             fs: "EXFAT".to_string(),
             has_ventoy,
             has_xivig,
-            file_count,
-            total_bytes: archive_size_bytes,
+            file_count: member_sizes.len(),
+            total_bytes: total_expanded,
             archive_size_bytes,
             manifest_entries: 0,
         }
@@ -630,13 +798,103 @@ where
     if verify {
         on_progress(BackupProgress::basic(
             "verify",
-            90.0,
-            "Verifying archive readability and manifest…".to_string(),
+            88.0,
+            "Verifying archive members & extracting payload to confirm every SHA-256…".to_string(),
         ));
-        if let Err(err) = inspect_zip_backup(&stage_zip) {
+        let (_, verified_manifest) = inspect_zip_backup(&stage_zip).inspect_err(|_| {
+            let _ = fs::remove_file(&stage_zip);
+        })?;
+        let Some(m) = verified_manifest else {
+            let _ = fs::remove_file(&stage_zip);
+            return Err(PortableOsError::SafetyViolation(
+                "Backup verification failed: manifest missing from generated archive.".to_string(),
+            ));
+        };
+        // P0 Finding 4: Actually extract archive payload into a temp directory and verify
+        // EVERY file's SHA-256 hash against the manifest before renaming stage_zip -> dest_zip!
+        let verify_dir = std::env::temp_dir().join(format!(
+            "xivig-bk-verify-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&verify_dir).map_err(|e| {
+            let _ = fs::remove_file(&stage_zip);
+            PortableOsError::StorageReadError(format!(
+                "Failed creating temp verification directory: {e}"
+            ))
+        })?;
+        let ext_res = run_tar(&[
+            "-xf".to_string(),
+            stage_zip.to_string_lossy().to_string(),
+            "-C".to_string(),
+            verify_dir.to_string_lossy().to_string(),
+        ]);
+        if let Err(err) = ext_res {
+            let _ = fs::remove_dir_all(&verify_dir);
             let _ = fs::remove_file(&stage_zip);
             return Err(err);
         }
+        let ver_started = std::time::Instant::now();
+        let mut ver_bytes = 0u64;
+        let total_m = m.files.len().max(1);
+        for (idx, (rel, entry)) in m.files.iter().enumerate() {
+            let full = verify_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let meta = match fs::symlink_metadata(&full) {
+                Ok(mt) if !is_reparse_or_symlink(&mt) && mt.is_file() => mt,
+                _ => {
+                    let _ = fs::remove_dir_all(&verify_dir);
+                    let _ = fs::remove_file(&stage_zip);
+                    return Err(PortableOsError::SafetyViolation(format!(
+                        "Backup payload verification failed: missing or invalid `{rel}`."
+                    )));
+                }
+            };
+            if meta.len() != entry.size {
+                let _ = fs::remove_dir_all(&verify_dir);
+                let _ = fs::remove_file(&stage_zip);
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Backup payload size mismatch for `{rel}` (extracted={}, manifest={}).",
+                    meta.len(),
+                    entry.size
+                )));
+            }
+            let (speed_mbps, eta_seconds) =
+                calc_speed_eta(ver_bytes, total_bytes, ver_started.elapsed().as_secs_f64());
+            on_progress(BackupProgress {
+                stage: "verify".to_string(),
+                percent: 88.0 + ((idx + 1) as f32 / total_m as f32) * 11.0,
+                bytes_done: ver_bytes,
+                total_bytes,
+                speed_mbps,
+                eta_seconds,
+                message: format!(
+                    "Verifying payload ({}/{}) {rel}{}",
+                    idx + 1,
+                    m.files.len(),
+                    format_rate_suffix(speed_mbps, eta_seconds)
+                ),
+            });
+            let actual = match compute_sha256_hex(&full) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&verify_dir);
+                    let _ = fs::remove_file(&stage_zip);
+                    return Err(err);
+                }
+            };
+            if !actual.eq_ignore_ascii_case(&entry.sha256) {
+                let _ = fs::remove_dir_all(&verify_dir);
+                let _ = fs::remove_file(&stage_zip);
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Backup payload SHA-256 mismatch for `{rel}` (archive={actual}, manifest={}).",
+                    entry.sha256
+                )));
+            }
+            ver_bytes += entry.size;
+        }
+        let _ = fs::remove_dir_all(&verify_dir);
     }
 
     let _ = fs::remove_file(dest_zip);
@@ -735,6 +993,19 @@ where
         PortableOsError::StorageReadError(format!("Target root is not writable: {e}"))
     })?;
 
+    // P0 Finding 3: Transactional staged restore — extract into a staging directory,
+    // verify EVERY file's SHA-256 inside staging, and only THEN commit into dst_root!
+    let stage_dir = dst_root.join(format!(
+        ".xivig-restore-stage-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&stage_dir).map_err(|e| {
+        PortableOsError::StorageReadError(format!("Target staging dir is not writable: {e}"))
+    })?;
+
     let extract_started = std::time::Instant::now();
     on_progress(BackupProgress {
         stage: "extract".to_string(),
@@ -744,29 +1015,31 @@ where
         speed_mbps: None,
         eta_seconds: None,
         message: format!(
-            "Extracting {} file(s) to `{}`…",
-            summary.file_count,
-            dst_root.display()
+            "Extracting {} file(s) to staging directory…",
+            summary.file_count
         ),
     });
-    let _ = run_tar(&[
+    if let Err(err) = run_tar(&[
         "-xf".to_string(),
         zip_path.to_string_lossy().to_string(),
         "-C".to_string(),
-        dst_root.to_string_lossy().to_string(),
-    ])?;
+        stage_dir.to_string_lossy().to_string(),
+    ]) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
     let (extract_mbps, _) = calc_speed_eta(
         summary.total_bytes,
         summary.total_bytes,
         extract_started.elapsed().as_secs_f64(),
     );
-    // Remove extracted manifest from target root so restored USB stays clean.
-    let _ = fs::remove_file(dst_root.join(BACKUP_MANIFEST_NAME));
+    // Remove extracted manifest from staging so restored USB stays clean.
+    let _ = fs::remove_file(stage_dir.join(BACKUP_MANIFEST_NAME));
 
     let mut verified_files = 0usize;
     let mut mismatched_files = Vec::new();
     if verify {
-        if let Some(m) = manifest {
+        if let Some(ref m) = manifest {
             let total = m.files.len().max(1);
             let ver_started = std::time::Instant::now();
             let mut ver_bytes = 0u64;
@@ -774,7 +1047,7 @@ where
                 if entry.sha256.is_empty() {
                     continue;
                 }
-                let full = dst_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let full = stage_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
                 let (speed_mbps, eta_seconds) = calc_speed_eta(
                     ver_bytes,
                     summary.total_bytes,
@@ -782,13 +1055,13 @@ where
                 );
                 on_progress(BackupProgress {
                     stage: "verify".to_string(),
-                    percent: 70.0 + ((idx + 1) as f32 / total as f32) * 28.0,
+                    percent: 65.0 + ((idx + 1) as f32 / total as f32) * 25.0,
                     bytes_done: ver_bytes,
                     total_bytes: summary.total_bytes,
                     speed_mbps,
                     eta_seconds,
                     message: format!(
-                        "Verifying ({}/{}) {rel}{}",
+                        "Verifying staged ({}/{}) {rel}{}",
                         idx + 1,
                         m.files.len(),
                         format_rate_suffix(speed_mbps, eta_seconds)
@@ -805,6 +1078,52 @@ where
         }
     }
 
+    if !mismatched_files.is_empty() {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Restore aborted before committing to `{}`: {} staged file(s) failed SHA-256 verification ({}).",
+            dst_root.display(),
+            mismatched_files.len(),
+            mismatched_files.join(", ")
+        )));
+    }
+
+    // Commit verified staged files into dst_root.
+    on_progress(BackupProgress::basic(
+        "commit",
+        93.0,
+        format!(
+            "Committing {} verified file(s) to `{}`…",
+            summary.file_count,
+            dst_root.display()
+        ),
+    ));
+    let commit_res = (|| -> Result<(), PortableOsError> {
+        let (_, staged_files) = collect_backup_tree(&stage_dir)?;
+        for (rel, _) in staged_files {
+            let src = stage_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let dst = dst_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    PortableOsError::StorageReadError(format!(
+                        "Failed creating destination folder `{}`: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            let _ = fs::remove_file(&dst);
+            fs::rename(&src, &dst).map_err(|e| {
+                PortableOsError::StorageReadError(format!(
+                    "Failed committing `{rel}` to `{}`: {e}",
+                    dst_root.display()
+                ))
+            })?;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&stage_dir);
+    commit_res?;
+
     on_progress(BackupProgress {
         stage: "complete".to_string(),
         percent: 100.0,
@@ -812,18 +1131,11 @@ where
         total_bytes: summary.total_bytes,
         speed_mbps: extract_mbps,
         eta_seconds: Some(0),
-        message: if mismatched_files.is_empty() {
-            format!(
-                "Restore completed ({} file(s)){}.",
-                summary.file_count,
-                format_rate_suffix(extract_mbps, None)
-            )
-        } else {
-            format!(
-                "Restore completed with {} checksum mismatch(es).",
-                mismatched_files.len()
-            )
-        },
+        message: format!(
+            "Restore completed ({} file(s)){}.",
+            summary.file_count,
+            format_rate_suffix(extract_mbps, None)
+        ),
     });
 
     Ok(BackupRestoreReport {
@@ -1134,6 +1446,34 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn verbose_listing_parser_rejects_symlinks_hardlinks_and_devices() {
+        let ok = parse_bsdtar_verbose_line(
+            "-rw-r--r--  0 0      0          512 Dec 04 16:30 XIVIG/Tiny-Distros/boot.iso",
+        )
+        .unwrap();
+        assert_eq!(ok.0, '-');
+        assert_eq!(ok.1, 512);
+        assert_eq!(ok.2, "XIVIG/Tiny-Distros/boot.iso");
+
+        let sym = parse_bsdtar_verbose_line(
+            "lrwxrwxrwx  0 0      0            0 Dec 04 16:30 evil -> C:/Windows/System32",
+        )
+        .unwrap();
+        assert_eq!(sym.0, 'l');
+
+        let hl = parse_bsdtar_verbose_line(
+            "hrw-r--r--  0 0      0            0 Dec 04 16:30 evil link to other.txt",
+        )
+        .unwrap();
+        assert_eq!(hl.0, 'h');
+
+        let dev =
+            parse_bsdtar_verbose_line("brw-r--r--  0 0      0            0 Dec 04 16:30 dev/sda")
+                .unwrap();
+        assert_eq!(dev.0, 'b');
     }
 
     #[test]

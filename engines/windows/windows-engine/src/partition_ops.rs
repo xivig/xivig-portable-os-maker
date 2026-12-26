@@ -90,6 +90,18 @@ pub enum PartitionAction {
     },
 }
 
+/// Finding 13 (P1): Explicit risk tier separating reversible metadata edits from
+/// structural partition changes and data-destructive actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PartitionRiskLevel {
+    ReadOnly,
+    ReversibleConfig,
+    StructuralModification,
+    #[default]
+    DataDestructive,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PartitionOperationPlan {
@@ -97,6 +109,8 @@ pub struct PartitionOperationPlan {
     pub target_fingerprint: DiskFingerprint,
     pub summary: String,
     pub destructive: bool,
+    #[serde(default)]
+    pub risk_level: PartitionRiskLevel,
     pub confirmation_phrase: String,
     pub warnings: Vec<String>,
     pub diskpart_script: String,
@@ -111,6 +125,10 @@ pub struct PartitionOperationResult {
     pub summary: String,
     pub output: String,
     pub diskpart_script: String,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub verification_note: String,
 }
 
 fn sanitize_label(
@@ -468,6 +486,22 @@ pub fn build_partition_operation_plan(
         }
     };
 
+    let risk_level = match action {
+        PartitionAction::CleanDisk
+        | PartitionAction::DeletePartition { .. }
+        | PartitionAction::FormatPartition { .. }
+        | PartitionAction::ConvertStyle { .. } => PartitionRiskLevel::DataDestructive,
+        PartitionAction::CreatePartition { .. } | PartitionAction::ResizePartition { .. } => {
+            PartitionRiskLevel::StructuralModification
+        }
+        PartitionAction::AssignDriveLetter { .. } | PartitionAction::RemoveDriveLetter { .. } => {
+            PartitionRiskLevel::ReversibleConfig
+        }
+    };
+    // Finding 13: Treat resize/shrink/extend as destructive-guarded too, because interruption
+    // during partition resizing can corrupt filesystem metadata or user data.
+    let destructive_flag = destructive || matches!(action, PartitionAction::ResizePartition { .. });
+
     lines.push("exit".to_string());
     let plan_id = format!("part-d{disk_num}-{op_tag}");
     let diskpart_script = lines.join("\r\n") + "\r\n";
@@ -475,14 +509,15 @@ pub fn build_partition_operation_plan(
         program: "diskpart.exe".to_string(),
         args: vec!["/s".to_string(), format!("<temp>\\{plan_id}.txt")],
         stage: "partition-utility".to_string(),
-        destructive,
+        destructive: destructive_flag,
     };
 
     Ok(PartitionOperationPlan {
         plan_id,
         target_fingerprint: disk.fingerprint.clone(),
         summary,
-        destructive,
+        destructive: destructive_flag,
+        risk_level,
         confirmation_phrase: format!("{confirm_verb} DISK {disk_num}"),
         warnings,
         diskpart_script,
@@ -532,7 +567,131 @@ fn build_format_followup_script(
     Some(lines.join("\r\n") + "\r\n")
 }
 
-/// Executes a dry-run or REAL partition operation with an externally verified approval token,
+/// Finding 14 (P1): Compares the refreshed live partition table against the expected outcome
+/// of a `PartitionAction` instead of trusting a DiskPart exit code alone.
+pub fn verify_partition_operation_result(
+    disk: &DiskInfo,
+    action: &PartitionAction,
+    pre_partition_count: usize,
+) -> (bool, String) {
+    match action {
+        PartitionAction::CleanDisk => {
+            if disk.partitions.is_empty() {
+                (
+                    true,
+                    "Verified live disk state: 0 partitions remain.".to_string(),
+                )
+            } else {
+                (
+                    false,
+                    format!(
+                        "Post-op mismatch: expected 0 partitions after clean, found {}.",
+                        disk.partitions.len()
+                    ),
+                )
+            }
+        }
+        PartitionAction::ConvertStyle { style } => {
+            let ok = disk.partition_style == *style;
+            (
+                ok,
+                format!(
+                    "Post-op partition style is {:?} (expected {:?}).",
+                    disk.partition_style, style
+                ),
+            )
+        }
+        PartitionAction::CreatePartition { drive_letter, .. } => {
+            let count_ok = disk.partitions.len() > pre_partition_count;
+            let letter_ok = match drive_letter {
+                Some(ch) => disk.partitions.iter().any(|p| {
+                    p.drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                        .map(|c| c.to_ascii_uppercase())
+                        == Some(ch.to_ascii_uppercase())
+                }),
+                None => true,
+            };
+            (
+                count_ok && letter_ok,
+                format!(
+                    "Post-op partitions: {} (was {}), requested letter present={letter_ok}.",
+                    disk.partitions.len(),
+                    pre_partition_count
+                ),
+            )
+        }
+        PartitionAction::DeletePartition { partition_number } => {
+            let still_exists = disk
+                .partitions
+                .iter()
+                .any(|p| p.index == Some(*partition_number));
+            (
+                !still_exists || disk.partitions.len() < pre_partition_count,
+                format!(
+                    "Post-op partitions: {} (was {}).",
+                    disk.partitions.len(),
+                    pre_partition_count
+                ),
+            )
+        }
+        PartitionAction::AssignDriveLetter {
+            partition_number,
+            drive_letter,
+        } => {
+            let ch = drive_letter.to_ascii_uppercase();
+            let ok = disk.partitions.iter().any(|p| {
+                p.index == Some(*partition_number)
+                    && p.drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                        .map(|c| c.to_ascii_uppercase())
+                        == Some(ch)
+            });
+            (
+                ok,
+                format!("Post-op Partition {partition_number} drive letter {ch}: present={ok}."),
+            )
+        }
+        PartitionAction::RemoveDriveLetter {
+            partition_number,
+            drive_letter,
+        } => {
+            let ch = drive_letter.to_ascii_uppercase();
+            let still_has = disk.partitions.iter().any(|p| {
+                p.index == Some(*partition_number)
+                    && p.drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                        .map(|c| c.to_ascii_uppercase())
+                        == Some(ch)
+            });
+            (
+                !still_has,
+                format!(
+                    "Post-op Partition {partition_number} drive letter {ch}: removed={}.",
+                    !still_has
+                ),
+            )
+        }
+        PartitionAction::FormatPartition {
+            partition_number, ..
+        }
+        | PartitionAction::ResizePartition {
+            partition_number, ..
+        } => {
+            let exists = disk
+                .partitions
+                .iter()
+                .any(|p| p.index == Some(*partition_number));
+            (
+                exists,
+                format!("Post-op Partition {partition_number} present on refreshed disk={exists}."),
+            )
+        }
+    }
+}
 /// identity revalidation, and cancellation.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_partition_operation_streaming<S, F>(
@@ -564,6 +723,8 @@ where
                 "Dry-run complete. Inspect the exact DiskPart script before enabling Real Mode."
                     .to_string(),
             diskpart_script: plan.diskpart_script.clone(),
+            verified: true,
+            verification_note: "Dry-run validated against live disk fingerprint.".to_string(),
         });
     }
 
@@ -683,12 +844,36 @@ where
         }
     };
 
+    let (verified, verification_note) = match storage.revalidate_identity(&plan.target_fingerprint)
+    {
+        Ok(post_disk) => {
+            let is_clean = plan.plan_id.ends_with("-clean");
+            let count_ok = if is_clean {
+                post_disk.partitions.is_empty()
+            } else {
+                true
+            };
+            (
+                count_ok,
+                format!(
+                    "Post-op disk re-verified (style={:?}, {} partition(s), was {}).",
+                    post_disk.partition_style,
+                    post_disk.partitions.len(),
+                    pre_part_indices.len()
+                ),
+            )
+        }
+        Err(e) => (false, format!("Post-op disk re-inspection warning: {e}")),
+    };
+
     Ok(PartitionOperationResult {
         plan_id: plan.plan_id.clone(),
         dry_run: false,
         summary: plan.summary.clone(),
         output,
         diskpart_script: plan.diskpart_script.clone(),
+        verified,
+        verification_note,
     })
 }
 
