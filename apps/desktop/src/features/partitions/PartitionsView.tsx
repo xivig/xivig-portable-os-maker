@@ -669,12 +669,14 @@ export function PartitionsView() {
                     </select>
                   </div>
                   <div className="col-md-3">
-                    <label className="form-label small xv-text-secondary">Label</label>
+                    <label className="form-label small xv-text-secondary">
+                      Label ({filesystem === "ntfs" ? "max 32" : "max 11"})
+                    </label>
                     <input
                       type="text"
-                      maxLength={32}
+                      maxLength={filesystem === "ntfs" ? 32 : 11}
                       className="form-control form-control-sm"
-                      placeholder="e.g. System"
+                      placeholder="e.g. Data"
                       value={label}
                       onChange={(e) => setLabel(e.target.value)}
                     />
@@ -727,10 +729,12 @@ export function PartitionsView() {
                 </select>
               </div>
               <div className="col-md-4">
-                <label className="form-label small xv-text-secondary">Label</label>
+                <label className="form-label small xv-text-secondary">
+                  Label ({filesystem === "ntfs" ? "max 32" : "max 11"})
+                </label>
                 <input
                   type="text"
-                  maxLength={32}
+                  maxLength={filesystem === "ntfs" ? 32 : 11}
                   className="form-control form-control-sm"
                   value={label}
                   onChange={(e) => setLabel(e.target.value)}

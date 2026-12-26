@@ -113,19 +113,26 @@ pub struct PartitionOperationResult {
     pub diskpart_script: String,
 }
 
-fn sanitize_label(raw: Option<&str>) -> Result<Option<String>, PortableOsError> {
+fn sanitize_label(
+    raw: Option<&str>,
+    fs: Option<PartitionFs>,
+) -> Result<Option<String>, PortableOsError> {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if text.len() > 32
+    let (max_len, fs_name) = match fs {
+        Some(PartitionFs::Fat32) => (11usize, "FAT32"),
+        Some(PartitionFs::Exfat) => (11usize, "exFAT"),
+        Some(PartitionFs::Ntfs) | None => (32usize, "NTFS"),
+    };
+    if text.len() > max_len
         || !text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err(PortableOsError::InvalidInput(
-            "Volume label must be 1–32 ASCII letters, digits, '-' or '_' (no spaces or quotes)."
-                .to_string(),
-        ));
+        return Err(PortableOsError::InvalidInput(format!(
+            "Volume label for {fs_name} must be 1–{max_len} ASCII letters, digits, '-' or '_' (no spaces or quotes)."
+        )));
     }
     Ok(Some(text.to_string()))
 }
@@ -252,7 +259,7 @@ pub fn build_partition_operation_plan(
             label,
             drive_letter,
         } => {
-            let safe_label = sanitize_label(label.as_deref())?;
+            let safe_label = sanitize_label(label.as_deref(), *filesystem)?;
             let safe_letter = drive_letter.map(validate_drive_letter).transpose()?;
             let mut effective_kind = *kind;
             if is_removable
@@ -353,7 +360,7 @@ pub fn build_partition_operation_plan(
                     }
                 }
             }
-            let safe_label = sanitize_label(label.as_deref())?;
+            let safe_label = sanitize_label(label.as_deref(), Some(*filesystem))?;
             lines.push(format!("select partition {partition_number}"));
             let mut fmt_line = if *quick {
                 format!("format quick fs={}", filesystem.as_diskpart())
@@ -612,6 +619,17 @@ where
                 return Err(PortableOsError::StorageReadError(format!(
                     "Disk {} ({}) could not be converted by Windows DiskPart (`VDS_E_NOT_CONVERTIBLE`). Run 'Clean Disk' first if any partition metadata remains, or note that some removable USB flash controllers do not support DiskPart GPT/MBR conversion. Original error: {err_text}",
                     plan.target_fingerprint.disk_number, plan.target_fingerprint.model
+                )));
+            }
+            if err_lower.contains("the disk you specified is not valid") {
+                return Err(PortableOsError::StorageReadError(format!(
+                    "Disk {} ({}) was no longer accessible to Windows DiskPart (`The disk you specified is not valid`). If this is a USB drive whose controller reset after a failed format, unplug and replug it, click 'Refresh Disks', and re-preview the script. Original error: {err_text}",
+                    plan.target_fingerprint.disk_number, plan.target_fingerprint.model
+                )));
+            }
+            if err_lower.contains("the label is illegal") {
+                return Err(PortableOsError::InvalidInput(format!(
+                    "Windows DiskPart rejected the volume label (`The label is illegal`). Use 1–11 ASCII letters/digits for FAT32/exFAT (up to 32 for NTFS) with no spaces or symbols. Original error: {err_text}"
                 )));
             }
             let is_no_vol = plan.plan_id.ends_with("-create-part")
@@ -918,5 +936,57 @@ mod tests {
         assert!(followup.contains("format quick fs=exfat label=Data\r\n"));
         assert!(followup.contains("assign letter=P\r\n"));
         assert!(validate_diskpart_script(&followup, Some(6)).is_ok());
+    }
+
+    #[test]
+    fn enforces_filesystem_specific_label_length_limits() {
+        let mut usb = sample_usb();
+        usb.partitions.clear();
+        // 12-char label must be rejected for exFAT and FAT32 (Windows DiskPart max = 11 chars).
+        assert!(build_partition_operation_plan(
+            &usb,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Primary,
+                size_mb: Some(1024),
+                filesystem: Some(PartitionFs::Exfat),
+                label: Some("TwelveChars1".to_string()),
+                drive_letter: Some('P'),
+            },
+        )
+        .is_err());
+        assert!(build_partition_operation_plan(
+            &usb,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Primary,
+                size_mb: Some(1024),
+                filesystem: Some(PartitionFs::Fat32),
+                label: Some("TwelveChars1".to_string()),
+                drive_letter: Some('P'),
+            },
+        )
+        .is_err());
+        // 11-char exFAT label and 32-char NTFS label must succeed.
+        assert!(build_partition_operation_plan(
+            &usb,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Primary,
+                size_mb: Some(1024),
+                filesystem: Some(PartitionFs::Exfat),
+                label: Some("ElevenChars".to_string()),
+                drive_letter: Some('P'),
+            },
+        )
+        .is_ok());
+        assert!(build_partition_operation_plan(
+            &usb,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Primary,
+                size_mb: Some(1024),
+                filesystem: Some(PartitionFs::Ntfs),
+                label: Some("A".repeat(32)),
+                drive_letter: Some('P'),
+            },
+        )
+        .is_ok());
     }
 }
