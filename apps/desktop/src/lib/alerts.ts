@@ -1,6 +1,7 @@
 import Swal from "sweetalert2";
 import type { DiskInfo, ImageMetadata, PartitionOperationPlan } from "../types";
 import { formatBusLabel, formatBytesGiB } from "./format";
+import { playErrorSound, playSuccessSound, playWarningSound } from "./sound";
 
 function escapeHtml(raw: string): string {
   return raw
@@ -27,6 +28,9 @@ export async function confirmPartitionActionAlert(params: {
   plan: PartitionOperationPlan;
 }): Promise<boolean> {
   const { disk, plan } = params;
+  if (plan.destructive) {
+    playWarningSound();
+  }
   const result = await Swal.fire({
     icon: plan.destructive ? "warning" : "question",
     iconColor: plan.destructive ? "#ef4444" : "#3b82f6",
@@ -76,6 +80,7 @@ export async function confirmRealDeployAlert(params: {
   expectedSha256: string;
 }): Promise<boolean> {
   const { disk, image, editionName, sourcePath, expectedSha256 } = params;
+  playWarningSound();
   const sha = expectedSha256.trim();
   const shaHtml = sha
     ? `<span class="xv-swal-pill xv-swal-pill--warn">CHECKED PRE-DISM (${escapeHtml(sha.slice(0, 12))}…)</span>`
@@ -120,6 +125,7 @@ export async function showDeploySuccessAlert(
   title: string,
   message: string
 ): Promise<void> {
+  playSuccessSound();
   await Swal.fire({
     icon: "success",
     iconColor: "#10b981",
@@ -138,6 +144,7 @@ export async function showErrorAlert(
   title: string,
   message: string
 ): Promise<void> {
+  playErrorSound();
   await Swal.fire({
     icon: "error",
     iconColor: "#ef4444",

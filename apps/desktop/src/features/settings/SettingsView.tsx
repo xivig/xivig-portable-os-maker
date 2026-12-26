@@ -1,8 +1,15 @@
+import {
+  playErrorSound,
+  playSuccessSound,
+  playWarningSound,
+} from "../../lib/sound";
 import { useAppStore } from "../../stores/appStore";
 
 export function SettingsView() {
   const theme = useAppStore((s) => s.theme);
   const setTheme = useAppStore((s) => s.setTheme);
+  const soundEnabled = useAppStore((s) => s.soundEnabled);
+  const setSoundEnabled = useAppStore((s) => s.setSoundEnabled);
 
   return (
     <div className="d-flex flex-column gap-4">
@@ -45,6 +52,67 @@ export function SettingsView() {
               Light
             </button>
           </div>
+        </div>
+      </div>
+
+      <div className="xv-panel d-flex flex-column gap-3">
+        <div className="xv-section-label mb-0">Audio Feedback</div>
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-3">
+          <div>
+            <div className="fw-semibold">Completion &amp; Error Chimes</div>
+            <div className="small xv-text-secondary">
+              Play synthesized chimes when deployments, clones, or partition operations
+              complete, warn before erasing, or stop with an error.
+            </div>
+          </div>
+          <div className="xv-segmented" role="group" aria-label="Sound notifications">
+            <button
+              type="button"
+              className={`xv-segmented-btn ${
+                soundEnabled ? "xv-segmented-btn--active-safe" : ""
+              }`}
+              aria-pressed={soundEnabled}
+              onClick={() => {
+                setSoundEnabled(true);
+                playSuccessSound(true);
+              }}
+            >
+              On
+            </button>
+            <button
+              type="button"
+              className={`xv-segmented-btn ${
+                !soundEnabled ? "xv-segmented-btn--active-danger" : ""
+              }`}
+              aria-pressed={!soundEnabled}
+              onClick={() => setSoundEnabled(false)}
+            >
+              Muted
+            </button>
+          </div>
+        </div>
+        <div className="d-flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn btn-sm xv-btn-ghost"
+            onClick={() => playSuccessSound(true)}
+          >
+            Test Success Chime
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm xv-btn-ghost"
+            onClick={() => playWarningSound(true)}
+          >
+            Test Warning Alert
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm xv-btn-ghost"
+            onClick={() => playErrorSound(true)}
+          >
+            Test Error Tone
+          </button>
         </div>
       </div>
 

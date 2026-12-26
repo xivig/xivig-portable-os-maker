@@ -8,6 +8,7 @@ import {
   listDisks,
   listImages,
 } from "../lib/ipc";
+import { isSoundEnabled, setSoundEnabled as persistSoundEnabled } from "../lib/sound";
 import type {
   DiskInfo,
   ImageMetadata,
@@ -36,6 +37,7 @@ export type ThemeMode = "dark" | "light";
 interface AppStoreState {
   activeSection: NavSection;
   theme: ThemeMode;
+  soundEnabled: boolean;
   tauriAvailable: boolean;
   telemetry: SystemTelemetry | null;
   telemetryError: string | null;
@@ -59,6 +61,7 @@ interface AppStoreState {
   setActiveSection: (section: NavSection) => void;
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
+  setSoundEnabled: (enabled: boolean) => void;
   refreshTelemetry: () => Promise<void>;
   refreshDisks: () => Promise<void>;
   refreshImages: () => Promise<void>;
@@ -97,6 +100,7 @@ function persistTheme(theme: ThemeMode): void {
 export const useAppStore = create<AppStoreState>((set, get) => ({
   activeSection: "dashboard",
   theme: loadInitialTheme(),
+  soundEnabled: isSoundEnabled(),
   tauriAvailable: isTauriRuntime(),
   telemetry: null,
   telemetryError: null,
@@ -128,6 +132,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       persistTheme(next);
       return { theme: next };
     }),
+  setSoundEnabled: (soundEnabled) => {
+    persistSoundEnabled(soundEnabled);
+    set({ soundEnabled });
+  },
   refreshTelemetry: async () => {
     if (!isTauriRuntime() || get().isPollingTelemetry) {
       return;
