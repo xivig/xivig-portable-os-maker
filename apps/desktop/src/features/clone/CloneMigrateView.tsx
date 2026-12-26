@@ -366,8 +366,8 @@ export function CloneMigrateView() {
           </div>
         </div>
 
-        <div className="row g-3 align-items-end">
-          <div className="col-lg-7">
+        <div className="d-flex flex-wrap align-items-end gap-3">
+          <div style={{ flex: "1 1 300px", minWidth: 0 }}>
             <label htmlFor="clone-source-select" className="xv-section-label">
               Source Disk (Read-Only)
             </label>
@@ -393,7 +393,7 @@ export function CloneMigrateView() {
             </select>
           </div>
 
-          <div className="col-lg-3">
+          <div style={{ flex: "0 1 225px", minWidth: 195 }}>
             <label htmlFor="clone-concurrency-select" className="xv-section-label">
               Max Parallel Targets
             </label>
@@ -420,10 +420,10 @@ export function CloneMigrateView() {
             </select>
           </div>
 
-          <div className="col-lg-2">
+          <div style={{ flex: "0 0 auto" }}>
             <button
               type="button"
-              className="btn btn-sm xv-btn-primary-glow w-100"
+              className="btn btn-sm xv-btn-primary-glow px-4 text-nowrap"
               style={{ minHeight: "calc(1.5em + 0.75rem + 2px)" }}
               disabled={busy || !sourceDeviceId || targetDeviceIds.length === 0}
               onClick={() => void handleGeneratePlan()}

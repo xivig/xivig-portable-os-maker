@@ -281,6 +281,7 @@ pre,
 .btn:not(.btn-link),
 .badge {
   border-radius: var(--xv-radius-pill);
+  white-space: nowrap;
 }
 
 .xv-version-pill {
