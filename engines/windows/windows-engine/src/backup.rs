@@ -95,12 +95,63 @@ pub struct BackupRestoreReport {
     pub summary: String,
 }
 
-/// Live progress update emitted during backup creation or restore.
+/// Live progress update emitted during backup creation, restore, or fast cloning.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackupProgress {
     pub stage: String,
     pub percent: f32,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub speed_mbps: Option<f32>,
+    pub eta_seconds: Option<u64>,
     pub message: String,
+}
+
+impl BackupProgress {
+    fn basic(stage: &str, percent: f32, message: String) -> Self {
+        Self {
+            stage: stage.to_string(),
+            percent,
+            bytes_done: 0,
+            total_bytes: 0,
+            speed_mbps: None,
+            eta_seconds: None,
+            message,
+        }
+    }
+}
+
+fn calc_speed_eta(
+    bytes_done: u64,
+    total_bytes: u64,
+    elapsed_secs: f64,
+) -> (Option<f32>, Option<u64>) {
+    if elapsed_secs < 0.05 || bytes_done == 0 {
+        return (None, None);
+    }
+    let bps = bytes_done as f64 / elapsed_secs;
+    let mbps = (bps / (1024.0 * 1024.0)) as f32;
+    let eta = if total_bytes > bytes_done {
+        Some(((total_bytes - bytes_done) as f64 / bps).ceil() as u64)
+    } else {
+        Some(0)
+    };
+    (Some(mbps), eta)
+}
+
+fn format_rate_suffix(speed_mbps: Option<f32>, eta_seconds: Option<u64>) -> String {
+    match (speed_mbps, eta_seconds) {
+        (Some(s), Some(e)) if e > 0 => {
+            let eta_txt = if e < 60 {
+                format!("{e}s")
+            } else {
+                format!("{}m {:02}s", e / 60, e % 60)
+            };
+            format!(" · {s:.1} MB/s · ETA {eta_txt}")
+        }
+        (Some(s), _) => format!(" · {s:.1} MB/s"),
+        _ => String::new(),
+    }
 }
 
 fn bsdtar_exe() -> PathBuf {
@@ -379,26 +430,26 @@ where
         ));
     }
 
-    on_progress(BackupProgress {
-        stage: "scan".to_string(),
-        percent: 5.0,
-        message: format!("Scanning files on `{}`…", src_root.display()),
-    });
+    on_progress(BackupProgress::basic(
+        "scan",
+        5.0,
+        format!("Scanning files on `{}`…", src_root.display()),
+    ));
     let (total_bytes, files) = collect_backup_tree(src_root)?;
     let has_ventoy = src_root.join("ventoy").is_dir();
     let has_xivig = src_root.join("XIVIG").is_dir();
 
     if dry_run {
-        on_progress(BackupProgress {
-            stage: "complete".to_string(),
-            percent: 100.0,
-            message: format!(
+        on_progress(BackupProgress::basic(
+            "complete",
+            100.0,
+            format!(
                 "[DRY RUN] Would archive {} file(s) ({:.2} MiB) to `{}`.",
                 files.len(),
                 total_bytes as f64 / (1024.0 * 1024.0),
                 dest_zip.display()
             ),
-        });
+        ));
         return Ok(BackupCreateReport {
             archive_path: dest_str.to_string(),
             dry_run: true,
@@ -422,17 +473,35 @@ where
         })?;
     }
 
-    // Build manifest (with SHA-256 per file when verify=true)
+    // Build manifest (with SHA-256 per file when verify=true) with live read speed.
     let mut manifest_files = BTreeMap::new();
+    let hash_started = std::time::Instant::now();
+    let mut hashed_bytes = 0u64;
     for (idx, (rel, sz)) in files.iter().enumerate() {
         let sha256 = if verify {
             let full = src_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let (speed_mbps, eta_seconds) = calc_speed_eta(
+                hashed_bytes,
+                total_bytes,
+                hash_started.elapsed().as_secs_f64(),
+            );
             on_progress(BackupProgress {
                 stage: "hash".to_string(),
                 percent: 10.0 + ((idx + 1) as f32 / files.len().max(1) as f32) * 35.0,
-                message: format!("Hashing ({}/{}) {rel}", idx + 1, files.len()),
+                bytes_done: hashed_bytes,
+                total_bytes,
+                speed_mbps,
+                eta_seconds,
+                message: format!(
+                    "Hashing ({}/{}) {rel}{}",
+                    idx + 1,
+                    files.len(),
+                    format_rate_suffix(speed_mbps, eta_seconds)
+                ),
             });
-            compute_sha256_hex(&full)?
+            let digest = compute_sha256_hex(&full)?;
+            hashed_bytes += *sz;
+            digest
         } else {
             String::new()
         };
@@ -502,12 +571,6 @@ where
     let stage_zip = PathBuf::from(format!("{}.part", dest_zip.display()));
     let _ = fs::remove_file(&stage_zip);
 
-    on_progress(BackupProgress {
-        stage: "archive".to_string(),
-        percent: 55.0,
-        message: format!("Archiving {} file(s) with bsdtar…", files.len()),
-    });
-
     let tar_args = vec![
         "--format=zip".to_string(),
         "-cf".to_string(),
@@ -516,7 +579,48 @@ where
         list_path.to_string_lossy().to_string(),
     ];
 
-    let tar_res = run_tar(&tar_args);
+    let archive_started = std::time::Instant::now();
+    on_progress(BackupProgress {
+        stage: "archive".to_string(),
+        percent: 48.0,
+        bytes_done: 0,
+        total_bytes,
+        speed_mbps: None,
+        eta_seconds: None,
+        message: format!("Archiving {} file(s) with bsdtar…", files.len()),
+    });
+
+    let tar_stage = stage_zip.clone();
+    let tar_handle = std::thread::spawn(move || run_tar(&tar_args));
+    while !tar_handle.is_finished() {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let cur_sz = fs::metadata(&tar_stage).map(|m| m.len()).unwrap_or(0);
+        let (speed_mbps, eta_seconds) =
+            calc_speed_eta(cur_sz, total_bytes, archive_started.elapsed().as_secs_f64());
+        let frac = if total_bytes > 0 {
+            (cur_sz as f32 / total_bytes as f32).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        on_progress(BackupProgress {
+            stage: "archive".to_string(),
+            percent: 48.0 + frac * 40.0,
+            bytes_done: cur_sz,
+            total_bytes,
+            speed_mbps,
+            eta_seconds,
+            message: format!(
+                "Writing archive ({:.1} MiB){}",
+                cur_sz as f64 / (1024.0 * 1024.0),
+                format_rate_suffix(speed_mbps, eta_seconds)
+            ),
+        });
+    }
+    let tar_res = tar_handle.join().unwrap_or_else(|_| {
+        Err(PortableOsError::StorageReadError(
+            "bsdtar worker thread panicked".to_string(),
+        ))
+    });
     let _ = fs::remove_dir_all(&tmp_dir);
     if let Err(err) = tar_res {
         let _ = fs::remove_file(&stage_zip);
@@ -524,11 +628,11 @@ where
     }
 
     if verify {
-        on_progress(BackupProgress {
-            stage: "verify".to_string(),
-            percent: 90.0,
-            message: "Verifying archive readability and manifest…".to_string(),
-        });
+        on_progress(BackupProgress::basic(
+            "verify",
+            90.0,
+            "Verifying archive readability and manifest…".to_string(),
+        ));
         if let Err(err) = inspect_zip_backup(&stage_zip) {
             let _ = fs::remove_file(&stage_zip);
             return Err(err);
@@ -542,13 +646,23 @@ where
     })?;
 
     let archive_size_bytes = fs::metadata(dest_zip).map(|m| m.len()).unwrap_or(0);
+    let (avg_mbps, _) = calc_speed_eta(
+        archive_size_bytes,
+        archive_size_bytes,
+        archive_started.elapsed().as_secs_f64(),
+    );
     on_progress(BackupProgress {
         stage: "complete".to_string(),
         percent: 100.0,
+        bytes_done: archive_size_bytes,
+        total_bytes: archive_size_bytes,
+        speed_mbps: avg_mbps,
+        eta_seconds: Some(0),
         message: format!(
-            "Backup saved ({:.2} MiB archive, {} file(s)).",
+            "Backup saved ({:.2} MiB archive, {} file(s)){}.",
             archive_size_bytes as f64 / (1024.0 * 1024.0),
-            files.len()
+            files.len(),
+            format_rate_suffix(avg_mbps, None)
         ),
     });
 
@@ -583,24 +697,24 @@ pub fn restore_drive_backup_root<F>(
 where
     F: FnMut(BackupProgress),
 {
-    on_progress(BackupProgress {
-        stage: "inspect".to_string(),
-        percent: 10.0,
-        message: "Inspecting and safety-checking backup archive entries…".to_string(),
-    });
+    on_progress(BackupProgress::basic(
+        "inspect",
+        10.0,
+        "Inspecting and safety-checking backup archive entries…".to_string(),
+    ));
     let (summary, manifest) = inspect_zip_backup(zip_path)?;
 
     if dry_run {
-        on_progress(BackupProgress {
-            stage: "complete".to_string(),
-            percent: 100.0,
-            message: format!(
+        on_progress(BackupProgress::basic(
+            "complete",
+            100.0,
+            format!(
                 "[DRY RUN] Would restore {} file(s) ({:.2} MiB) to `{}`.",
                 summary.file_count,
                 summary.total_bytes as f64 / (1024.0 * 1024.0),
                 dst_root.display()
             ),
-        });
+        ));
         return Ok(BackupRestoreReport {
             archive_path: summary.archive_path,
             target_root: dst_root.to_string_lossy().to_string(),
@@ -621,9 +735,14 @@ where
         PortableOsError::StorageReadError(format!("Target root is not writable: {e}"))
     })?;
 
+    let extract_started = std::time::Instant::now();
     on_progress(BackupProgress {
         stage: "extract".to_string(),
         percent: 35.0,
+        bytes_done: 0,
+        total_bytes: summary.total_bytes,
+        speed_mbps: None,
+        eta_seconds: None,
         message: format!(
             "Extracting {} file(s) to `{}`…",
             summary.file_count,
@@ -636,6 +755,11 @@ where
         "-C".to_string(),
         dst_root.to_string_lossy().to_string(),
     ])?;
+    let (extract_mbps, _) = calc_speed_eta(
+        summary.total_bytes,
+        summary.total_bytes,
+        extract_started.elapsed().as_secs_f64(),
+    );
     // Remove extracted manifest from target root so restored USB stays clean.
     let _ = fs::remove_file(dst_root.join(BACKUP_MANIFEST_NAME));
 
@@ -644,15 +768,31 @@ where
     if verify {
         if let Some(m) = manifest {
             let total = m.files.len().max(1);
+            let ver_started = std::time::Instant::now();
+            let mut ver_bytes = 0u64;
             for (idx, (rel, entry)) in m.files.iter().enumerate() {
                 if entry.sha256.is_empty() {
                     continue;
                 }
                 let full = dst_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let (speed_mbps, eta_seconds) = calc_speed_eta(
+                    ver_bytes,
+                    summary.total_bytes,
+                    ver_started.elapsed().as_secs_f64(),
+                );
                 on_progress(BackupProgress {
                     stage: "verify".to_string(),
                     percent: 70.0 + ((idx + 1) as f32 / total as f32) * 28.0,
-                    message: format!("Verifying ({}/{}) {rel}", idx + 1, m.files.len()),
+                    bytes_done: ver_bytes,
+                    total_bytes: summary.total_bytes,
+                    speed_mbps,
+                    eta_seconds,
+                    message: format!(
+                        "Verifying ({}/{}) {rel}{}",
+                        idx + 1,
+                        m.files.len(),
+                        format_rate_suffix(speed_mbps, eta_seconds)
+                    ),
                 });
                 match compute_sha256_hex(&full) {
                     Ok(actual) if actual.eq_ignore_ascii_case(&entry.sha256) => {
@@ -660,6 +800,7 @@ where
                     }
                     _ => mismatched_files.push(rel.clone()),
                 }
+                ver_bytes += entry.size;
             }
         }
     }
@@ -667,8 +808,16 @@ where
     on_progress(BackupProgress {
         stage: "complete".to_string(),
         percent: 100.0,
+        bytes_done: summary.total_bytes,
+        total_bytes: summary.total_bytes,
+        speed_mbps: extract_mbps,
+        eta_seconds: Some(0),
         message: if mismatched_files.is_empty() {
-            format!("Restore completed ({} file(s)).", summary.file_count)
+            format!(
+                "Restore completed ({} file(s)){}.",
+                summary.file_count,
+                format_rate_suffix(extract_mbps, None)
+            )
         } else {
             format!(
                 "Restore completed with {} checksum mismatch(es).",
@@ -736,25 +885,25 @@ where
         ));
     }
 
-    on_progress(BackupProgress {
-        stage: "scan".to_string(),
-        percent: 5.0,
-        message: format!("Scanning files on `{}`…", src_root.display()),
-    });
+    on_progress(BackupProgress::basic(
+        "scan",
+        5.0,
+        format!("Scanning files on `{}`…", src_root.display()),
+    ));
     let (total_bytes, files) = collect_backup_tree(src_root)?;
 
     if dry_run {
-        on_progress(BackupProgress {
-            stage: "complete".to_string(),
-            percent: 100.0,
-            message: format!(
+        on_progress(BackupProgress::basic(
+            "complete",
+            100.0,
+            format!(
                 "[DRY RUN] Would copy {} file(s) ({:.2} MiB) from `{}` → `{}`.",
                 files.len(),
                 total_bytes as f64 / (1024.0 * 1024.0),
                 src_root.display(),
                 dst_root.display()
             ),
-        });
+        ));
         return Ok(FastCloneReport {
             source_root: src_root.to_string_lossy().to_string(),
             target_root: dst_root.to_string_lossy().to_string(),
@@ -776,6 +925,10 @@ where
         PortableOsError::StorageReadError(format!("Target drive is not writable: {e}"))
     })?;
 
+    let clone_started = std::time::Instant::now();
+    let mut last_emit = clone_started
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or(clone_started);
     let mut copied_bytes = 0u64;
     let mut verified_files = 0usize;
     let mut mismatched_files = Vec::new();
@@ -797,13 +950,6 @@ where
                 .unwrap_or("file")
         ));
 
-        on_progress(BackupProgress {
-            stage: "clone".to_string(),
-            percent: 8.0
-                + ((idx + 1) as f32 / total_files as f32) * (if verify { 60.0 } else { 88.0 }),
-            message: format!("Copying ({}/{}) {rel}", idx + 1, files.len()),
-        });
-
         let copy_res = (|| -> Result<u64, std::io::Error> {
             use std::io::Write as _;
             let mut reader = File::open(&src_file)?;
@@ -817,6 +963,35 @@ where
                 }
                 writer.write_all(&buf[..n])?;
                 n_total += n as u64;
+                let now = std::time::Instant::now();
+                if now.duration_since(last_emit).as_millis() >= 200 {
+                    last_emit = now;
+                    let done_so_far = copied_bytes + n_total;
+                    let (speed_mbps, eta_seconds) = calc_speed_eta(
+                        done_so_far,
+                        total_bytes,
+                        now.duration_since(clone_started).as_secs_f64(),
+                    );
+                    let frac = if total_bytes > 0 {
+                        (done_so_far as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                    } else {
+                        (idx + 1) as f32 / total_files as f32
+                    };
+                    on_progress(BackupProgress {
+                        stage: "clone".to_string(),
+                        percent: 8.0 + frac * (if verify { 60.0 } else { 88.0 }),
+                        bytes_done: done_so_far,
+                        total_bytes,
+                        speed_mbps,
+                        eta_seconds,
+                        message: format!(
+                            "Copying ({}/{}) {rel}{}",
+                            idx + 1,
+                            files.len(),
+                            format_rate_suffix(speed_mbps, eta_seconds)
+                        ),
+                    });
+                }
             }
             writer.flush()?;
             let _ = writer.sync_all();
@@ -838,13 +1013,26 @@ where
     }
 
     if verify {
-        for (idx, (rel, _sz)) in files.iter().enumerate() {
+        let ver_started = std::time::Instant::now();
+        let mut ver_bytes = 0u64;
+        for (idx, (rel, sz)) in files.iter().enumerate() {
             let src_file = src_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             let dst_file = dst_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let (speed_mbps, eta_seconds) =
+                calc_speed_eta(ver_bytes, total_bytes, ver_started.elapsed().as_secs_f64());
             on_progress(BackupProgress {
                 stage: "verify".to_string(),
                 percent: 70.0 + ((idx + 1) as f32 / total_files as f32) * 28.0,
-                message: format!("Verifying ({}/{}) {rel}", idx + 1, files.len()),
+                bytes_done: ver_bytes,
+                total_bytes,
+                speed_mbps,
+                eta_seconds,
+                message: format!(
+                    "Verifying ({}/{}) {rel}{}",
+                    idx + 1,
+                    files.len(),
+                    format_rate_suffix(speed_mbps, eta_seconds)
+                ),
             });
             let src_hash = compute_sha256_hex(&src_file)?;
             let dst_hash = compute_sha256_hex(&dst_file)?;
@@ -853,15 +1041,22 @@ where
             } else {
                 mismatched_files.push(rel.clone());
             }
+            ver_bytes += *sz;
         }
     }
 
+    let (avg_mbps, _) = calc_speed_eta(
+        copied_bytes,
+        copied_bytes,
+        clone_started.elapsed().as_secs_f64(),
+    );
     let summary = if mismatched_files.is_empty() {
         format!(
-            "Cloned {} file(s) ({:.2} MiB) to `{}`{}.",
+            "Cloned {} file(s) ({:.2} MiB) to `{}`{}{}.",
             files.len(),
             copied_bytes as f64 / (1024.0 * 1024.0),
             dst_root.display(),
+            format_rate_suffix(avg_mbps, None),
             if verify {
                 format!(" — {verified_files} SHA-256 verified")
             } else {
@@ -879,6 +1074,10 @@ where
     on_progress(BackupProgress {
         stage: "complete".to_string(),
         percent: 100.0,
+        bytes_done: copied_bytes,
+        total_bytes: copied_bytes,
+        speed_mbps: avg_mbps,
+        eta_seconds: Some(0),
         message: summary.clone(),
     });
 

@@ -114,6 +114,8 @@ export function BackupRestoreView() {
   const [activityState, setActivityState] = useState<"IDLE" | "RUNNING" | "DONE" | "ERROR">("IDLE");
   const [activityText, setActivityText] = useState("Idle");
   const [activityPercent, setActivityPercent] = useState(0);
+  const [activitySpeed, setActivitySpeed] = useState<number | null>(null);
+  const [activityEta, setActivityEta] = useState<number | null>(null);
   const [activityLog, setActivityLog] = useState<string[]>([]);
 
   const pushLog = (line: string) => {
@@ -164,6 +166,12 @@ export function BackupRestoreView() {
       const p = ev.payload;
       setActivityPercent(Math.max(0, Math.min(100, p.percent)));
       setActivityText(p.message);
+      if (typeof p.speedMbps === "number" && p.speedMbps > 0) {
+        setActivitySpeed(p.speedMbps);
+      } else if (p.done || p.error) {
+        setActivitySpeed(null);
+      }
+      setActivityEta(typeof p.etaSeconds === "number" ? p.etaSeconds : null);
       if (p.error) {
         setActivityState("ERROR");
         pushLog(`[ERROR] ${p.message}`);
@@ -1085,6 +1093,8 @@ export function BackupRestoreView() {
         state={activityState}
         text={activityText}
         percent={activityPercent}
+        speedMbps={activitySpeed}
+        etaSeconds={activityEta}
         logLines={[...activityLog, ...recentAuditLines]}
         onDiagnostics={() => setActiveSection("recovery")}
       />

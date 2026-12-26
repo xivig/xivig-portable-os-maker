@@ -6,6 +6,8 @@ interface ActivityProgressBarProps {
   state: ActivityBarState;
   text: string;
   percent: number;
+  speedMbps?: number | null;
+  etaSeconds?: number | null;
   logLines: string[];
   onDiagnostics: () => void;
 }
@@ -20,6 +22,8 @@ export function ActivityProgressBar({
   state,
   text,
   percent,
+  speedMbps,
+  etaSeconds,
   logLines,
   onDiagnostics,
 }: ActivityProgressBarProps) {
@@ -88,11 +92,16 @@ export function ActivityProgressBar({
           <span className="small xv-text-secondary text-truncate">{text}</span>
           {state === "RUNNING" && (
             <span className="small font-monospace xv-text-secondary text-nowrap ms-auto me-1">
+              {typeof speedMbps === "number" && speedMbps > 0 ? `${speedMbps.toFixed(1)} MB/s · ` : ""}
+              {typeof etaSeconds === "number" && etaSeconds > 0 ? `ETA ${formatElapsed(etaSeconds)} · ` : ""}
               {clamped.toFixed(0)}% · {formatElapsed(elapsed)}
             </span>
           )}
           {state !== "RUNNING" && logLines.length > 0 && (
             <span className="small xv-text-secondary text-nowrap ms-auto me-1">
+              {typeof speedMbps === "number" && speedMbps > 0 && state === "DONE"
+                ? `avg ${speedMbps.toFixed(1)} MB/s · `
+                : ""}
               {expanded ? "▾ Hide log" : `▸ Log (${logLines.length})`}
             </span>
           )}

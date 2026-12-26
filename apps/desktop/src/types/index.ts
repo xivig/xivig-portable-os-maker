@@ -501,6 +501,10 @@ export interface MultibootProgressEvent {
   fileIndex: number;
   totalFiles: number;
   percent: number;
+  bytesDone?: number;
+  totalBytes?: number;
+  speedMbps?: number | null;
+  etaSeconds?: number | null;
   message: string;
   done: boolean;
   error: string | null;
@@ -556,6 +560,10 @@ export interface FastCloneReport {
 export interface BackupProgressEvent {
   stage: string;
   percent: number;
+  bytesDone?: number;
+  totalBytes?: number;
+  speedMbps?: number | null;
+  etaSeconds?: number | null;
   message: string;
   done: boolean;
   error: string | null;

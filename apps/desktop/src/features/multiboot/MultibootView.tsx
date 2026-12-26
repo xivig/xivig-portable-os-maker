@@ -134,6 +134,8 @@ export function MultibootView() {
   const [activityState, setActivityState] = useState<ActivityBarState>("IDLE");
   const [activityText, setActivityText] = useState("Idle");
   const [activityPercent, setActivityPercent] = useState(0);
+  const [activitySpeed, setActivitySpeed] = useState<number | null>(null);
+  const [activityEta, setActivityEta] = useState<number | null>(null);
   const [activityLog, setActivityLog] = useState<string[]>([]);
 
   const pushLog = (line: string) => {
@@ -169,6 +171,12 @@ export function MultibootView() {
       setProgress(p);
       setActivityPercent(Math.max(0, Math.min(100, p.percent)));
       setActivityText(p.message);
+      if (typeof p.speedMbps === "number" && p.speedMbps > 0) {
+        setActivitySpeed(p.speedMbps);
+      } else if (p.done || p.error) {
+        setActivitySpeed(null);
+      }
+      setActivityEta(typeof p.etaSeconds === "number" ? p.etaSeconds : null);
       if (p.error) {
         setActivityState("ERROR");
         pushLog(`[ERROR] ${p.message}`);
@@ -1281,6 +1289,8 @@ export function MultibootView() {
         state={activityState}
         text={activityText}
         percent={activityPercent}
+        speedMbps={activitySpeed}
+        etaSeconds={activityEta}
         logLines={activityLog}
         onDiagnostics={() => setActiveSection("recovery")}
       />

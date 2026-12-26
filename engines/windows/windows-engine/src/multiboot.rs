@@ -184,7 +184,21 @@ pub struct MultibootProgress {
     pub file_index: usize,
     pub total_files: usize,
     pub percent: f32,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub speed_mbps: Option<f32>,
+    pub eta_seconds: Option<u64>,
     pub message: String,
+}
+
+fn format_eta_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
 }
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -611,6 +625,10 @@ where
                 file_index: idx + 1,
                 total_files,
                 percent: ((idx + 1) as f32 / total_files as f32) * 100.0,
+                bytes_done: file_size,
+                total_bytes: file_size,
+                speed_mbps: None,
+                eta_seconds: Some(0),
                 message: format!("[DRY RUN] Would copy {file_name} → XIVIG\\{category}\\"),
             });
             outcomes.push(MultibootCopyOutcome {
@@ -643,7 +661,13 @@ where
             let mut writer = File::create(&stage)?;
             let mut buf = vec![0u8; 4 * 1024 * 1024];
             let mut written = 0u64;
-            let mut last_pct = -1i32;
+            let started = std::time::Instant::now();
+            let mut last_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or(started);
+            let mut ema_bps = 0.0_f64;
+            let mut prev_t = started;
+            let mut prev_b = 0u64;
 
             loop {
                 let n = reader.read(&mut buf)?;
@@ -652,20 +676,64 @@ where
                 }
                 writer.write_all(&buf[..n])?;
                 written += n as u64;
-                let pct = if file_size > 0 {
-                    ((written as f64 / file_size as f64) * 100.0).min(100.0) as i32
-                } else {
-                    100
-                };
-                if pct != last_pct {
-                    last_pct = pct;
+                let now = std::time::Instant::now();
+                let dt_sample = now.duration_since(prev_t).as_secs_f64();
+                if dt_sample >= 0.25 {
+                    let inst = (written - prev_b) as f64 / dt_sample;
+                    ema_bps = if ema_bps == 0.0 {
+                        inst
+                    } else {
+                        0.35 * inst + 0.65 * ema_bps
+                    };
+                    prev_t = now;
+                    prev_b = written;
+                }
+                let is_done = file_size > 0 && written >= file_size;
+                if is_done || now.duration_since(last_emit).as_millis() >= 200 {
+                    last_emit = now;
+                    let pct = if file_size > 0 {
+                        ((written as f64 / file_size as f64) * 100.0).min(100.0) as f32
+                    } else {
+                        100.0
+                    };
+                    let total_elapsed = now.duration_since(started).as_secs_f64();
+                    let rate_bps = if ema_bps > 0.0 {
+                        ema_bps
+                    } else if total_elapsed > 0.05 {
+                        written as f64 / total_elapsed
+                    } else {
+                        0.0
+                    };
+                    let speed_mbps = if rate_bps > 0.0 {
+                        Some((rate_bps / (1024.0 * 1024.0)) as f32)
+                    } else {
+                        None
+                    };
+                    let eta_seconds = if rate_bps > 0.0 && file_size > written {
+                        Some(((file_size - written) as f64 / rate_bps).ceil() as u64)
+                    } else if is_done {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    let rate_str = match (speed_mbps, eta_seconds) {
+                        (Some(s), Some(e)) if e > 0 => {
+                            format!(" · {s:.1} MB/s · ETA {}", format_eta_short(e))
+                        }
+                        (Some(s), _) => format!(" · {s:.1} MB/s"),
+                        _ => String::new(),
+                    };
                     on_progress(MultibootProgress {
                         file_name: file_name.clone(),
                         file_index: idx + 1,
                         total_files,
-                        percent: pct as f32,
+                        percent: pct,
+                        bytes_done: written,
+                        total_bytes: file_size,
+                        speed_mbps,
+                        eta_seconds,
                         message: format!(
-                            "Copying {file_name} ({:.1} / {:.1} MiB) → XIVIG\\{category}\\",
+                            "Copying {file_name} ({:.1} / {:.1} MiB){rate_str} → XIVIG\\{category}\\",
                             written as f64 / (1024.0 * 1024.0),
                             file_size as f64 / (1024.0 * 1024.0)
                         ),
