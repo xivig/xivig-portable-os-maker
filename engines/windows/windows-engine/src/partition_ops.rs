@@ -8,14 +8,22 @@
 //! - Requires explicit typed confirmation (`CLEAN DISK N` / `MODIFY DISK N`) and
 //!   identity revalidation before executing any real write.
 
-use crate::real_runner::{ActiveJobCancel, ProgressUpdate, RealWindowsCommandRunner};
+use crate::real_runner::{
+    validate_diskpart_script, ActiveJobCancel, ProgressUpdate, RealWindowsCommandRunner,
+};
 use portableos_errors::PortableOsError;
 use portableos_executor::PlannedCommand;
 use portableos_models::{DiskFingerprint, DiskInfo, PartitionStyle};
 use portableos_security::{enforce_pre_write_guard, DestructiveApprovalToken};
 use portableos_storage::StorageProvider;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::time::Duration;
 use windows_recovery::{WINRE_GPT_ATTRIBUTES_HEX, WINRE_GPT_TYPE_GUID};
+
+/// Windows DiskPart refuses to format FAT32 volumes larger than 32 GiB (32,768 MiB).
+const MAX_WINDOWS_DISKPART_FAT32_MIB: u64 = 32_768;
+const MIB: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -267,6 +275,18 @@ pub fn build_partition_operation_plan(
             }
 
             if effective_kind != PartitionCreateKind::Msr {
+                if *filesystem == Some(PartitionFs::Fat32) {
+                    let used_bytes: u64 = disk.partitions.iter().map(|p| p.size_bytes).sum();
+                    let est_mb = size_mb.unwrap_or_else(|| {
+                        disk.fingerprint.capacity_bytes.saturating_sub(used_bytes) / MIB
+                    });
+                    if est_mb > MAX_WINDOWS_DISKPART_FAT32_MIB {
+                        return Err(PortableOsError::InvalidInput(format!(
+                            "Windows DiskPart cannot format FAT32 partitions larger than 32 GiB (estimated {:.1} GiB). Choose exFAT or NTFS, or set a size <= 32768 MiB.",
+                            est_mb as f64 / 1024.0
+                        )));
+                    }
+                }
                 if let Some(fs) = filesystem {
                     let mut fmt_line = format!("format quick fs={}", fs.as_diskpart());
                     if let Some(lbl) = &safe_label {
@@ -309,6 +329,21 @@ pub fn build_partition_operation_plan(
             quick,
         } => {
             validate_partition_number(disk, *partition_number)?;
+            if *filesystem == PartitionFs::Fat32 {
+                if let Some(part) = disk
+                    .partitions
+                    .iter()
+                    .find(|p| p.index == Some(*partition_number))
+                {
+                    let size_mb = part.size_bytes / MIB;
+                    if size_mb > MAX_WINDOWS_DISKPART_FAT32_MIB {
+                        return Err(PortableOsError::InvalidInput(format!(
+                            "Windows DiskPart cannot format FAT32 partitions larger than 32 GiB (Partition {partition_number} is {:.1} GiB). Choose exFAT or NTFS.",
+                            size_mb as f64 / 1024.0
+                        )));
+                    }
+                }
+            }
             let safe_label = sanitize_label(label.as_deref())?;
             lines.push(format!("select partition {partition_number}"));
             let mut fmt_line = if *quick {
@@ -439,6 +474,48 @@ pub fn build_partition_operation_plan(
     })
 }
 
+/// Builds a follow-up DiskPart script that explicitly selects a newly created partition
+/// and replays its `format` / `assign` / `set id` / `gpt attributes` lines.
+/// Used when Windows VDS on removable USB media returns `There is no volume selected`
+/// immediately after `create partition primary`.
+fn build_format_followup_script(
+    original_script: &str,
+    disk_number: u32,
+    new_partition_number: u32,
+) -> Option<String> {
+    let mut tail_ops = Vec::new();
+    let mut seen_create = false;
+    for raw in original_script.replace("\r\n", "\n").lines() {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("create partition ") {
+            seen_create = true;
+            continue;
+        }
+        if !seen_create || lower.is_empty() || lower == "exit" || lower.starts_with("rem") {
+            continue;
+        }
+        if lower.starts_with("format ")
+            || lower.starts_with("assign letter=")
+            || lower.starts_with("set id=")
+            || lower.starts_with("gpt attributes=0x")
+        {
+            tail_ops.push(trimmed.to_string());
+        }
+    }
+    if tail_ops.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        format!("REM Xivig PortableOS Partition Utility Follow-up (Disk {disk_number})"),
+        format!("select disk {disk_number}"),
+        format!("select partition {new_partition_number}"),
+    ];
+    lines.extend(tail_ops);
+    lines.push("exit".to_string());
+    Some(lines.join("\r\n") + "\r\n")
+}
+
 /// Executes a dry-run or REAL partition operation with an externally verified approval token,
 /// identity revalidation, and cancellation.
 #[allow(clippy::too_many_arguments)]
@@ -510,8 +587,69 @@ where
         verified_token,
     )?;
 
+    let pre_part_indices: HashSet<u32> = storage
+        .inspect_disk(&plan.target_fingerprint.device_id)
+        .map(|d| d.partitions.iter().filter_map(|p| p.index).collect())
+        .unwrap_or_default();
+
     let mut runner = RealWindowsCommandRunner::new(&plan.plan_id, &plan.diskpart_script)?;
-    let output = runner.execute_streaming_cancellable(&plan.command, cancel, &mut on_progress)?;
+    let output = match runner.execute_streaming_cancellable(&plan.command, cancel, &mut on_progress)
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let err_text = err.to_string();
+            let is_no_vol = plan.plan_id.ends_with("-create-part")
+                && err_text
+                    .to_ascii_lowercase()
+                    .contains("there is no volume selected");
+            if !is_no_vol {
+                return Err(err);
+            }
+            on_progress(ProgressUpdate {
+                stage: "partition-utility".to_string(),
+                program: "diskpart.exe".to_string(),
+                stage_percent: Some(60.0),
+                message:
+                    "USB volume was not auto-selected by Windows VDS; waiting and selecting the newly created partition…"
+                        .to_string(),
+            });
+            std::thread::sleep(Duration::from_millis(1500));
+            let refreshed = storage.inspect_disk(&plan.target_fingerprint.device_id)?;
+            let new_part_num = refreshed
+                .partitions
+                .iter()
+                .filter_map(|p| p.index)
+                .find(|idx| !pre_part_indices.contains(idx))
+                .or_else(|| refreshed.partitions.iter().filter_map(|p| p.index).max());
+            let Some(part_num) = new_part_num else {
+                return Err(err);
+            };
+            let Some(followup) = build_format_followup_script(
+                &plan.diskpart_script,
+                plan.target_fingerprint.disk_number,
+                part_num,
+            ) else {
+                return Err(err);
+            };
+            validate_diskpart_script(&followup, Some(plan.target_fingerprint.disk_number))?;
+            let followup_cmd = PlannedCommand {
+                program: "diskpart.exe".to_string(),
+                args: vec![
+                    "/s".to_string(),
+                    format!("<temp>\\{}-fmt.txt", plan.plan_id),
+                ],
+                stage: "partition-utility".to_string(),
+                destructive: plan.destructive,
+            };
+            let mut followup_runner =
+                RealWindowsCommandRunner::new(&format!("{}-fmt", plan.plan_id), &followup)?;
+            followup_runner.execute_streaming_cancellable(
+                &followup_cmd,
+                cancel,
+                &mut on_progress,
+            )?
+        }
+    };
 
     Ok(PartitionOperationResult {
         plan_id: plan.plan_id.clone(),
@@ -712,5 +850,41 @@ mod tests {
         )
         .unwrap();
         assert!(rem.diskpart_script.contains("remove letter=W\r\n"));
+    }
+
+    #[test]
+    fn rejects_fat32_above_32gib_and_builds_usb_followup_script() {
+        let mut big_usb = sample_usb();
+        big_usb.fingerprint.capacity_bytes = 60 * 1024 * 1024 * 1024;
+        big_usb.partitions.clear();
+        let err = build_partition_operation_plan(
+            &big_usb,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Primary,
+                size_mb: None,
+                filesystem: Some(PartitionFs::Fat32),
+                label: Some("Data".to_string()),
+                drive_letter: Some('P'),
+            },
+        );
+        assert!(err.is_err());
+
+        let exfat = build_partition_operation_plan(
+            &big_usb,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Primary,
+                size_mb: None,
+                filesystem: Some(PartitionFs::Exfat),
+                label: Some("Data".to_string()),
+                drive_letter: Some('P'),
+            },
+        )
+        .unwrap();
+        let followup = build_format_followup_script(&exfat.diskpart_script, 6, 1).unwrap();
+        assert!(followup.contains("select disk 6\r\n"));
+        assert!(followup.contains("select partition 1\r\n"));
+        assert!(followup.contains("format quick fs=exfat label=Data\r\n"));
+        assert!(followup.contains("assign letter=P\r\n"));
+        assert!(validate_diskpart_script(&followup, Some(6)).is_ok());
     }
 }

@@ -11,6 +11,7 @@ workspace = true
 default = ["partition-utility-real"]
 partition-utility-real = []
 experimental-destructive-tools = ["partition-utility-real"]
+worker-native-confirm = []
 
 [[bin]]
 name = "portableos-worker"

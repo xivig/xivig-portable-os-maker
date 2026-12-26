@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 //! Narrowly scoped privileged worker for Xivig PortableOS (strict 1.0 security boundary).
 //!
 //! Security layers (zero `unsafe`):
@@ -35,6 +36,7 @@ use protocol::{
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(all(windows, feature = "worker-native-confirm"))]
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "experimental-destructive-tools")]
@@ -52,10 +54,10 @@ use windows_engine::{
     validate_windows_deploy_script_against_plan, ProgressUpdate, RealWindowsCommandRunner,
 };
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "worker-native-confirm"))]
 use std::os::windows::process::CommandExt;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "worker-native-confirm"))]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn now_unix_secs() -> u64 {
@@ -90,7 +92,7 @@ fn ensure_elevated() -> Result<(), PortableOsError> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "worker-native-confirm"))]
 fn confirm_elevated_destructive_op(title: &str, details: &str) -> Result<(), PortableOsError> {
     let t = title.replace('\'', "''");
     let d = details.replace('\'', "''");
@@ -120,7 +122,7 @@ if ($res -eq [System.Windows.Forms.DialogResult]::Yes) {{ exit 0 }} else {{ exit
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, feature = "worker-native-confirm")))]
 fn confirm_elevated_destructive_op(_title: &str, _details: &str) -> Result<(), PortableOsError> {
     Ok(())
 }

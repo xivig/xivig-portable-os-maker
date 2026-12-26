@@ -149,7 +149,7 @@ export function PartitionsView() {
   const [createKind, setCreateKind] = useState<PartitionCreateKind>("primary");
   const [createSizeMb, setCreateSizeMb] = useState<string>("100");
   const [useMaxSpace, setUseMaxSpace] = useState(false);
-  const [filesystem, setFilesystem] = useState<PartitionFs>("fat32");
+  const [filesystem, setFilesystem] = useState<PartitionFs>("exfat");
   const [label, setLabel] = useState("Data");
   const [driveLetter, setDriveLetter] = useState(() => suggestedFreeLetter);
   const [letterTouched, setLetterTouched] = useState(false);
@@ -663,9 +663,9 @@ export function PartitionsView() {
                       value={filesystem}
                       onChange={(e) => setFilesystem(e.target.value as PartitionFs)}
                     >
-                      <option value="fat32">FAT32</option>
-                      <option value="ntfs">NTFS</option>
                       <option value="exfat">exFAT</option>
+                      <option value="ntfs">NTFS</option>
+                      <option value="fat32">FAT32 (≤ 32 GiB)</option>
                     </select>
                   </div>
                   <div className="col-md-3">
@@ -722,8 +722,8 @@ export function PartitionsView() {
                   onChange={(e) => setFilesystem(e.target.value as PartitionFs)}
                 >
                   <option value="ntfs">NTFS</option>
-                  <option value="fat32">FAT32</option>
                   <option value="exfat">exFAT</option>
+                  <option value="fat32">FAT32 (≤ 32 GiB)</option>
                 </select>
               </div>
               <div className="col-md-4">
