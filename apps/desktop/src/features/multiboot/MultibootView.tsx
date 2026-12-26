@@ -810,12 +810,18 @@ export function MultibootView() {
                   ? { label: "Bootloader ready (VTOYEFI)", tone: "var(--xv-accent-bright)" }
                   : { label: "Not prepared", tone: "var(--xv-text-primary)" };
             return (
-              <div className={needsSetup ? "col-12 col-lg-4" : "col-12 col-lg-5"}>
+              <div className={needsSetup ? "col-12 col-lg-5" : "col-12 col-lg-6"}>
                 <div className="xv-drive-spec-card h-100 justify-content-between">
                   <div className="d-flex flex-column gap-2">
+                    <div className="d-flex align-items-center justify-content-between gap-2 pb-2 mb-1" style={{ borderBottom: "1px solid var(--xv-border-subtle)" }}>
+                      <span className="xv-section-label mb-0">Drive Summary</span>
+                      <span className={`xv-dt-pill ${hasBootloader ? "xv-dt-pill--safe" : "xv-dt-pill--danger"}`}>
+                        {hasBootloader ? "VTOYEFI Ready" : "Unprepared"}
+                      </span>
+                    </div>
                     <div className="xv-drive-spec-row">
                       <span className="xv-drive-spec-key">Model</span>
-                      <span className="xv-drive-spec-val">{selectedDriveInfo.model}</span>
+                      <span className="xv-drive-spec-val fw-semibold">{selectedDriveInfo.model}</span>
                     </div>
                     <div className="xv-drive-spec-row">
                       <span className="xv-drive-spec-key">Bus</span>
@@ -857,14 +863,34 @@ export function MultibootView() {
                       </span>
                     </div>
                   </div>
-                  <div className="xv-meter mt-3" style={{ height: 8 }}>
-                    <div
-                      className="xv-meter-fill"
-                      style={{
-                        width: `${usedPct}%`,
-                        background: "var(--xv-accent)",
-                      }}
-                    />
+
+                  <div className="mt-3 pt-2" style={{ borderTop: "1px solid var(--xv-border-subtle)" }}>
+                    <div className="d-flex justify-content-between align-items-center small mb-1">
+                      <span className="xv-text-secondary">Space used</span>
+                      <span className="font-monospace fw-semibold xv-text-primary">
+                        {usedPct.toFixed(1)}%
+                      </span>
+                    </div>
+                    <div className="xv-meter" style={{ height: 8 }}>
+                      <div
+                        className="xv-meter-fill"
+                        style={{
+                          width: `${usedPct}%`,
+                          background: "linear-gradient(90deg, var(--xv-accent), var(--xv-cyan))",
+                        }}
+                      />
+                    </div>
+                    <div className="d-flex flex-wrap gap-1 mt-3">
+                      <span className={`xv-dt-pill ${hasBootloader ? "xv-dt-pill--safe" : "xv-dt-pill--danger"}`}>
+                        Boot: {hasBootloader ? "OK" : "Missing"}
+                      </span>
+                      <span className={`xv-dt-pill ${status?.hasXivigDir ? "xv-dt-pill--safe" : "xv-dt-pill--idle"}`}>
+                        XIVIG: {status?.hasXivigDir ? "Ready" : "None"}
+                      </span>
+                      <span className={`xv-dt-pill ${status?.hasVentoyJson ? "xv-dt-pill--safe" : "xv-dt-pill--idle"}`}>
+                        Config: {status?.hasVentoyJson ? "OK" : "None"}
+                      </span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -872,7 +898,7 @@ export function MultibootView() {
           })()}
 
           {needsSetup && (
-            <div className={selectedDriveInfo ? "col-12 col-lg-8" : "col-12"}>
+            <div className={selectedDriveInfo ? "col-12 col-lg-7" : "col-12"}>
               <div className="xv-mb-onboard h-100">
                 <span className="xv-dt-pill xv-dt-pill--info mb-2">GET STARTED</span>
                 <h2 className="h5 fw-bold xv-text-primary mb-1">
