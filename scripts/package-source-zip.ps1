@@ -1,7 +1,7 @@
 # Creates a clean source-only archive excluding node_modules, target, dist, and .git.
 # Works whether or not a Git commit (HEAD) exists yet.
 param(
-    [string]$OutFile = "xivig-portableos-source-clean.zip"
+    [string]$OutFile = "xivig-os-studio-source-clean.zip"
 )
 
 $ErrorActionPreference = "Stop"

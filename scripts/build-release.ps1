@@ -3,7 +3,7 @@
 # 0. Validate production signing inputs & clean stale bundle/installer outputs
 # 1. Build `portableos-worker.exe` -> sign ONCE & verify
 # 2. Build `xivig-portableos-desktop.exe` (`tauri build --no-bundle`) -> sign ONCE & verify
-# 3. Copy signed desktop exe to `Xivig-OS-Studio-1.1.0.exe` -> record exact final SHA-256 hashes
+# 3. Copy signed desktop exe to `Xivig-OS-Studio-<version>.exe` -> record exact final SHA-256 hashes
 # 4. Package with `tauri bundle --bundles nsis,msi --no-binary-patching --no-sign`
 # 5. Extract MSI (via msiexec /a) AND NSIS (via 7z.exe, mandatory in production)
 # 6. Assert BOTH worker & desktop hashes match final signed outputs byte-for-byte + verify signatures
@@ -11,12 +11,32 @@
 param(
     [switch]$AllowUnsignedDevBuild,
     [switch]$AllowDirtyWorkingTree,
+    [switch]$IncludeExperimentalClone,
     [string]$CertThumbprint = "",
     [switch]$UseCertStore,
     [string]$SignCertPfx = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+# Derive product name and version dynamically from tauri.conf.json (single source of truth).
+$tauriConfPath = "apps\desktop\src-tauri\tauri.conf.json"
+if (-not (Test-Path -LiteralPath $tauriConfPath)) {
+    throw "RELEASE BLOCKED: Missing $tauriConfPath"
+}
+$tauriConf = Get-Content -LiteralPath $tauriConfPath -Raw | ConvertFrom-Json
+$productName = [string]$tauriConf.productName
+$appVersion = [string]$tauriConf.version
+if ([string]::IsNullOrWhiteSpace($productName) -or [string]::IsNullOrWhiteSpace($appVersion)) {
+    throw "RELEASE BLOCKED: productName/version missing in $tauriConfPath"
+}
+$portableExeName = ($productName -replace '\s+', '-') + "-$appVersion.exe"
+$portableExe = "target\release\$portableExeName"
+$desktopExe = "target\release\xivig-portableos-desktop.exe"
+$workerExe = "target\release\portableos-worker.exe"
+$nsisInstaller = "target\release\bundle\nsis\${productName}_${appVersion}_x64-setup.exe"
+$msiInstaller = "target\release\bundle\msi\${productName}_${appVersion}_x64_en-US.msi"
+Write-Output "[0/7] Release target: $productName v$appVersion ($($tauriConf.identifier))"
 
 # Production mode requires publisher pin AND either Windows Cert Store/HSM or an existing PFX file.
 # PFX password (if needed) is read from `$env:XIVIG_SIGN_PFX_PASSWORD` — never as a script parameter.
@@ -117,19 +137,25 @@ if ($useSignedWorker -and -not $gitWorkingTreeClean -and -not $AllowDirtyWorking
 $windowsSdkVersion = if ($signtool -and ($signtool -match 'Windows Kits\\10\\bin\\(\d+\.\d+\.\d+\.\d+)\\')) { $matches[1] } else { "unknown" }
 $signtoolVersion = if ($signtool -and (Test-Path $signtool)) { [string](Get-Item -LiteralPath $signtool).VersionInfo.FileVersion } else { "unknown" }
 $osVersion = [System.Environment]::OSVersion.VersionString
-$buildFeatures = if ($useSignedWorker) { "require-signed-worker" } else { "default" }
+$workerFeatures = if ($IncludeExperimentalClone) { @("experimental-destructive-tools") } else { @() }
+$desktopFeatures = @()
+if ($useSignedWorker) { $desktopFeatures += "require-signed-worker" }
+if ($IncludeExperimentalClone) { $desktopFeatures += "experimental-destructive-tools" }
+$buildFeatures = if ($desktopFeatures.Count -gt 0) { $desktopFeatures -join "," } else { "default" }
 
 # Clean stale installer/manifest outputs so a previous build can never be silently reused.
 foreach ($stale in @(
     "target\release\bundle",
     "target\release\wix",
     "target\release\nsis",
-    "target\release\Xivig-OS-Studio-1.1.0.exe"
+    $portableExe
 )) {
     if (Test-Path $stale) {
         Remove-Item -Recurse -Force $stale
     }
 }
+Get-ChildItem -Path "target\release" -Filter "Xivig-PortableOS-*.exe" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem -Path "target\release" -Filter "Xivig-OS-Studio-*.exe" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 $env:XIVIG_WORKER_CERT_THUMBPRINT = $CertThumbprint
 
@@ -167,25 +193,26 @@ function Invoke-CodeSign {
     Assert-ValidSignature -TargetPath $TargetPath
 }
 
-Write-Output "[1/7] Building & signing portableos-worker.exe ONCE..."
-cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && cargo build --release -p portableos-worker --offline"
+Write-Output "[1/7] Building & signing portableos-worker.exe ONCE (features: $(if ($workerFeatures.Count -gt 0) { $workerFeatures -join ',' } else { 'default' }))..."
+$workerCargoArgs = "cargo build --release -p portableos-worker --offline"
+if ($workerFeatures.Count -gt 0) {
+    $workerCargoArgs += " --features " + ($workerFeatures -join ",")
+}
+cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && $workerCargoArgs"
 if ($LASTEXITCODE -ne 0) { throw "portableos-worker release build failed" }
-$workerExe = "target\release\portableos-worker.exe"
 if (-not (Test-Path $workerExe)) { throw "RELEASE BLOCKED: Missing $workerExe after build" }
 Invoke-CodeSign -TargetPath $workerExe
 $expectedWorkerHash = (Get-FileHash -LiteralPath $workerExe -Algorithm SHA256).Hash.ToLowerInvariant()
 
-Write-Output "[2/7] Building desktop executable (--no-bundle) & signing ONCE..."
+Write-Output "[2/7] Building desktop executable (--no-bundle) & signing ONCE (features: $buildFeatures)..."
 $buildArgs = @("tauri", "build", "--no-bundle")
-if ($useSignedWorker) {
-    $buildArgs += @("--features", "require-signed-worker")
+if ($desktopFeatures.Count -gt 0) {
+    $buildArgs += @("--features", ($desktopFeatures -join ","))
 }
 $buildCmd = "pnpm --filter @xivig/desktop " + ($buildArgs -join " ")
 cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && $buildCmd"
 if ($LASTEXITCODE -ne 0) { throw "Tauri desktop build failed" }
 
-$desktopExe = "target\release\xivig-portableos-desktop.exe"
-$portableExe = "target\release\Xivig-OS-Studio-1.1.0.exe"
 if (-not (Test-Path $desktopExe)) { throw "RELEASE BLOCKED: Missing $desktopExe after build" }
 Invoke-CodeSign -TargetPath $desktopExe
 Copy-Item $desktopExe $portableExe -Force
@@ -194,15 +221,13 @@ $expectedDesktopHash = (Get-FileHash -LiteralPath $desktopExe -Algorithm SHA256)
 
 Write-Output "[3/7] Bundling pre-signed binaries (--no-binary-patching --no-sign preserves exact hashes)..."
 $bundleArgs = @("tauri", "bundle", "--bundles", "nsis,msi", "--no-binary-patching", "--no-sign")
-if ($useSignedWorker) {
-    $bundleArgs += @("--features", "require-signed-worker")
+if ($desktopFeatures.Count -gt 0) {
+    $bundleArgs += @("--features", ($desktopFeatures -join ","))
 }
 $bundleCmd = "pnpm --filter @xivig/desktop " + ($bundleArgs -join " ")
 cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && $bundleCmd"
 if ($LASTEXITCODE -ne 0) { throw "Tauri bundle step failed" }
 
-$nsisInstaller = "target\release\bundle\nsis\Xivig OS Studio_1.1.0_x64-setup.exe"
-$msiInstaller = "target\release\bundle\msi\Xivig OS Studio_1.1.0_x64_en-US.msi"
 foreach ($artifact in @($nsisInstaller, $msiInstaller)) {
     if (-not (Test-Path $artifact)) {
         throw "RELEASE BLOCKED: Required installer was not freshly produced: $artifact"
@@ -324,7 +349,9 @@ $certNotAfterUtc = if ($workerSig.SignerCertificate) { $workerSig.SignerCertific
 $signingTimestamped = ($null -ne $workerSig.TimeStamperCertificate)
 
 $manifest = [ordered]@{
-    version                  = "1.1.0"
+    productName              = $productName
+    identifier               = [string]$tauriConf.identifier
+    version                  = $appVersion
     signingContract          = "single-sign-no-binary-patching"
     builtAtUtc               = (Get-Date).ToUniversalTime().ToString("o")
     mode                     = if ($useSignedWorker) { "signed-production" } else { "unsigned-dev" }
