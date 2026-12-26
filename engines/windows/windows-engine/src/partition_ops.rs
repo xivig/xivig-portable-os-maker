@@ -569,6 +569,142 @@ fn build_format_followup_script(
 
 /// Finding 14 (P1): Compares the refreshed live partition table against the expected outcome
 /// of a `PartitionAction` instead of trusting a DiskPart exit code alone.
+/// Tolerance allowed for cluster/cylinder alignment when verifying shrink sizes (64 MiB).
+const RESIZE_ALIGNMENT_TOLERANCE_BYTES: u64 = 64 * MIB;
+
+/// Verifies a refreshed post-operation disk against the FULL pre-operation partition inventory
+/// and the approved `PartitionAction` (P0 Finding 3).
+pub fn verify_partition_operation_against_pre(
+    pre_disk: &DiskInfo,
+    post_disk: &DiskInfo,
+    action: &PartitionAction,
+) -> (bool, String) {
+    match action {
+        PartitionAction::CreatePartition { drive_letter, .. } => {
+            let pre_indices: HashSet<u32> =
+                pre_disk.partitions.iter().filter_map(|p| p.index).collect();
+            let new_parts: Vec<_> = post_disk
+                .partitions
+                .iter()
+                .filter(|p| p.index.is_some_and(|i| !pre_indices.contains(&i)))
+                .collect();
+            let count_ok =
+                post_disk.partitions.len() > pre_disk.partitions.len() && !new_parts.is_empty();
+            let letter_ok = match drive_letter {
+                Some(ch) => new_parts.iter().any(|p| {
+                    p.drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                        .map(|c| c.to_ascii_uppercase())
+                        == Some(ch.to_ascii_uppercase())
+                }),
+                None => true,
+            };
+            (
+                count_ok && letter_ok,
+                format!(
+                    "Post-op partitions: {} (was {}), new partition count={}, requested letter on NEW partition={letter_ok}.",
+                    post_disk.partitions.len(),
+                    pre_disk.partitions.len(),
+                    new_parts.len()
+                ),
+            )
+        }
+        PartitionAction::RemoveDriveLetter {
+            partition_number,
+            drive_letter,
+        } => {
+            let ch = drive_letter.to_ascii_uppercase();
+            match post_disk
+                .partitions
+                .iter()
+                .find(|p| p.index == Some(*partition_number))
+            {
+                Some(p) => {
+                    let still_has = p
+                        .drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                        .map(|c| c.to_ascii_uppercase())
+                        == Some(ch);
+                    (
+                        !still_has,
+                        format!(
+                            "Post-op Partition {partition_number} still exists; drive letter {ch}: removed={}.",
+                            !still_has
+                        ),
+                    )
+                }
+                None => (
+                    false,
+                    format!(
+                        "Post-op mismatch: Partition {partition_number} disappeared during RemoveDriveLetter {ch}:."
+                    ),
+                ),
+            }
+        }
+        PartitionAction::ResizePartition {
+            partition_number,
+            shrink_mb,
+            extend,
+        } => {
+            let Some(pre_p) = pre_disk
+                .partitions
+                .iter()
+                .find(|p| p.index == Some(*partition_number))
+            else {
+                return (
+                    false,
+                    format!("Pre-op Partition {partition_number} not found in snapshot."),
+                );
+            };
+            let Some(post_p) = post_disk
+                .partitions
+                .iter()
+                .find(|p| p.index == Some(*partition_number))
+            else {
+                return (
+                    false,
+                    format!("Post-op mismatch: Partition {partition_number} missing after resize."),
+                );
+            };
+            if let Some(mb) = shrink_mb {
+                let shrink_bytes = mb.saturating_mul(MIB);
+                let expected = pre_p.size_bytes.saturating_sub(shrink_bytes);
+                let diff = post_p.size_bytes.abs_diff(expected);
+                let shrank = post_p.size_bytes < pre_p.size_bytes;
+                let within_tol = diff <= RESIZE_ALIGNMENT_TOLERANCE_BYTES;
+                (
+                    shrank && within_tol,
+                    format!(
+                        "Post-op Partition {partition_number} shrink: before={} MiB, after={} MiB, expected={} MiB (delta={} MiB, tol=64 MiB).",
+                        pre_p.size_bytes / MIB,
+                        post_p.size_bytes / MIB,
+                        expected / MIB,
+                        diff / MIB
+                    ),
+                )
+            } else if *extend {
+                let grew = post_p.size_bytes > pre_p.size_bytes;
+                (
+                    grew,
+                    format!(
+                        "Post-op Partition {partition_number} extend: before={} MiB, after={} MiB (grew={grew}).",
+                        pre_p.size_bytes / MIB,
+                        post_p.size_bytes / MIB
+                    ),
+                )
+            } else {
+                (
+                    false,
+                    "Resize action specified neither shrink_mb nor extend.".to_string(),
+                )
+            }
+        }
+        _ => verify_partition_operation_result(post_disk, action, pre_disk.partitions.len()),
+    }
+}
+
 pub fn verify_partition_operation_result(
     disk: &DiskInfo,
     action: &PartitionAction,
@@ -1282,5 +1418,85 @@ mod tests {
             2,
         );
         assert!(ok_del_right);
+
+        // P0 Finding 3: ResizePartition MUST reject unchanged size / wrong direction!
+        let mut pre = disk.clone();
+        pre.partitions[0].size_bytes = 10_240 * MIB;
+        let mut unchanged = pre.clone();
+        let (ok_shrink_noop, _) = verify_partition_operation_against_pre(
+            &pre,
+            &unchanged,
+            &PartitionAction::ResizePartition {
+                partition_number: 1,
+                shrink_mb: Some(2048),
+                extend: false,
+            },
+        );
+        assert!(!ok_shrink_noop);
+        unchanged.partitions[0].size_bytes = 8_192 * MIB;
+        let (ok_shrink_ok, _) = verify_partition_operation_against_pre(
+            &pre,
+            &unchanged,
+            &PartitionAction::ResizePartition {
+                partition_number: 1,
+                shrink_mb: Some(2048),
+                extend: false,
+            },
+        );
+        assert!(ok_shrink_ok);
+        let (ok_extend_noop, _) = verify_partition_operation_against_pre(
+            &pre,
+            &pre,
+            &PartitionAction::ResizePartition {
+                partition_number: 1,
+                shrink_mb: None,
+                extend: true,
+            },
+        );
+        assert!(!ok_extend_noop);
+
+        // RemoveDriveLetter MUST fail if partition vanished!
+        let mut empty = pre.clone();
+        empty.partitions.clear();
+        let (ok_rm_missing, _) = verify_partition_operation_against_pre(
+            &pre,
+            &empty,
+            &PartitionAction::RemoveDriveLetter {
+                partition_number: 1,
+                drive_letter: 'F',
+            },
+        );
+        assert!(!ok_rm_missing);
+
+        // CreatePartition MUST require the requested letter on a NEW partition index!
+        let mut post_wrong_letter = pre.clone();
+        post_wrong_letter
+            .partitions
+            .push(portableos_models::PartitionInfo {
+                id: "p2".to_string(),
+                index: Some(2),
+                label: "NEW".to_string(),
+                filesystem: portableos_models::FilesystemType::Ntfs,
+                role: portableos_models::PartitionRole::Data,
+                offset_bytes: 11_000 * MIB,
+                size_bytes: 1024 * MIB,
+                used_bytes: 0,
+                drive_letter: Some("G:".to_string()),
+                partition_guid: None,
+                is_boot: false,
+                is_system: false,
+            });
+        let (ok_create_wrong, _) = verify_partition_operation_against_pre(
+            &pre,
+            &post_wrong_letter,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Primary,
+                size_mb: Some(1024),
+                filesystem: Some(PartitionFs::Ntfs),
+                label: None,
+                drive_letter: Some('F'),
+            },
+        );
+        assert!(!ok_create_wrong);
     }
 }

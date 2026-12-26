@@ -20,8 +20,9 @@ use portableos_models::{
 };
 use portableos_planner::build_deployment_plan;
 use portableos_recovery::{
-    diagnose_interruption, load_latest_checkpoints, record_checkpoint, DeploymentCheckpoint,
-    DeploymentStage, RecoveryDiagnosis,
+    diagnose_interruption, load_latest_checkpoints, record_checkpoint, record_operation_checkpoint,
+    DeploymentCheckpoint, DeploymentStage, OperationCheckpoint, OperationCheckpointKind,
+    RecoveryDiagnosis,
 };
 use portableos_security::{canonical_deployment_plan_json, ApprovalStore, IssuedApproval};
 use portableos_storage::StorageProvider;
@@ -111,30 +112,38 @@ fn save_local_image_to_catalog(meta: &ImageMetadata) {
     }
 }
 
-/// P1 Finding 11: Mandatory pre-write checkpoint persistence that fails closed if durable
-/// recovery state cannot be recorded before a destructive operation starts.
-fn persist_checkpoint_required(
-    job_id: &str,
-    plan_id: &str,
-    fp: &DiskFingerprint,
-    stage: DeploymentStage,
+fn operation_checkpoints_log_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("XivigOSStudio").join("operation-checkpoints.jsonl")
+}
+
+/// P1 Findings 5 & 8: Typed, operation-specific mandatory checkpoint persistence that fails
+/// closed if durable recovery state cannot be flushed before a destructive operation starts.
+fn persist_operation_checkpoint_required(
+    operation_id: &str,
+    operation_type: &str,
+    source_fp: Option<DiskFingerprint>,
+    target_fp: &DiskFingerprint,
+    stage: OperationCheckpointKind,
+    recovery_hint: &str,
     error_summary: Option<String>,
 ) -> Result<(), PortableOsError> {
-    let cp = DeploymentCheckpoint {
-        job_id: job_id.to_string(),
-        plan_id: plan_id.to_string(),
-        target_fingerprint: fp.clone(),
-        last_stage: stage,
-        disk_may_be_modified: !matches!(
-            stage,
-            DeploymentStage::IdentityRevalidated | DeploymentStage::VerifiedComplete
-        ),
+    let cp = OperationCheckpoint {
+        operation_id: operation_id.to_string(),
+        operation_type: operation_type.to_string(),
+        source_fingerprint: source_fp,
+        target_fingerprint: target_fp.clone(),
+        stage,
+        disk_may_be_modified: stage.disk_may_be_modified(),
         error_summary,
+        recovery_hint: recovery_hint.to_string(),
         timestamp_utc: sample_timestamp_utc(),
     };
-    record_checkpoint(&checkpoints_log_path(), &cp).map_err(|err| {
+    record_operation_checkpoint(&operation_checkpoints_log_path(), &cp).map_err(|err| {
         PortableOsError::SafetyViolation(format!(
-            "Refusing to begin destructive operation `{job_id}`: mandatory recovery checkpoint failed ({err})"
+            "Refusing to begin `{operation_type}` (`{operation_id}`): mandatory operation checkpoint failed ({err})"
         ))
     })
 }
@@ -1858,11 +1867,13 @@ pub async fn prepare_multiboot_drive(
         );
 
         let vtoy_job_id = format!("vtoy-{}", sample_timestamp_utc().replace(':', "-"));
-        persist_checkpoint_required(
+        persist_operation_checkpoint_required(
             &vtoy_job_id,
-            &v_req.plan_id(),
+            "ventoy-install",
+            None,
             &disk.fingerprint,
-            DeploymentStage::IdentityRevalidated,
+            OperationCheckpointKind::VentoyStaged,
+            "Safe to retry before Ventoy bootloader writing begins.",
             None,
         )?;
         let report_json = run_elevated_worker_cancellable(

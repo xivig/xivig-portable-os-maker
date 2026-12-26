@@ -589,47 +589,63 @@ fn run_request(
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                // P0 Finding 3: Stage Ventoy2Disk.exe + sibling assets into an Admin/SYSTEM-only
-                // directory, re-hash the staged copy to defeat TOCTOU file replacement, and run
-                // THAT protected copy instead of the original user-accessible path!
+                // P0 Findings 3 & 4: Stage ONLY the allowlisted official Ventoy 1.1.19 runtime
+                // package files into an Admin/SYSTEM-only directory, fail closed on ANY missing
+                // file, symlink/reparse point, or copy error, and SHA-256 verify EVERY staged
+                // file before launching `stage_exe`!
                 let stage_dir =
                     std::env::temp_dir().join(format!("xivig-ventoy-stage-{request_id}"));
                 let _ = std::fs::remove_dir_all(&stage_dir);
                 portableos_security::ensure_admin_only_dir(&stage_dir)?;
-                let stage_exe = stage_dir.join("Ventoy2Disk.exe");
-                std::fs::copy(&ventoy_exe, &stage_exe).map_err(|e| {
+                let src_dir = ventoy_exe.parent().ok_or_else(|| {
                     let _ = std::fs::remove_dir_all(&stage_dir);
-                    PortableOsError::SafetyViolation(format!(
-                        "Failed staging Ventoy2Disk.exe into protected worker directory: {e}"
-                    ))
+                    PortableOsError::SafetyViolation(
+                        "Cannot determine Ventoy package directory.".to_string(),
+                    )
                 })?;
-                if let Some(src_dir) = ventoy_exe.parent() {
-                    for sub in ["ventoy", "altexe"] {
-                        let asset_dir = src_dir.join(sub);
-                        if asset_dir.is_dir() {
-                            let dst_sub = stage_dir.join(sub);
-                            let _ = std::fs::create_dir_all(&dst_sub);
-                            if let Ok(entries) = std::fs::read_dir(&asset_dir) {
-                                for entry in entries.flatten() {
-                                    let p = entry.path();
-                                    if p.is_file() {
-                                        if let Some(name) = p.file_name() {
-                                            let _ = std::fs::copy(&p, dst_sub.join(name));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let staged_sha =
-                    portableos_core::sha256_file_hex(&stage_exe).inspect_err(|_| {
+                for (rel, _) in windows_engine::PINNED_VENTOY_1_1_19_MANIFEST {
+                    let src_path =
+                        portableos_security::validate_contained_destination(src_dir, rel)
+                            .inspect_err(|_| {
+                                let _ = std::fs::remove_dir_all(&stage_dir);
+                            })?;
+                    let meta = std::fs::symlink_metadata(&src_path).map_err(|e| {
                         let _ = std::fs::remove_dir_all(&stage_dir);
+                        PortableOsError::SafetyViolation(format!(
+                            "Missing required Ventoy 1.1.19 file `{rel}`: {e}"
+                        ))
                     })?;
-                if let Err(e) = verify_ventoy_exe_pin(&staged_sha, None) {
+                    if portableos_security::is_reparse_or_symlink(&meta) || !meta.is_file() {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        return Err(PortableOsError::SafetyViolation(format!(
+                            "Refusing non-regular/reparse Ventoy asset `{rel}`."
+                        )));
+                    }
+                    let dst_path =
+                        portableos_security::validate_contained_destination(&stage_dir, rel)
+                            .inspect_err(|_| {
+                                let _ = std::fs::remove_dir_all(&stage_dir);
+                            })?;
+                    if let Some(parent) = dst_path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            let _ = std::fs::remove_dir_all(&stage_dir);
+                            PortableOsError::SafetyViolation(format!(
+                                "Failed creating staged Ventoy subdir for `{rel}`: {e}"
+                            ))
+                        })?;
+                    }
+                    std::fs::copy(&src_path, &dst_path).map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        PortableOsError::SafetyViolation(format!(
+                            "Failed staging Ventoy asset `{rel}`: {e}"
+                        ))
+                    })?;
+                }
+                if let Err(e) = windows_engine::verify_ventoy_package_manifest(&stage_dir) {
                     let _ = std::fs::remove_dir_all(&stage_dir);
                     return Err(e);
                 }
+                let stage_exe = stage_dir.join("Ventoy2Disk.exe");
                 let mut cmd = std::process::Command::new(&stage_exe);
                 cmd.current_dir(&stage_dir);
                 let out = cmd
@@ -772,6 +788,21 @@ fn run_request(
             let env = detect_winpe_environment();
             let descriptor =
                 build_os_migration_descriptor(&source, &target, &plan.source_os_drive, env)?;
+            // P1 Finding 6: Enforce explicit external-target caveat & live-OS acknowledgements!
+            if descriptor.requires_external_caveat_ack
+                && !req.approval_token.external_caveat_acknowledged
+            {
+                return Err(PortableOsError::SafetyViolation(
+                    "External target OS migration requires explicit external-caveat acknowledgement (not Windows To Go)."
+                        .to_string(),
+                ));
+            }
+            if descriptor.requires_live_os_ack && !req.approval_token.confirmed_destructive {
+                return Err(PortableOsError::SafetyViolation(
+                    "Live-host OS migration requires explicit acknowledgement of best-effort consistency limits (use WinPE for offline consistency)."
+                        .to_string(),
+                ));
+            }
             let canonical = serde_json::to_string(&(&plan, &descriptor))
                 .map_err(|e| PortableOsError::ParseError(format!("canonical clone json: {e}")))?;
             let actual_digest = compute_canonical_plan_digest(
@@ -931,7 +962,6 @@ fn run_request(
             );
             confirm_elevated_destructive_op("Confirm Real Partition Operation", &details)?;
 
-            let pre_part_count = disk.partitions.len();
             let mut report = execute_partition_operation_streaming(
                 &storage,
                 &plan,
@@ -943,10 +973,8 @@ fn run_request(
             )?;
             match storage.revalidate_identity(&disk.fingerprint) {
                 Ok(post_disk) => {
-                    let (ok, note) = windows_engine::verify_partition_operation_result(
-                        &post_disk,
-                        &action,
-                        pre_part_count,
+                    let (ok, note) = windows_engine::verify_partition_operation_against_pre(
+                        &disk, &post_disk, &action,
                     );
                     report.verified = ok;
                     report.verification_note = note;

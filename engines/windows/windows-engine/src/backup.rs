@@ -980,6 +980,75 @@ pub fn preview_restore_conflicts(
     })
 }
 
+/// Record written ahead-of-time (WAL) into `.xivig-restore-tx-*/journal.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreJournalRecord {
+    pub seq: u64,
+    pub rel_path: String,
+    pub had_existing: bool,
+    pub state: String,
+    pub detail: Option<String>,
+}
+
+/// Scans `dst_root` for incomplete `.xivig-restore-tx-*` directories left by a crash/interruption.
+pub fn scan_incomplete_restore_transactions(
+    dst_root: &Path,
+) -> Result<Vec<PathBuf>, PortableOsError> {
+    if !dst_root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    let entries = fs::read_dir(dst_root).map_err(|e| {
+        PortableOsError::StorageReadError(format!(
+            "Failed scanning `{}` for incomplete restore transactions: {e}",
+            dst_root.display()
+        ))
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed reading directory entry in `{}`: {e}",
+                dst_root.display()
+            ))
+        })?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(".xivig-restore-tx-") && entry.path().is_dir() {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn append_wal_record(
+    journal_path: &Path,
+    rec: &RestoreJournalRecord,
+) -> Result<(), PortableOsError> {
+    use std::io::Write as _;
+    let mut line = serde_json::to_string(rec)
+        .map_err(|e| PortableOsError::ParseError(format!("serialize WAL record: {e}")))?;
+    line.push('\n');
+    let mut jf = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal_path)
+        .map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed opening restore WAL `{}`: {e}",
+                journal_path.display()
+            ))
+        })?;
+    jf.write_all(line.as_bytes())
+        .and_then(|_| jf.sync_all())
+        .map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed flushing restore WAL `{}`: {e}",
+                journal_path.display()
+            ))
+        })
+}
+
 /// Safely restores a `.zip` backup archive into `dst_root` after validating every entry
 /// against path traversal / reserved names and optionally verifying every SHA-256 hash.
 pub fn restore_drive_backup_root<F>(
@@ -1151,15 +1220,19 @@ where
         RestoreVerificationStatus::NotRequested
     };
 
-    // P0 Finding 2: Transactional rollback-journaled commit!
-    // Never delete existing destination files before replacement succeeds: preserve them in
-    // `.xivig-restore-tx-<nanos>/backup`, record each move in a flushed `journal.json`, and
-    // roll back automatically if any commit step fails.
+    // P0 Findings 1 & 2: Write-ahead journaled transactional commit with strict rollback tracking!
+    // Exact order per file:
+    //   1. Append+fsync `intent` record to journal.jsonl
+    //   2. Move original -> backup/ (if had_existing)
+    //   3. Append+fsync `preserved` record
+    //   4. Move staged replacement -> dst
+    //   5. Append+fsync `committed` record
+    // Only remove tx_dir AFTER final `tx-complete` record is fsynced!
     on_progress(BackupProgress::basic(
         "commit",
         93.0,
         format!(
-            "Committing {} verified file(s) transactionally to `{}`…",
+            "Committing {} verified file(s) with write-ahead journal to `{}`…",
             summary.file_count,
             dst_root.display()
         ),
@@ -1172,8 +1245,10 @@ where
             .unwrap_or(0)
     ));
     let tx_backup_dir = tx_dir.join("backup");
-    let journal_path = tx_dir.join("journal.json");
-    let mut committed_entries: Vec<(String, bool)> = Vec::new();
+    let journal_path = tx_dir.join("journal.jsonl");
+    let mut journal_seq: u64 = 0;
+    // (rel, had_existing, preserved, replacement_committed)
+    let mut tx_entries: Vec<(String, bool, bool, bool)> = Vec::new();
     let commit_res = (|| -> Result<(), PortableOsError> {
         fs::create_dir_all(&tx_backup_dir).map_err(|e| {
             PortableOsError::StorageReadError(format!(
@@ -1186,6 +1261,23 @@ where
             let src = validate_contained_destination(&stage_dir, &rel)?;
             let dst = validate_contained_destination(dst_root, &rel)?;
             let had_existing = dst.exists();
+
+            // 1. WAL intent BEFORE touching dst!
+            journal_seq += 1;
+            append_wal_record(
+                &journal_path,
+                &RestoreJournalRecord {
+                    seq: journal_seq,
+                    rel_path: rel.clone(),
+                    had_existing,
+                    state: "intent".to_string(),
+                    detail: None,
+                },
+            )?;
+            tx_entries.push((rel.clone(), had_existing, false, false));
+            let idx = tx_entries.len() - 1;
+
+            // 2. Preserve original without deleting it.
             if had_existing {
                 let bak = validate_contained_destination(&tx_backup_dir, &rel)?;
                 if let Some(parent) = bak.parent() {
@@ -1201,25 +1293,22 @@ where
                         "Failed preserving existing `{rel}` before commit: {e}"
                     ))
                 })?;
+                tx_entries[idx].2 = true;
+                // 3. WAL preserved!
+                journal_seq += 1;
+                append_wal_record(
+                    &journal_path,
+                    &RestoreJournalRecord {
+                        seq: journal_seq,
+                        rel_path: rel.clone(),
+                        had_existing: true,
+                        state: "preserved".to_string(),
+                        detail: None,
+                    },
+                )?;
             }
-            committed_entries.push((rel.clone(), had_existing));
-            if let Ok(jbytes) = serde_json::to_vec(&committed_entries) {
-                let mut jf = File::create(&journal_path).map_err(|e| {
-                    PortableOsError::StorageReadError(format!(
-                        "Failed updating restore journal `{}`: {e}",
-                        journal_path.display()
-                    ))
-                })?;
-                use std::io::Write as _;
-                jf.write_all(&jbytes)
-                    .and_then(|_| jf.sync_all())
-                    .map_err(|e| {
-                        PortableOsError::StorageReadError(format!(
-                            "Failed flushing restore journal `{}`: {e}",
-                            journal_path.display()
-                        ))
-                    })?;
-            }
+
+            // 4. Move staged replacement into place.
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| {
                     PortableOsError::StorageReadError(format!(
@@ -1234,27 +1323,85 @@ where
                     dst_root.display()
                 ))
             })?;
+            tx_entries[idx].3 = true;
+
+            // 5. WAL committed!
+            journal_seq += 1;
+            append_wal_record(
+                &journal_path,
+                &RestoreJournalRecord {
+                    seq: journal_seq,
+                    rel_path: rel,
+                    had_existing,
+                    state: "committed".to_string(),
+                    detail: None,
+                },
+            )?;
         }
+        // Final durable tx-complete record BEFORE deleting tx_dir!
+        journal_seq += 1;
+        append_wal_record(
+            &journal_path,
+            &RestoreJournalRecord {
+                seq: journal_seq,
+                rel_path: String::new(),
+                had_existing: false,
+                state: "tx-complete".to_string(),
+                detail: Some(format!("{} file(s) committed", tx_entries.len())),
+            },
+        )?;
         Ok(())
     })();
     if let Err(commit_err) = commit_res {
-        // Attempt automatic rollback from tx_backup_dir in reverse order.
+        // Strict rollback: ZERO ignored remove_file / validation errors!
         let mut rollback_errors = Vec::new();
-        for (rel, had_existing) in committed_entries.iter().rev() {
-            if let Ok(dst) = validate_contained_destination(dst_root, rel) {
-                if *had_existing {
-                    if let Ok(bak) = validate_contained_destination(&tx_backup_dir, rel) {
-                        if bak.exists() {
-                            let _ = fs::remove_file(&dst);
-                            if let Err(e) = fs::rename(&bak, &dst) {
-                                rollback_errors.push(format!("{rel}: {e}"));
-                            }
-                        }
+        for (rel, had_existing, preserved, replacement_committed) in tx_entries.iter().rev() {
+            let dst = match validate_contained_destination(dst_root, rel) {
+                Ok(p) => p,
+                Err(e) => {
+                    rollback_errors.push(format!("{rel} (dst validate): {e}"));
+                    continue;
+                }
+            };
+            let mut removed_ok = true;
+            if *replacement_committed {
+                if let Err(e) = fs::remove_file(&dst) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        removed_ok = false;
+                        rollback_errors.push(format!("{rel} (remove replacement): {e}"));
                     }
-                } else {
-                    let _ = fs::remove_file(&dst);
                 }
             }
+            let mut restored_ok = !*had_existing;
+            if *had_existing && *preserved {
+                match validate_contained_destination(&tx_backup_dir, rel) {
+                    Ok(bak) => {
+                        if let Err(e) = fs::rename(&bak, &dst) {
+                            rollback_errors.push(format!("{rel} (restore original): {e}"));
+                        } else {
+                            restored_ok = true;
+                        }
+                    }
+                    Err(e) => {
+                        rollback_errors.push(format!("{rel} (bak validate): {e}"));
+                    }
+                }
+            }
+            journal_seq += 1;
+            let _ = append_wal_record(
+                &journal_path,
+                &RestoreJournalRecord {
+                    seq: journal_seq,
+                    rel_path: rel.clone(),
+                    had_existing: *had_existing,
+                    state: if removed_ok && restored_ok {
+                        "rolled-back".to_string()
+                    } else {
+                        "rollback-failed".to_string()
+                    },
+                    detail: None,
+                },
+            );
         }
         let _ = fs::remove_dir_all(&stage_dir);
         if rollback_errors.is_empty() {
@@ -1264,7 +1411,7 @@ where
             )));
         }
         return Err(PortableOsError::StorageReadError(format!(
-            "Restore commit failed ({commit_err}). Partial rollback errors: {}. Preserved originals & journal kept in `{}`.",
+            "RecoveryRequired: restore commit failed ({commit_err}). Rollback errors: {}. Preserved originals & WAL retained in `{}`.",
             rollback_errors.join("; "),
             tx_dir.display()
         )));

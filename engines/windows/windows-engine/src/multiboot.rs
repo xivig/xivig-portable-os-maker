@@ -161,6 +161,80 @@ pub fn has_vtoy_efi_partition(disk: &portableos_models::DiskInfo) -> bool {
 pub const PINNED_VENTOY_EXE_SHA256: &str =
     "aa194a077ff8b57db01ce51cf492201f708e66d89535e80df2748eb13f86b951";
 
+/// Complete SHA-256 manifest of required Ventoy `1.1.19` runtime files
+/// (prevents swapping `altexe/`, `boot/`, or `ventoy/` assets next to a pinned `Ventoy2Disk.exe`).
+pub const PINNED_VENTOY_1_1_19_MANIFEST: &[(&str, &str)] = &[
+    (
+        "Ventoy2Disk.exe",
+        "aa194a077ff8b57db01ce51cf492201f708e66d89535e80df2748eb13f86b951",
+    ),
+    (
+        "altexe/Ventoy2Disk_ARM.exe",
+        "ba01004c0adfc984fc4cd5741b6d8e0bb5ec035b7897726a0f450187094b30d2",
+    ),
+    (
+        "altexe/Ventoy2Disk_ARM64.exe",
+        "ea3a20b97ae44a42b4d6b6a79f7999b0ddc8837cfe6e3aa5203c5cd0fa75c8ec",
+    ),
+    (
+        "altexe/Ventoy2Disk_X64.exe",
+        "c459f07605e3e727cbaa7829d3118db6a03f035647ec0e6d7aa470ce46497288",
+    ),
+    (
+        "boot/boot.img",
+        "b57001cea0d773ecafbb81c6f96d1ff81b5c93da3eb10f1b28f52195a382da2d",
+    ),
+    (
+        "boot/core.img.xz",
+        "3c60a84b69b42b9bf2e66a41787eae9e60054a9f444e7a564dd5a4e7476c32af",
+    ),
+    (
+        "ventoy/languages.json",
+        "17419a863e2d336c8ad0bac4c81f33492f49d296e02c89cc133a94a1b691eb4c",
+    ),
+    (
+        "ventoy/plugson.tar.xz",
+        "bb34b623aa106d7184c5fd1cab211146b1ebc2e892b1b403f6b8d1531e93f3a4",
+    ),
+    (
+        "ventoy/ventoy.disk.img.xz",
+        "f05478fa2419bfd6dff63d734a631d0478e336fd037cea085f46b6ffb3d6c783",
+    ),
+    (
+        "ventoy/ventoy_4k.disk.img.xz",
+        "3a1b8cb7d7541d10448e48406f2c7a0168d5168e482fd21a1231fff5491bbdf7",
+    ),
+    (
+        "ventoy/version",
+        "95e54737b8ae6c1fca5a07bf0abd75d0d9ba08c164eaa6721341c08a93fb62c4",
+    ),
+];
+
+/// Verifies every file in `PINNED_VENTOY_1_1_19_MANIFEST` exists as a regular non-reparse file
+/// under `package_dir` and matches its pinned SHA-256 digest.
+pub fn verify_ventoy_package_manifest(package_dir: &Path) -> Result<(), PortableOsError> {
+    for (rel, expected_sha) in PINNED_VENTOY_1_1_19_MANIFEST {
+        let path = portableos_security::validate_contained_destination(package_dir, rel)?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            PortableOsError::SafetyViolation(format!(
+                "Missing required Ventoy 1.1.19 asset `{rel}`: {e}"
+            ))
+        })?;
+        if portableos_security::is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Ventoy asset `{rel}` is not a regular file (symlink/reparse rejected)."
+            )));
+        }
+        let actual_sha = portableos_core::sha256_file_hex(&path)?;
+        if !portableos_core::constant_time_eq(&actual_sha.to_ascii_lowercase(), expected_sha) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Ventoy asset `{rel}` failed SHA-256 integrity check (got `{actual_sha}`, expected `{expected_sha}`)."
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Finds the first existing `Ventoy2Disk.exe` from an ordered candidate list.
 pub fn detect_ventoy_exe_in(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()

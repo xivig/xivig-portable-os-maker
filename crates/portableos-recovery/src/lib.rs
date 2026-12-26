@@ -42,6 +42,56 @@ impl OperationCheckpointKind {
     }
 }
 
+/// Generic operation-specific recovery record (P1 Finding 8) so backup, restore, Ventoy,
+/// partition, and migration jobs never overload `DeploymentCheckpoint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationCheckpoint {
+    pub operation_id: String,
+    pub operation_type: String,
+    pub source_fingerprint: Option<DiskFingerprint>,
+    pub target_fingerprint: DiskFingerprint,
+    pub stage: OperationCheckpointKind,
+    pub disk_may_be_modified: bool,
+    pub error_summary: Option<String>,
+    pub recovery_hint: String,
+    pub timestamp_utc: String,
+}
+
+/// Appends and fsyncs a durable `OperationCheckpoint` record to `path` (JSONL).
+pub fn record_operation_checkpoint(
+    path: &Path,
+    checkpoint: &OperationCheckpoint,
+) -> Result<(), PortableOsError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "failed to create op checkpoint dir `{}`: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let mut line = serde_json::to_string(checkpoint).map_err(|e| {
+        PortableOsError::ParseError(format!("serialize operation checkpoint failed: {e}"))
+    })?;
+    line.push('\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "failed to open op checkpoint log `{}`: {e}",
+                path.display()
+            ))
+        })?;
+    file.write_all(line.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| {
+            PortableOsError::StorageReadError(format!("failed to flush op checkpoint record: {e}"))
+        })
+}
+
 /// Last durable stage reached before a deployment finished or was interrupted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -355,5 +405,24 @@ mod tests {
         assert!(OperationCheckpointKind::VentoyBootloaderWriting.disk_may_be_modified());
         assert!(OperationCheckpointKind::PartitionLayoutChanged.disk_may_be_modified());
         assert!(OperationCheckpointKind::BootVerificationFailed.disk_may_be_modified());
+
+        let dir = std::env::temp_dir().join(format!("xivig-opcp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("op-checkpoints.jsonl");
+        let rec = OperationCheckpoint {
+            operation_id: "vtoy-1".to_string(),
+            operation_type: "ventoy-install".to_string(),
+            source_fingerprint: None,
+            target_fingerprint: sample_checkpoint(DeploymentStage::IdentityRevalidated)
+                .target_fingerprint,
+            stage: OperationCheckpointKind::VentoyStaged,
+            disk_may_be_modified: OperationCheckpointKind::VentoyStaged.disk_may_be_modified(),
+            error_summary: None,
+            recovery_hint: "Safe to retry before bootloader write.".to_string(),
+            timestamp_utc: "2026-12-27T00:00:00Z".to_string(),
+        };
+        record_operation_checkpoint(&path, &rec).expect("op checkpoint flushed");
+        assert!(path.is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -14,10 +14,11 @@ pub mod real_runner;
 
 pub use backup::{
     clone_drive_files_root, collect_backup_tree, create_drive_backup_root, inspect_zip_backup,
-    preview_restore_conflicts, restore_drive_backup_root, BackupArchiveSummary, BackupCreateReport,
-    BackupFileEntry, BackupManifest, BackupProgress, BackupRestoreReport, BackupVerification,
-    FastCloneReport, RestoreConflictReport, RestoreVerificationStatus, BACKUP_FORMAT_V1,
-    BACKUP_MANIFEST_NAME, MAX_REPORTED_MISMATCHES,
+    preview_restore_conflicts, restore_drive_backup_root, scan_incomplete_restore_transactions,
+    BackupArchiveSummary, BackupCreateReport, BackupFileEntry, BackupManifest, BackupProgress,
+    BackupRestoreReport, BackupVerification, FastCloneReport, RestoreConflictReport,
+    RestoreJournalRecord, RestoreVerificationStatus, BACKUP_FORMAT_V1, BACKUP_MANIFEST_NAME,
+    MAX_REPORTED_MISMATCHES,
 };
 use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
 pub use clone::{
@@ -47,15 +48,16 @@ pub use multiboot::{
     multiboot_categories, remove_multiboot_image_root, safe_rel_path, scan_multiboot_root,
     validate_category, validate_non_system_drive_root,
     validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
-    verify_ventoy_exe_pin, MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo,
-    MultibootCopyOutcome, MultibootDriveStatus, MultibootInstalledItem, MultibootProgress,
-    PrepareMultibootReport, VentoyBootloaderStatus, VentoyInstallRequest, MULTIBOOT_EXTENSIONS,
-    PINNED_VENTOY_EXE_SHA256,
+    verify_ventoy_exe_pin, verify_ventoy_package_manifest, MultibootAddReport, MultibootAddRequest,
+    MultibootCategoryInfo, MultibootCopyOutcome, MultibootDriveStatus, MultibootInstalledItem,
+    MultibootProgress, PrepareMultibootReport, VentoyBootloaderStatus, VentoyInstallRequest,
+    MULTIBOOT_EXTENSIONS, PINNED_VENTOY_1_1_19_MANIFEST, PINNED_VENTOY_EXE_SHA256,
 };
 pub use partition_ops::{
     build_partition_operation_plan, execute_partition_operation_streaming,
-    verify_partition_operation_result, PartitionAction, PartitionCreateKind, PartitionFs,
-    PartitionOperationPlan, PartitionOperationResult, PartitionRiskLevel,
+    verify_partition_operation_against_pre, verify_partition_operation_result, PartitionAction,
+    PartitionCreateKind, PartitionFs, PartitionOperationPlan, PartitionOperationResult,
+    PartitionRiskLevel,
 };
 use portableos_errors::PortableOsError;
 use portableos_executor::{
