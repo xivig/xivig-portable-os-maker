@@ -62,6 +62,8 @@ export function BackupRestoreView() {
   const refreshDisks = useAppStore((s) => s.refreshDisks);
   const refreshAuditData = useAppStore((s) => s.refreshAuditData);
   const setActiveSection = useAppStore((s) => s.setActiveSection);
+  const backupSubTab = useAppStore((s) => s.backupSubTab);
+  const setBackupSubTab = useAppStore((s) => s.setBackupSubTab);
 
   const saveCardRef = useRef<HTMLDivElement>(null);
   const restoreCardRef = useRef<HTMLDivElement>(null);
@@ -710,10 +712,6 @@ export function BackupRestoreView() {
     });
   }, [jobHistory]);
 
-  const scrollTo = (ref: { current: HTMLDivElement | null }) => {
-    ref.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-  };
-
   return (
     <div className="d-flex flex-column gap-3 pb-2">
       {/* Page Title */}
@@ -771,11 +769,37 @@ export function BackupRestoreView() {
         </div>
       </div>
 
+      {/* Synced Submenu Switcher (mirrors Sidebar collapsible submenu) */}
+      <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+        <div className="xv-segmented" role="tablist" aria-label="Backup and Restore sections">
+          {(
+            [
+              ["overview", "Quick Operations"],
+              ["backup", "Backup Drive (.zip)"],
+              ["restore", "Restore / Write"],
+              ["tools", "Clone, Format & Audit"],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={backupSubTab === id}
+              className={`xv-segmented-btn ${backupSubTab === id ? "xv-segmented-btn--active-safe" : ""}`}
+              onClick={() => setBackupSubTab(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
       {/* Quick Operations (2x2 grid) + Dry Run Preview */}
+      {backupSubTab === "overview" && (
       <div className="xv-card p-3">
         <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
           <h3 className="h6 mb-0 fw-bold xv-text-primary">Quick Operations</h3>
-          <label className="form-check d-flex align-items-center gap-2 mb-0 small fw-bold" style={{ color: "#2563eb", cursor: "pointer" }}>
+          <label className="form-check d-flex align-items-center gap-2 mb-0 small fw-bold" style={{ color: "var(--xv-accent-bright)", cursor: "pointer" }}>
             <input
               type="checkbox"
               className="form-check-input mt-0"
@@ -803,7 +827,7 @@ export function BackupRestoreView() {
                 <button
                   type="button"
                   className="xv-dt-btn-primary"
-                  onClick={() => scrollTo(saveCardRef)}
+                  onClick={() => setBackupSubTab("backup")}
                   disabled={busy}
                 >
                   <span>↓</span> Backup
@@ -827,7 +851,7 @@ export function BackupRestoreView() {
                 <button
                   type="button"
                   className="xv-dt-btn-danger"
-                  onClick={() => scrollTo(restoreCardRef)}
+                  onClick={() => setBackupSubTab("restore")}
                   disabled={busy}
                 >
                   <span>↑</span> Restore...
@@ -851,7 +875,7 @@ export function BackupRestoreView() {
                 <button
                   type="button"
                   className="xv-dt-btn-danger"
-                  onClick={() => scrollTo(cloneCardRef)}
+                  onClick={() => setBackupSubTab("tools")}
                   disabled={busy}
                 >
                   <span>⧉</span> Clone...
@@ -884,8 +908,10 @@ export function BackupRestoreView() {
           </div>
         </div>
       </div>
+      )}
 
       {/* Card 1: Save a copy of this drive */}
+      {backupSubTab === "backup" && (
       <div ref={saveCardRef} className="xv-card p-3">
         <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
           <h3 className="h6 mb-0 fw-bold xv-text-primary">Save a copy of this drive</h3>
@@ -939,8 +965,10 @@ export function BackupRestoreView() {
           <span>↓</span> {dryRun ? "Preview Backup..." : "Save Copy..."}
         </button>
       </div>
+      )}
 
       {/* Card 2: Write an image or restore backup */}
+      {backupSubTab === "restore" && (
       <div ref={restoreCardRef} className="xv-card p-3">
         <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
           <h3 className="h6 mb-0 fw-bold xv-text-primary">Write an image or restore backup</h3>
@@ -1008,8 +1036,11 @@ export function BackupRestoreView() {
           )}
         </div>
       </div>
+      )}
 
       {/* Card 3: Copy this drive to another drive */}
+      {backupSubTab === "tools" && (
+      <>
       <div ref={cloneCardRef} className="xv-card p-3">
         <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
           <h3 className="h6 mb-0 fw-bold xv-text-primary">Copy this drive to another drive</h3>
@@ -1108,8 +1139,10 @@ export function BackupRestoreView() {
           </button>
         </div>
       </div>
+      </>
+      )}
 
-      {/* Shared Real-Time Sticky Activity & Progress Bar */}
+      {/* Real-Time Activity & Progress Bar */}
       <ActivityProgressBar
         state={activityState}
         text={activityText}

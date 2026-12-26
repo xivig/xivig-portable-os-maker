@@ -33,9 +33,13 @@ export const DEPLOYMENT_WORKFLOW_STEPS = [
 ] as const;
 
 export type ThemeMode = "dark" | "light";
+export type MultibootSubTab = "browse" | "bootloader" | "installed";
+export type BackupSubTab = "overview" | "backup" | "restore" | "tools";
 
 interface AppStoreState {
   activeSection: NavSection;
+  multibootSubTab: MultibootSubTab;
+  backupSubTab: BackupSubTab;
   theme: ThemeMode;
   soundEnabled: boolean;
   tauriAvailable: boolean;
@@ -59,6 +63,8 @@ interface AppStoreState {
   planApproved: boolean;
   readOnlyGuardEnabled: boolean;
   setActiveSection: (section: NavSection) => void;
+  setMultibootSubTab: (tab: MultibootSubTab) => void;
+  setBackupSubTab: (tab: BackupSubTab) => void;
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setSoundEnabled: (enabled: boolean) => void;
@@ -99,6 +105,8 @@ function persistTheme(theme: ThemeMode): void {
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
   activeSection: "dashboard",
+  multibootSubTab: "browse",
+  backupSubTab: "overview",
   theme: loadInitialTheme(),
   soundEnabled: isSoundEnabled(),
   tauriAvailable: isTauriRuntime(),
@@ -122,6 +130,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   planApproved: false,
   readOnlyGuardEnabled: true,
   setActiveSection: (activeSection) => set({ activeSection }),
+  setMultibootSubTab: (multibootSubTab) =>
+    set({ activeSection: "multiboot", multibootSubTab }),
+  setBackupSubTab: (backupSubTab) =>
+    set({ activeSection: "backup", backupSubTab }),
   setTheme: (theme) => {
     persistTheme(theme);
     set({ theme });

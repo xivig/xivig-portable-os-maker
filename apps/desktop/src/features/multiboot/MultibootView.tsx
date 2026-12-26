@@ -90,6 +90,8 @@ export function MultibootView() {
   const disks = useAppStore((s) => s.disks);
   const refreshAuditData = useAppStore((s) => s.refreshAuditData);
   const setActiveSection = useAppStore((s) => s.setActiveSection);
+  const multibootSubTab = useAppStore((s) => s.multibootSubTab);
+  const setMultibootSubTab = useAppStore((s) => s.setMultibootSubTab);
 
   const mountedDrives = useMemo<MountedDriveOption[]>(() => {
     const out: MountedDriveOption[] = [];
@@ -758,8 +760,32 @@ export function MultibootView() {
         void handlePickImages(selectedDistro);
       }}
     >
-      {/* GET STARTED onboarding card (when drive isn't prepared yet) */}
-      {needsSetup && (
+      {/* Synced Submenu Switcher (mirrors Sidebar collapsible submenu) */}
+      <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+        <div className="xv-segmented" role="tablist" aria-label="Multiboot sections">
+          {(
+            [
+              ["browse", "Distros & Queue"],
+              ["bootloader", "Bootloader & Layout"],
+              ["installed", `Installed ISOs (${status?.installedCount ?? 0})`],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={multibootSubTab === id}
+              className={`xv-segmented-btn ${multibootSubTab === id ? "xv-segmented-btn--active-safe" : ""}`}
+              onClick={() => setMultibootSubTab(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* GET STARTED onboarding card (when drive isn't prepared yet or on Bootloader tab) */}
+      {needsSetup && (multibootSubTab === "bootloader" || multibootSubTab === "browse") && (
         <div className="xv-mb-onboard">
           <span className="xv-dt-pill xv-dt-pill--info mb-2">GET STARTED</span>
           <h2 className="h5 fw-bold xv-text-primary mb-1">
@@ -899,6 +925,8 @@ export function MultibootView() {
       )}
 
       {/* Header matching screenshot: Choose a Distribution */}
+      {multibootSubTab === "browse" && (
+      <>
       <div className="d-flex flex-wrap align-items-start justify-content-between gap-2">
         <div>
           <div
@@ -1114,6 +1142,8 @@ export function MultibootView() {
           </div>
         )}
       </div>
+      </>
+      )}
 
       {/* Target USB Drive, Queue & Execution Bar */}
       <div className="xv-card p-3">
@@ -1348,6 +1378,7 @@ export function MultibootView() {
       </div>
 
       {/* Installed Images Table */}
+      {multibootSubTab === "installed" && (
       <div className="xv-card p-3">
         <div className="d-flex justify-content-between align-items-center mb-2">
           <h3 className="h6 mb-0 fw-bold xv-text-primary">
@@ -1412,6 +1443,7 @@ export function MultibootView() {
           </div>
         )}
       </div>
+      )}
 
       {/* Real-Time Activity & Progress Bar */}
       <ActivityProgressBar

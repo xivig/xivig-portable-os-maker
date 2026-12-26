@@ -1,5 +1,9 @@
-import type { ReactNode } from "react";
-import { useAppStore } from "../stores/appStore";
+import { useState, type ReactNode } from "react";
+import {
+  useAppStore,
+  type BackupSubTab,
+  type MultibootSubTab,
+} from "../stores/appStore";
 import type { NavSection } from "../types";
 
 const NAV_ICONS: Record<NavSection, ReactNode> = {
@@ -102,8 +106,42 @@ const ADDITIONAL_NAV: { id: NavSection; label: string }[] = [
   { id: "about", label: "About Xivig OS Studio" },
 ];
 
+const MULTIBOOT_SUBITEMS: { id: MultibootSubTab; label: string }[] = [
+  { id: "browse", label: "Distros & Queue" },
+  { id: "bootloader", label: "Bootloader & Layout" },
+  { id: "installed", label: "Installed ISOs" },
+];
+
+const BACKUP_SUBITEMS: { id: BackupSubTab; label: string }[] = [
+  { id: "overview", label: "Quick Operations" },
+  { id: "backup", label: "Backup Drive (.zip)" },
+  { id: "restore", label: "Restore / Write" },
+  { id: "tools", label: "Clone, Format & Audit" },
+];
+
 export function Sidebar() {
-  const { activeSection, setActiveSection, telemetry } = useAppStore();
+  const {
+    activeSection,
+    multibootSubTab,
+    backupSubTab,
+    setActiveSection,
+    setMultibootSubTab,
+    setBackupSubTab,
+    telemetry,
+  } = useAppStore();
+  const [expandedMenus, setExpandedMenus] = useState<Record<"multiboot" | "backup", boolean>>({
+    multiboot: false,
+    backup: false,
+  });
+
+  const toggleParentMenu = (id: "multiboot" | "backup") => {
+    if (activeSection !== id) {
+      setActiveSection(id);
+      setExpandedMenus((prev) => ({ ...prev, [id]: true }));
+    } else {
+      setExpandedMenus((prev) => ({ ...prev, [id]: !prev[id] }));
+    }
+  };
 
   return (
     <aside className="xv-sidebar" aria-label="Main navigation">
@@ -128,6 +166,64 @@ export function Sidebar() {
         <div className="xv-nav-group-label">Workspace</div>
         {PRIMARY_NAV.map((item) => {
           const active = activeSection === item.id;
+          if (item.id === "multiboot" || item.id === "backup") {
+            const menuId = item.id;
+            const isOpen = expandedMenus[menuId];
+            const subItems =
+              menuId === "multiboot" ? MULTIBOOT_SUBITEMS : BACKUP_SUBITEMS;
+            return (
+              <div key={menuId} className="d-flex flex-column gap-1">
+                <button
+                  type="button"
+                  className={`xv-nav-item ${active ? "xv-nav-item--active" : ""}`}
+                  aria-expanded={isOpen}
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => toggleParentMenu(menuId)}
+                >
+                  <span className="xv-nav-icon-box">{NAV_ICONS[menuId]}</span>
+                  <span className="text-truncate flex-grow-1">{item.label}</span>
+                  <svg
+                    className={`xv-nav-chevron ${isOpen ? "xv-nav-chevron--open" : ""}`}
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="m9 18 6-6-6-6" />
+                  </svg>
+                </button>
+                {isOpen && (
+                  <div className="xv-nav-sublist" role="group" aria-label={`${item.label} submenu`}>
+                    {subItems.map((sub) => {
+                      const subActive =
+                        active &&
+                        (item.id === "multiboot"
+                          ? multibootSubTab === sub.id
+                          : backupSubTab === sub.id);
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          className={`xv-nav-subitem ${subActive ? "xv-nav-subitem--active" : ""}`}
+                          aria-current={subActive ? "page" : undefined}
+                          onClick={() =>
+                            item.id === "multiboot"
+                              ? setMultibootSubTab(sub.id as MultibootSubTab)
+                              : setBackupSubTab(sub.id as BackupSubTab)
+                          }
+                        >
+                          <span className="xv-nav-subdot" />
+                          <span className="text-truncate">{sub.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          }
           return (
             <button
               key={item.id}
