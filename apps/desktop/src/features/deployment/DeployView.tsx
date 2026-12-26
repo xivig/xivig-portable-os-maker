@@ -504,7 +504,7 @@ export function DeployView() {
               <button
                 type="button"
                 className="btn btn-sm xv-btn-ghost py-0 px-2 text-nowrap"
-                style={{ fontSize: "0.74rem", borderRadius: "999px" }}
+                style={{ fontSize: "0.74rem" }}
                 disabled={isoBusy}
                 onClick={() => void handleBrowseIso()}
               >
@@ -1179,7 +1179,7 @@ export function DeployView() {
                     <button
                       type="button"
                       className="btn btn-sm xv-btn-ghost py-0 px-2"
-                      style={{ fontSize: "0.72rem", borderRadius: "999px" }}
+                      style={{ fontSize: "0.72rem" }}
                       onClick={() => {
                         void navigator.clipboard
                           ?.writeText(dryRunReport.diskpartScript)
