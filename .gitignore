@@ -43,3 +43,6 @@ Desktop.ini
 coverage/
 playwright-report/
 test-results/
+
+# Downloaded official Ventoy bootloader binaries (run scripts/fetch_ventoy.py --windows)
+resources/ventoy/

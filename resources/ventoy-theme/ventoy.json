@@ -1,0 +1,11 @@
+{
+  "control": [
+    { "VTOY_DEFAULT_MENU_MODE": "1" },
+    { "VTOY_DEFAULT_SEARCH_ROOT": "/XIVIG" }
+  ],
+  "theme": {
+    "file": "/ventoy/theme/XIVIG/theme.txt",
+    "ventoy_color": "#000"
+  },
+  "persistence": []
+}
