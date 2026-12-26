@@ -765,7 +765,7 @@ export function MultibootView() {
         <div className="xv-segmented" role="tablist" aria-label="Multiboot sections">
           {(
             [
-              ["browse", "Distros & Queue"],
+              ["browse", "Choose a Distribution"],
               ["bootloader", "Bootloader & Layout"],
               ["installed", `Installed ISOs (${status?.installedCount ?? 0})`],
             ] as const
