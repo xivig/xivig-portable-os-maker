@@ -107,7 +107,8 @@ const ADDITIONAL_NAV: { id: NavSection; label: string }[] = [
 ];
 
 const MULTIBOOT_SUBITEMS: { id: MultibootSubTab; label: string }[] = [
-  { id: "browse", label: "Choose a Distribution" },
+  { id: "distros", label: "Choose a Distribution" },
+  { id: "browse", label: "Queue & Add ISOs" },
   { id: "bootloader", label: "Bootloader & Layout" },
   { id: "installed", label: "Installed ISOs" },
 ];

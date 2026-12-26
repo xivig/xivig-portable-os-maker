@@ -765,7 +765,8 @@ export function MultibootView() {
         <div className="xv-segmented" role="tablist" aria-label="Multiboot sections">
           {(
             [
-              ["browse", "Choose a Distribution"],
+              ["distros", "Choose a Distribution"],
+              ["browse", `Queue & Add ISOs (${queue.length})`],
               ["bootloader", "Bootloader & Layout"],
               ["installed", `Installed ISOs (${status?.installedCount ?? 0})`],
             ] as const
@@ -785,7 +786,7 @@ export function MultibootView() {
       </div>
 
       {/* GET STARTED onboarding card (when drive isn't prepared yet or on Bootloader tab) */}
-      {needsSetup && (multibootSubTab === "bootloader" || multibootSubTab === "browse") && (
+      {needsSetup && multibootSubTab === "bootloader" && (
         <div className="xv-mb-onboard">
           <span className="xv-dt-pill xv-dt-pill--info mb-2">GET STARTED</span>
           <h2 className="h5 fw-bold xv-text-primary mb-1">
@@ -925,7 +926,7 @@ export function MultibootView() {
       )}
 
       {/* Header matching screenshot: Choose a Distribution */}
-      {multibootSubTab === "browse" && (
+      {multibootSubTab === "distros" && (
       <>
       <div className="d-flex flex-wrap align-items-start justify-content-between gap-2">
         <div>
@@ -1146,6 +1147,7 @@ export function MultibootView() {
       )}
 
       {/* Target USB Drive, Queue & Execution Bar */}
+      {(multibootSubTab === "browse" || multibootSubTab === "bootloader") && (
       <div className="xv-card p-3">
         <div className="row g-3 align-items-end">
           <div className="col-12 col-md-6">
@@ -1376,6 +1378,8 @@ export function MultibootView() {
           </div>
         )}
       </div>
+
+      )}
 
       {/* Installed Images Table */}
       {multibootSubTab === "installed" && (

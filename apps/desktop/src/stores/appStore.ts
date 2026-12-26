@@ -33,7 +33,7 @@ export const DEPLOYMENT_WORKFLOW_STEPS = [
 ] as const;
 
 export type ThemeMode = "dark" | "light";
-export type MultibootSubTab = "browse" | "bootloader" | "installed";
+export type MultibootSubTab = "distros" | "browse" | "bootloader" | "installed";
 export type BackupSubTab = "overview" | "backup" | "restore" | "tools";
 
 interface AppStoreState {
@@ -107,7 +107,7 @@ function persistTheme(theme: ThemeMode): void {
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
   activeSection: "dashboard",
-  multibootSubTab: "browse",
+  multibootSubTab: "distros",
   backupSubTab: "overview",
   theme: loadInitialTheme(),
   soundEnabled: isSoundEnabled(),

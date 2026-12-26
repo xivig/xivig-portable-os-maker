@@ -470,7 +470,7 @@ export function DashboardView() {
             <button
               type="button"
               className="btn btn-sm xv-btn-ghost align-self-start px-3"
-              onClick={() => setMultibootSubTab("browse")}
+              onClick={() => setMultibootSubTab("distros")}
             >
               Open Multiboot →
             </button>
