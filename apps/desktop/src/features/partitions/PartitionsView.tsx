@@ -807,20 +807,64 @@ export function PartitionsView() {
           )}
 
           {tab === "convert-style" && (
-            <div className="row g-3 align-items-end">
-              <div className="col-md-4">
-                <label className="form-label small xv-text-secondary">
-                  Target Partition Table
-                </label>
-                <select
-                  className="form-select xv-select"
-                  value={targetStyle}
-                  onChange={(e) => setTargetStyle(e.target.value as PartitionStyle)}
-                >
-                  <option value="GPT">GPT (UEFI)</option>
-                  <option value="MBR">MBR (Legacy)</option>
-                </select>
+            <div className="d-flex flex-column gap-3">
+              <div className="row g-3 align-items-end">
+                <div className="col-md-4">
+                  <label className="form-label small xv-text-secondary">
+                    Target Partition Table
+                  </label>
+                  <select
+                    className="form-select xv-select"
+                    value={targetStyle}
+                    onChange={(e) => setTargetStyle(e.target.value as PartitionStyle)}
+                  >
+                    <option value="GPT">GPT (UEFI)</option>
+                    <option value="MBR">MBR (Legacy)</option>
+                  </select>
+                </div>
+                {selectedDisk && (
+                  <div className="col-md-8 small xv-text-secondary">
+                    Current table:{" "}
+                    <strong className="xv-text-primary">
+                      {selectedDisk.partitionStyle}
+                    </strong>{" "}
+                    · {selectedDisk.partitions.length} partition(s)
+                    {selectedDisk.isRemovable && (
+                      <span>
+                        {" "}
+                        · Removable USB media (some flash controllers disallow DiskPart
+                        GPT/MBR conversion)
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
+              {selectedDisk && selectedDisk.partitions.length > 0 && (
+                <div
+                  className="small p-2 px-3 rounded-3 d-flex flex-wrap align-items-center justify-content-between gap-2"
+                  style={{
+                    backgroundColor: "rgba(245, 158, 11, 0.12)",
+                    border: "1px solid rgba(245, 158, 11, 0.35)",
+                  }}
+                >
+                  <span>
+                    Windows DiskPart cannot convert a disk that still has partitions.
+                    Run <strong>Clean Disk</strong> first (erases all data), then convert.
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline-warning"
+                    onClick={() => {
+                      setTab("clean-disk");
+                      setPlan(null);
+                      setResult(null);
+                      setError(null);
+                    }}
+                  >
+                    Go to Clean Disk
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

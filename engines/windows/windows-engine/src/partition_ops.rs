@@ -182,45 +182,54 @@ pub fn build_partition_operation_plan(
     ];
 
     let (summary, destructive, confirm_verb, op_tag) = match action {
-        PartitionAction::ConvertStyle { style } => {
-            match style {
-                PartitionStyle::Gpt => {
-                    if disk.partition_style == PartitionStyle::Gpt {
-                        warnings.push("Disk is already GPT; DiskPart may reject converting an already-GPT disk.".to_string());
-                    }
-                    if !disk.partitions.is_empty() {
-                        warnings.push("Disk must be empty before converting. Clean the disk first if DiskPart reports existing partitions.".to_string());
-                    }
-                    lines.push("convert gpt".to_string());
-                    (
-                        format!("Convert Disk {disk_num} partition table to GPT"),
-                        true,
-                        "MODIFY",
-                        "convert-gpt",
-                    )
+        PartitionAction::ConvertStyle { style } => match style {
+            PartitionStyle::Gpt | PartitionStyle::Mbr => {
+                let target_label = if *style == PartitionStyle::Gpt {
+                    "GPT"
+                } else {
+                    "MBR"
+                };
+                if disk.partition_style == *style {
+                    return Err(PortableOsError::InvalidInput(format!(
+                        "Disk {disk_num} ({}) is already {target_label}. No conversion is needed.",
+                        disk.fingerprint.model
+                    )));
                 }
-                PartitionStyle::Mbr => {
-                    if disk.partition_style == PartitionStyle::Mbr {
-                        warnings.push("Disk is already MBR.".to_string());
-                    }
-                    if !disk.partitions.is_empty() {
-                        warnings.push("Disk must be empty before converting. Clean the disk first if DiskPart reports existing partitions.".to_string());
-                    }
-                    lines.push("convert mbr".to_string());
-                    (
-                        format!("Convert Disk {disk_num} partition table to MBR"),
-                        true,
-                        "MODIFY",
-                        "convert-mbr",
-                    )
+                if !disk.partitions.is_empty() {
+                    return Err(PortableOsError::InvalidInput(format!(
+                        "Disk {disk_num} ({}) still has {} partition(s). Windows DiskPart cannot convert non-empty disks — run 'Clean Disk' first (erases all data), then convert to {target_label}.",
+                        disk.fingerprint.model,
+                        disk.partitions.len()
+                    )));
                 }
-                _ => {
-                    return Err(PortableOsError::InvalidInput(
-                        "Target partition style must be GPT or MBR.".to_string(),
-                    ));
+                if is_removable {
+                    warnings.push(
+                        "Removable USB flash drive: some USB controllers reject DiskPart GPT/MBR conversion (`not convertible`) even when empty."
+                            .to_string(),
+                    );
                 }
+                lines.push(if *style == PartitionStyle::Gpt {
+                    "convert gpt".to_string()
+                } else {
+                    "convert mbr".to_string()
+                });
+                (
+                    format!("Convert Disk {disk_num} partition table to {target_label}"),
+                    true,
+                    "MODIFY",
+                    if *style == PartitionStyle::Gpt {
+                        "convert-gpt"
+                    } else {
+                        "convert-mbr"
+                    },
+                )
             }
-        }
+            _ => {
+                return Err(PortableOsError::InvalidInput(
+                    "Target partition style must be GPT or MBR.".to_string(),
+                ));
+            }
+        },
         PartitionAction::CleanDisk => {
             warnings.push(
                 "ALL partitions and data on this disk will be permanently erased.".to_string(),
@@ -598,10 +607,15 @@ where
         Ok(out) => out,
         Err(err) => {
             let err_text = err.to_string();
+            let err_lower = err_text.to_ascii_lowercase();
+            if err_lower.contains("not convertible") {
+                return Err(PortableOsError::StorageReadError(format!(
+                    "Disk {} ({}) could not be converted by Windows DiskPart (`VDS_E_NOT_CONVERTIBLE`). Run 'Clean Disk' first if any partition metadata remains, or note that some removable USB flash controllers do not support DiskPart GPT/MBR conversion. Original error: {err_text}",
+                    plan.target_fingerprint.disk_number, plan.target_fingerprint.model
+                )));
+            }
             let is_no_vol = plan.plan_id.ends_with("-create-part")
-                && err_text
-                    .to_ascii_lowercase()
-                    .contains("there is no volume selected");
+                && err_lower.contains("there is no volume selected");
             if !is_no_vol {
                 return Err(err);
             }
@@ -832,14 +846,32 @@ mod tests {
             .diskpart_script
             .contains("delete partition override\r\n"));
 
+        let mut empty_usb = sample_usb();
+        empty_usb.partitions.clear();
         let mbr = build_partition_operation_plan(
-            &usb,
+            &empty_usb,
             &PartitionAction::ConvertStyle {
                 style: PartitionStyle::Mbr,
             },
         )
         .unwrap();
         assert!(mbr.diskpart_script.contains("convert mbr\r\n"));
+
+        // Non-empty disk and same-style conversion must be rejected upfront before UAC.
+        assert!(build_partition_operation_plan(
+            &usb,
+            &PartitionAction::ConvertStyle {
+                style: PartitionStyle::Mbr,
+            },
+        )
+        .is_err());
+        assert!(build_partition_operation_plan(
+            &empty_usb,
+            &PartitionAction::ConvertStyle {
+                style: PartitionStyle::Gpt,
+            },
+        )
+        .is_err());
 
         let rem = build_partition_operation_plan(
             &usb,
