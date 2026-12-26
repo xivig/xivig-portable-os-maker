@@ -54,13 +54,15 @@
   --xv-shadow-panel: 0 10px 30px rgba(0, 0, 0, 0.36);
   --xv-shadow-card: 0 2px 10px rgba(0, 0, 0, 0.24);
   --xv-shadow-card-hover: 0 8px 22px rgba(0, 0, 0, 0.38);
-  --xv-scrollbar-thumb: rgba(156, 163, 175, 0.22);
+  --xv-scrollbar-thumb: rgba(129, 140, 248, 0.24);
+  --xv-scrollbar-thumb-hover: rgba(129, 140, 248, 0.62);
   --xv-partition-track: #0b0e14;
   --xv-partition-border-sel: #ffffff;
   --xv-ring-track: rgba(255, 255, 255, 0.08);
 
-  --xv-radius-panel: 16px;
-  --xv-radius-card: 12px;
+  --xv-radius-panel: 18px;
+  --xv-radius-card: 14px;
+  --xv-radius-control: 11px;
   --xv-radius-pill: 999px;
   --xv-font-sans: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   --xv-font-mono: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, ui-monospace, monospace;
@@ -114,7 +116,8 @@
   --xv-shadow-panel: 0 1px 3px rgba(15, 23, 42, 0.05), 0 4px 16px rgba(15, 23, 42, 0.04);
   --xv-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
   --xv-shadow-card-hover: 0 4px 14px rgba(15, 23, 42, 0.07);
-  --xv-scrollbar-thumb: rgba(107, 114, 128, 0.3);
+  --xv-scrollbar-thumb: rgba(79, 70, 229, 0.22);
+  --xv-scrollbar-thumb-hover: rgba(79, 70, 229, 0.52);
   --xv-partition-track: #e5e7eb;
   --xv-partition-border-sel: #111827;
   --xv-ring-track: #e5e7eb;
@@ -143,18 +146,36 @@ pre,
   font-family: var(--xv-font-mono) !important;
 }
 
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--xv-scrollbar-thumb) transparent;
+}
+
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
   background: transparent;
+  margin: 4px 0;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--xv-scrollbar-thumb);
+  background-color: var(--xv-scrollbar-thumb);
   border-radius: var(--xv-radius-pill);
+  border: 1px solid transparent;
+  background-clip: padding-box;
+  transition: background-color 0.18s ease;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--xv-scrollbar-thumb-hover);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 @keyframes xv-fade-up {
@@ -514,6 +535,7 @@ pre,
   padding: 1.5rem 1.65rem 2.2rem;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-gutter: stable;
 }
 
 /* ==================== Typography Helpers ==================== */
@@ -578,19 +600,23 @@ pre,
 
 .xv-panel {
   background: var(--xv-surface-panel);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border: 1px solid var(--xv-border-subtle);
   border-radius: var(--xv-radius-panel);
-  padding: 1.35rem 1.4rem;
-  box-shadow: var(--xv-shadow-panel);
-  transition: background-color 0.2s ease, border-color 0.2s ease;
+  padding: 1.35rem 1.45rem;
+  box-shadow: var(--xv-specular), var(--xv-shadow-panel);
+  transition: background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .xv-card {
   background: var(--xv-surface-card);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   border: 1px solid var(--xv-border-subtle);
   border-radius: var(--xv-radius-card);
-  padding: 1.1rem;
-  box-shadow: var(--xv-shadow-card);
+  padding: 1.12rem;
+  box-shadow: var(--xv-specular), var(--xv-shadow-card);
   transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, transform 0.14s ease;
 }
 
@@ -617,8 +643,8 @@ pre,
   left: 0;
   top: 0;
   bottom: 0;
-  width: 4px;
-  background: var(--xv-accent);
+  width: 3px;
+  background: linear-gradient(180deg, var(--xv-accent) 0%, var(--xv-cyan) 100%);
 }
 
 .xv-summary-clamp {
@@ -655,8 +681,8 @@ pre,
   left: 0;
   right: 0;
   height: 2px;
-  background: var(--xv-accent);
-  opacity: 0.78;
+  background: linear-gradient(90deg, var(--xv-accent) 0%, var(--xv-cyan) 100%);
+  opacity: 0.85;
 }
 
 .xv-kpi-card--cyan::before {
@@ -778,9 +804,18 @@ pre,
   background-color: var(--xv-surface-card);
   border: 1px solid var(--xv-border-strong);
   color: var(--xv-text-primary);
-  border-radius: 9px;
+  border-radius: var(--xv-radius-control);
   font-size: 0.875rem;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
+}
+
+.form-control {
+  border-radius: var(--xv-radius-control);
+}
+
+.form-control:focus {
+  border-color: var(--xv-accent);
+  box-shadow: 0 0 0 3px var(--xv-accent-glow);
 }
 
 .xv-select:focus {
@@ -792,8 +827,8 @@ pre,
 
 .xv-info-field {
   min-height: calc(1.5em + 0.75rem + 2px);
-  padding: 0.375rem 0.75rem;
-  border-radius: 9px;
+  padding: 0.375rem 0.85rem;
+  border-radius: var(--xv-radius-control);
   border: 1px solid var(--xv-accent-border);
   background: var(--xv-accent-soft);
   display: flex;
@@ -1425,8 +1460,8 @@ pre,
   left: 0;
   top: 0;
   bottom: 0;
-  width: 4px;
-  background: var(--xv-accent);
+  width: 3px;
+  background: linear-gradient(180deg, var(--xv-accent) 0%, var(--xv-cyan) 100%);
 }
 
 .xv-dt-target-kicker {
@@ -1757,8 +1792,8 @@ pre,
   left: 0;
   top: 0;
   bottom: 0;
-  width: 4px;
-  background: var(--xv-accent);
+  width: 3px;
+  background: linear-gradient(180deg, var(--xv-accent) 0%, var(--xv-cyan) 100%);
 }
 
 .xv-mb-step {
@@ -1824,12 +1859,11 @@ pre,
 .xv-drive-spec-card::before {
   content: "";
   position: absolute;
-  left: 0.55rem;
-  top: 0.75rem;
-  bottom: 0.75rem;
-  width: 2px;
-  border-radius: 99px;
-  background: var(--xv-border-strong);
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: linear-gradient(180deg, var(--xv-accent) 0%, var(--xv-cyan) 100%);
 }
 
 .xv-drive-spec-row {
