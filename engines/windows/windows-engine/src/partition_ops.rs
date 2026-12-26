@@ -1444,6 +1444,19 @@ mod tests {
             },
         );
         assert!(ok_shrink_ok);
+        // Shrink off by 200 MiB (outside 64 MiB alignment tolerance) MUST fail!
+        let mut wrong_shrink = pre.clone();
+        wrong_shrink.partitions[0].size_bytes = 8_392 * MIB;
+        let (ok_shrink_drift, _) = verify_partition_operation_against_pre(
+            &pre,
+            &wrong_shrink,
+            &PartitionAction::ResizePartition {
+                partition_number: 1,
+                shrink_mb: Some(2048),
+                extend: false,
+            },
+        );
+        assert!(!ok_shrink_drift);
         let (ok_extend_noop, _) = verify_partition_operation_against_pre(
             &pre,
             &pre,

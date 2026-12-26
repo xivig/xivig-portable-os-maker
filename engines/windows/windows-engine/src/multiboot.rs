@@ -1573,4 +1573,32 @@ mod tests {
         assert!(ctrl.iter().any(|x| x["VTOY_DEFAULT_MENU_MODE"] == "1"));
         assert!(ctrl.iter().any(|x| x["VTOY_MENU_TIMEOUT"] == "10"));
     }
+
+    #[test]
+    fn rejects_tampered_or_missing_ventoy_support_asset() {
+        let dir = std::env::temp_dir().join(format!(
+            "xivig-vtoy-manifest-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Missing assets MUST fail closed.
+        assert!(verify_ventoy_package_manifest(&dir).is_err());
+
+        // Populate every pinned path with dummy bytes -> tampered asset MUST fail closed.
+        for (rel, _) in PINNED_VENTOY_1_1_19_MANIFEST {
+            let p = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, b"tampered-asset").unwrap();
+        }
+        let err = verify_ventoy_package_manifest(&dir).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 integrity check"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

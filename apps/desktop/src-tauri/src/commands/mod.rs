@@ -116,7 +116,8 @@ fn operation_checkpoints_log_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("XivigOSStudio").join("operation-checkpoints.jsonl")
+    base.join("XivigOSStudio")
+        .join("operation-checkpoints.jsonl")
 }
 
 /// P1 Findings 5 & 8: Typed, operation-specific mandatory checkpoint persistence that fails
@@ -904,6 +905,15 @@ pub async fn run_clone_migration(
                 &plan_json,
             )?;
 
+            persist_operation_checkpoint_required(
+                &job_id,
+                "os-migration",
+                Some(source.fingerprint.clone()),
+                &target.fingerprint,
+                OperationCheckpointKind::MigrationPartitioningCompleted,
+                "Check target partition layout and boot files before retrying migration.",
+                None,
+            )?;
             let mut last_percent = 1.0_f32;
             let res = run_elevated_worker_cancellable(
                 Some(&app),
@@ -1351,6 +1361,15 @@ pub async fn execute_partition_action(
                 &plan_json,
             )?;
 
+            persist_operation_checkpoint_required(
+                &job_id,
+                "partition-op",
+                None,
+                &disk.fingerprint,
+                OperationCheckpointKind::PartitionLayoutChanged,
+                "Refresh target disk inventory to verify resulting partition state before retrying.",
+                None,
+            )?;
             run_elevated_worker_cancellable(
                 Some(&app),
                 "part-op",
@@ -2285,6 +2304,35 @@ pub async fn create_drive_backup(
 ) -> Result<BackupCreateReport, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = validate_live_non_system_root(&src_drive_root)?;
+        if !dry_run {
+            let disks = WindowsReadOnlyStorageBackend
+                .list_disks()
+                .unwrap_or_default();
+            let ch = root
+                .to_string_lossy()
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase());
+            if let Some(d) = disks.iter().find(|dk| {
+                dk.partitions.iter().any(|p| {
+                    p.drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                        .map(|c| c.to_ascii_uppercase())
+                        == ch
+                })
+            }) {
+                persist_operation_checkpoint_required(
+                    &format!("bk-{}", sample_timestamp_utc().replace(':', "-")),
+                    "backup-create",
+                    Some(d.fingerprint.clone()),
+                    &d.fingerprint,
+                    OperationCheckpointKind::BackupScanning,
+                    "Read-only source scan; safe to retry backup.",
+                    None,
+                )?;
+            }
+        }
         let result = create_drive_backup_root(
             &root,
             std::path::Path::new(dest_zip.trim()),
@@ -2368,6 +2416,35 @@ pub async fn restore_drive_backup(
 ) -> Result<BackupRestoreReport, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = validate_live_non_system_root(&dst_drive_root)?;
+        if !dry_run {
+            let disks = WindowsReadOnlyStorageBackend
+                .list_disks()
+                .unwrap_or_default();
+            let ch = root
+                .to_string_lossy()
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase());
+            if let Some(d) = disks.iter().find(|dk| {
+                dk.partitions.iter().any(|p| {
+                    p.drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                        .map(|c| c.to_ascii_uppercase())
+                        == ch
+                })
+            }) {
+                persist_operation_checkpoint_required(
+                    &format!("rst-{}", sample_timestamp_utc().replace(':', "-")),
+                    "backup-restore",
+                    None,
+                    &d.fingerprint,
+                    OperationCheckpointKind::RestoreStaging,
+                    "If interrupted during commit, replay `.xivig-restore-tx-*/journal.jsonl`.",
+                    None,
+                )?;
+            }
+        }
         let result = restore_drive_backup_root(
             std::path::Path::new(zip_path.trim()),
             &root,
