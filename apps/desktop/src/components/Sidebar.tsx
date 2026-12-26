@@ -30,6 +30,21 @@ const NAV_ICONS: Record<NavSection, ReactNode> = {
       <path d="M9 5v14M16 5v14" />
     </svg>
   ),
+  multiboot: (
+    <svg className="xv-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 2v12" />
+      <path d="m8 6 4-4 4 4" />
+      <rect x="5" y="14" width="14" height="7" rx="2" />
+      <path d="M9 17.5h.01M12 17.5h.01M15 17.5h.01" />
+    </svg>
+  ),
+  backup: (
+    <svg className="xv-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <path d="M7 10l5 5 5-5" />
+      <path d="M12 15V3" />
+    </svg>
+  ),
   images: (
     <svg className="xv-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
       <circle cx="12" cy="12" r="9" />
@@ -74,6 +89,8 @@ const PRIMARY_NAV: { id: NavSection; label: string }[] = [
   { id: "deploy", label: "Deploy OS" },
   { id: "clone", label: "Clone & Migrate" },
   { id: "partitions", label: "Partitions" },
+  { id: "multiboot", label: "Multiboot USB" },
+  { id: "backup", label: "Backup & Restore" },
   { id: "images", label: "Images" },
   { id: "devices", label: "Devices & Disks" },
 ];

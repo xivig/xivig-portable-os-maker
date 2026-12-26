@@ -1,5 +1,6 @@
 use crate::events::{
-    map_overall_percent, DeploymentProgressEvent, MultiCloneProgressEvent,
+    map_overall_percent, BackupProgressEvent, DeploymentProgressEvent, MultiCloneProgressEvent,
+    MultibootProgressEvent, BACKUP_PROGRESS_EVENT, MULTIBOOT_PROGRESS_EVENT,
     MULTI_CLONE_PROGRESS_EVENT, PROGRESS_EVENT,
 };
 use crate::worker_client::{
@@ -37,10 +38,15 @@ use windows_engine::execute_partition_operation_streaming;
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::PartitionOperationResult;
 use windows_engine::{
-    build_clone_migration_plan, build_multi_clone_migration_plan, build_partition_operation_plan,
-    collect_used_drive_letters, run_multi_clone_migration_dry_run, run_windows_deployment_dry_run,
-    ActiveJobCancel, CloneMigrationPlan, CloneMode, MultiCloneExecutionReport,
-    MultiCloneMigrationPlan, PartitionAction, PartitionOperationPlan,
+    add_multiboot_images_root, build_clone_migration_plan, build_multi_clone_migration_plan,
+    build_partition_operation_plan, collect_used_drive_letters, create_drive_backup_root,
+    init_multiboot_layout_root, inspect_zip_backup, multiboot_categories,
+    remove_multiboot_image_root, restore_drive_backup_root, run_multi_clone_migration_dry_run,
+    run_windows_deployment_dry_run, scan_multiboot_root, validate_non_system_drive_root,
+    ActiveJobCancel, BackupArchiveSummary, BackupCreateReport, BackupRestoreReport,
+    CloneMigrationPlan, CloneMode, MultiCloneExecutionReport, MultiCloneMigrationPlan,
+    MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo, MultibootDriveStatus,
+    PartitionAction, PartitionOperationPlan,
 };
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
@@ -1465,6 +1471,454 @@ fn sample_timestamp_utc() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("unix:{secs}")
+}
+
+fn run_winforms_dialog_ps(script: &str, label: &str) -> Result<String, PortableOsError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let ps = PathBuf::from(
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+        )
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+        let out = Command::new(ps)
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| {
+                PortableOsError::StorageReadError(format!("{label} dialog failed to launch: {e}"))
+            })?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(PortableOsError::StorageReadError(format!(
+                "{label} dialog exited with {}: {}",
+                out.status.code().unwrap_or(-1),
+                err.trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = script;
+        Err(PortableOsError::InvalidInput(format!(
+            "{label} file dialog is only available on Windows."
+        )))
+    }
+}
+
+fn multiboot_audit_record(
+    plan_id: &str,
+    drive_root: &str,
+    label: &str,
+    status: &str,
+    dry_run: bool,
+    summary: &str,
+) {
+    let rec = JobHistoryRecord {
+        job_id: format!("job-mb-{}", plan_id),
+        plan_id: plan_id.to_string(),
+        target_model: format!("Multiboot Drive {drive_root}"),
+        target_device_id: drive_root.to_string(),
+        target_serial: None,
+        edition_name: label.to_string(),
+        status: status.to_string(),
+        dry_run,
+        timestamp_utc: sample_timestamp_utc(),
+        summary: summary.to_string(),
+        prev_hash: String::new(),
+        record_hash: String::new(),
+    };
+    log_audit_record(&rec);
+}
+
+#[tauri::command]
+pub fn get_multiboot_categories() -> Vec<MultibootCategoryInfo> {
+    multiboot_categories()
+}
+
+#[tauri::command]
+pub async fn pick_multiboot_images() -> Result<Vec<String>, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Select Bootable ISO / IMG / VHD(x) Images for Multiboot USB'
+$dlg.Filter = 'Bootable Images (*.iso;*.img;*.vhd;*.vhdx)|*.iso;*.img;*.vhd;*.vhdx|All files (*.*)|*.*'
+$dlg.Multiselect = $true
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write(($dlg.FileNames -join "`n"))
+}
+"#;
+        let out = run_winforms_dialog_ps(script, "multiboot-picker")?;
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect())
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("multiboot picker failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn scan_multiboot_drive(
+    drive_root: String,
+) -> Result<MultibootDriveStatus, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = validate_non_system_drive_root(&drive_root)?;
+        scan_multiboot_root(&root)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("multiboot scan failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn init_multiboot_layout(
+    drive_root: String,
+) -> Result<MultibootDriveStatus, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = validate_non_system_drive_root(&drive_root)?;
+        let status = init_multiboot_layout_root(&root)?;
+        multiboot_audit_record(
+            &format!("init-{}", sample_timestamp_utc().replace(':', "-")),
+            &status.drive_root,
+            "Init YUMI Layout",
+            "completed",
+            false,
+            "Created YUMI category folders, ventoy/ventoy.json (preserving existing), and Installed.txt.",
+        );
+        Ok(status)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("multiboot init failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn add_multiboot_images(
+    app: tauri::AppHandle,
+    drive_root: String,
+    requests: Vec<MultibootAddRequest>,
+    dry_run: bool,
+) -> Result<MultibootAddReport, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = validate_non_system_drive_root(&drive_root)?;
+        let result = add_multiboot_images_root(&root, &requests, dry_run, |p| {
+            let _ = app.emit(
+                MULTIBOOT_PROGRESS_EVENT,
+                MultibootProgressEvent {
+                    file_name: p.file_name,
+                    file_index: p.file_index,
+                    total_files: p.total_files,
+                    percent: p.percent,
+                    message: p.message,
+                    done: false,
+                    error: None,
+                },
+            );
+        });
+        match &result {
+            Ok(report) => {
+                let msg = format!(
+                    "Multiboot add complete: {} added, {} skipped, {} failed.",
+                    report.added_count, report.skipped_count, report.failed_count
+                );
+                let _ = app.emit(
+                    MULTIBOOT_PROGRESS_EVENT,
+                    MultibootProgressEvent {
+                        file_name: String::new(),
+                        file_index: requests.len(),
+                        total_files: requests.len(),
+                        percent: 100.0,
+                        message: msg.clone(),
+                        done: true,
+                        error: None,
+                    },
+                );
+                multiboot_audit_record(
+                    &format!("add-{}", sample_timestamp_utc().replace(':', "-")),
+                    &report.drive_root,
+                    "Add Multiboot Images",
+                    if report.failed_count == 0 {
+                        "completed"
+                    } else {
+                        "recovery-required"
+                    },
+                    dry_run,
+                    &msg,
+                );
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = app.emit(
+                    MULTIBOOT_PROGRESS_EVENT,
+                    MultibootProgressEvent {
+                        file_name: String::new(),
+                        file_index: 0,
+                        total_files: requests.len(),
+                        percent: 0.0,
+                        message: msg.clone(),
+                        done: true,
+                        error: Some(msg),
+                    },
+                );
+            }
+        }
+        result
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("multiboot add failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn remove_multiboot_image(
+    drive_root: String,
+    category: String,
+    file_name: String,
+) -> Result<MultibootDriveStatus, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = validate_non_system_drive_root(&drive_root)?;
+        let status = remove_multiboot_image_root(&root, &category, &file_name)?;
+        multiboot_audit_record(
+            &format!("rm-{}", sample_timestamp_utc().replace(':', "-")),
+            &status.drive_root,
+            "Remove Multiboot Image",
+            "completed",
+            false,
+            &format!("Removed YUMI\\{category}\\{file_name} and regenerated Installed.txt."),
+        );
+        Ok(status)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("multiboot remove failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn pick_backup_save_zip(
+    default_name: Option<String>,
+) -> Result<Option<String>, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let fname: String = default_name
+            .unwrap_or_else(|| "xivig-usb-backup.zip".to_string())
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+            .collect();
+        let fname = if fname.trim().is_empty() {
+            "xivig-usb-backup.zip".to_string()
+        } else {
+            fname.trim().to_string()
+        };
+        let script = format!(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.SaveFileDialog
+$dlg.Title = 'Save Multiboot USB Backup Archive'
+$dlg.Filter = 'ZIP Backup (*.zip)|*.zip'
+$dlg.FileName = '{fname}'
+$dlg.OverwritePrompt = $true
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
+  [Console]::Out.Write($dlg.FileName)
+}}
+"#
+        );
+        let out = run_winforms_dialog_ps(&script, "backup-save")?;
+        if out.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(out))
+        }
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("backup save dialog failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn pick_backup_open_zip() -> Result<Option<String>, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Select USB Backup Archive (.zip)'
+$dlg.Filter = 'ZIP Backup (*.zip)|*.zip|All files (*.*)|*.*'
+$dlg.Multiselect = $false
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write($dlg.FileName)
+}
+"#;
+        let out = run_winforms_dialog_ps(script, "backup-open")?;
+        if out.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(out))
+        }
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("backup open dialog failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn inspect_backup_zip(zip_path: String) -> Result<BackupArchiveSummary, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (summary, _) = inspect_zip_backup(std::path::Path::new(zip_path.trim()))?;
+        Ok(summary)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("backup inspect failed: {err}")))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn create_drive_backup(
+    app: tauri::AppHandle,
+    src_drive_root: String,
+    dest_zip: String,
+    label: String,
+    fs_name: String,
+    verify: bool,
+    dry_run: bool,
+) -> Result<BackupCreateReport, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = validate_non_system_drive_root(&src_drive_root)?;
+        let result = create_drive_backup_root(
+            &root,
+            std::path::Path::new(dest_zip.trim()),
+            &label,
+            &fs_name,
+            verify,
+            dry_run,
+            |p| {
+                let _ = app.emit(
+                    BACKUP_PROGRESS_EVENT,
+                    BackupProgressEvent {
+                        stage: p.stage,
+                        percent: p.percent,
+                        message: p.message,
+                        done: false,
+                        error: None,
+                    },
+                );
+            },
+        );
+        match &result {
+            Ok(report) => {
+                let _ = app.emit(
+                    BACKUP_PROGRESS_EVENT,
+                    BackupProgressEvent {
+                        stage: "complete".to_string(),
+                        percent: 100.0,
+                        message: report.summary.clone(),
+                        done: true,
+                        error: None,
+                    },
+                );
+                multiboot_audit_record(
+                    &format!("bk-{}", sample_timestamp_utc().replace(':', "-")),
+                    &root.to_string_lossy(),
+                    "USB Backup",
+                    "completed",
+                    dry_run,
+                    &report.summary,
+                );
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = app.emit(
+                    BACKUP_PROGRESS_EVENT,
+                    BackupProgressEvent {
+                        stage: "failed".to_string(),
+                        percent: 0.0,
+                        message: msg.clone(),
+                        done: true,
+                        error: Some(msg),
+                    },
+                );
+            }
+        }
+        result
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("backup create failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn restore_drive_backup(
+    app: tauri::AppHandle,
+    zip_path: String,
+    dst_drive_root: String,
+    verify: bool,
+    dry_run: bool,
+) -> Result<BackupRestoreReport, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = validate_non_system_drive_root(&dst_drive_root)?;
+        let result = restore_drive_backup_root(
+            std::path::Path::new(zip_path.trim()),
+            &root,
+            verify,
+            dry_run,
+            |p| {
+                let _ = app.emit(
+                    BACKUP_PROGRESS_EVENT,
+                    BackupProgressEvent {
+                        stage: p.stage,
+                        percent: p.percent,
+                        message: p.message,
+                        done: false,
+                        error: None,
+                    },
+                );
+            },
+        );
+        match &result {
+            Ok(report) => {
+                let _ = app.emit(
+                    BACKUP_PROGRESS_EVENT,
+                    BackupProgressEvent {
+                        stage: "complete".to_string(),
+                        percent: 100.0,
+                        message: report.summary.clone(),
+                        done: true,
+                        error: None,
+                    },
+                );
+                multiboot_audit_record(
+                    &format!("rst-{}", sample_timestamp_utc().replace(':', "-")),
+                    &root.to_string_lossy(),
+                    "USB Restore",
+                    if report.mismatched_files.is_empty() {
+                        "completed"
+                    } else {
+                        "recovery-required"
+                    },
+                    dry_run,
+                    &report.summary,
+                );
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = app.emit(
+                    BACKUP_PROGRESS_EVENT,
+                    BackupProgressEvent {
+                        stage: "failed".to_string(),
+                        percent: 0.0,
+                        message: msg.clone(),
+                        done: true,
+                        error: Some(msg),
+                    },
+                );
+            }
+        }
+        result
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("backup restore failed: {err}")))?
 }
 
 #[cfg(test)]

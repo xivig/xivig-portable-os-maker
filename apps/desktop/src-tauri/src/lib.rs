@@ -46,7 +46,18 @@ pub fn run() {
         commands::cancel_active_job,
         commands::get_job_history,
         commands::get_audit_chain_status,
-        commands::get_recovery_diagnoses
+        commands::get_recovery_diagnoses,
+        commands::get_multiboot_categories,
+        commands::pick_multiboot_images,
+        commands::scan_multiboot_drive,
+        commands::init_multiboot_layout,
+        commands::add_multiboot_images,
+        commands::remove_multiboot_image,
+        commands::pick_backup_save_zip,
+        commands::pick_backup_open_zip,
+        commands::inspect_backup_zip,
+        commands::create_drive_backup,
+        commands::restore_drive_backup
     ]);
 
     #[cfg(all(
@@ -79,7 +90,18 @@ pub fn run() {
         commands::cancel_active_job,
         commands::get_job_history,
         commands::get_audit_chain_status,
-        commands::get_recovery_diagnoses
+        commands::get_recovery_diagnoses,
+        commands::get_multiboot_categories,
+        commands::pick_multiboot_images,
+        commands::scan_multiboot_drive,
+        commands::init_multiboot_layout,
+        commands::add_multiboot_images,
+        commands::remove_multiboot_image,
+        commands::pick_backup_save_zip,
+        commands::pick_backup_open_zip,
+        commands::inspect_backup_zip,
+        commands::create_drive_backup,
+        commands::restore_drive_backup
     ]);
 
     #[cfg(feature = "experimental-destructive-tools")]
@@ -110,7 +132,18 @@ pub fn run() {
         commands::cancel_active_job,
         commands::get_job_history,
         commands::get_audit_chain_status,
-        commands::get_recovery_diagnoses
+        commands::get_recovery_diagnoses,
+        commands::get_multiboot_categories,
+        commands::pick_multiboot_images,
+        commands::scan_multiboot_drive,
+        commands::init_multiboot_layout,
+        commands::add_multiboot_images,
+        commands::remove_multiboot_image,
+        commands::pick_backup_save_zip,
+        commands::pick_backup_open_zip,
+        commands::inspect_backup_zip,
+        commands::create_drive_backup,
+        commands::restore_drive_backup
     ]);
 
     builder

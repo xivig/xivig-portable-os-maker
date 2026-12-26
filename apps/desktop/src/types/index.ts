@@ -14,6 +14,8 @@ export type NavSection =
   | "deploy"
   | "clone"
   | "partitions"
+  | "multiboot"
+  | "backup"
   | "images"
   | "devices"
   | "history"
@@ -425,5 +427,106 @@ export interface AuditChainStatus {
   chainedRecords: number;
   legacyUnhashedRecords: number;
   valid: boolean;
+  error: string | null;
+}
+
+export interface MultibootCategoryInfo {
+  id: string;
+  label: string;
+  color: string;
+}
+
+export interface MultibootInstalledItem {
+  category: string;
+  fileName: string;
+  sizeBytes: number;
+  relativePath: string;
+}
+
+export interface MultibootDriveStatus {
+  driveRoot: string;
+  hasYumiDir: boolean;
+  hasVentoyDir: boolean;
+  hasVentoyJson: boolean;
+  installedCount: number;
+  totalImageBytes: number;
+  items: MultibootInstalledItem[];
+}
+
+export interface MultibootAddRequest {
+  sourcePath: string;
+  category: string | null;
+}
+
+export interface MultibootCopyOutcome {
+  fileName: string;
+  category: string;
+  ok: boolean;
+  skipped: boolean;
+  bytesCopied: number;
+  message: string;
+}
+
+export interface MultibootAddReport {
+  driveRoot: string;
+  dryRun: boolean;
+  addedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  outcomes: MultibootCopyOutcome[];
+  driveStatus: MultibootDriveStatus;
+}
+
+export interface MultibootProgressEvent {
+  fileName: string;
+  fileIndex: number;
+  totalFiles: number;
+  percent: number;
+  message: string;
+  done: boolean;
+  error: string | null;
+}
+
+export interface BackupArchiveSummary {
+  archivePath: string;
+  format: string;
+  label: string;
+  fs: string;
+  hasVentoy: boolean;
+  hasYumi: boolean;
+  fileCount: number;
+  totalBytes: number;
+  archiveSizeBytes: number;
+  manifestEntries: number;
+}
+
+export interface BackupCreateReport {
+  archivePath: string;
+  dryRun: boolean;
+  fileCount: number;
+  totalBytes: number;
+  archiveSizeBytes: number;
+  verified: boolean;
+  hasVentoy: boolean;
+  hasYumi: boolean;
+  summary: string;
+}
+
+export interface BackupRestoreReport {
+  archivePath: string;
+  targetRoot: string;
+  dryRun: boolean;
+  restoredFiles: number;
+  verifiedFiles: number;
+  mismatchedFiles: string[];
+  totalBytes: number;
+  summary: string;
+}
+
+export interface BackupProgressEvent {
+  stage: string;
+  percent: number;
+  message: string;
+  done: boolean;
   error: string | null;
 }

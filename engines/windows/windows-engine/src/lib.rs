@@ -3,12 +3,19 @@
 //! Coordinates strict disk revalidation, GPT DiskPart script generation, DISM image apply,
 //! isolated BCDBoot UEFI setup, offline WinRE registration, and post-deployment verification.
 
+pub mod backup;
 pub mod clone;
 pub mod diskpart;
 pub mod drivers;
+pub mod multiboot;
 pub mod partition_ops;
 pub mod real_runner;
 
+pub use backup::{
+    collect_backup_tree, create_drive_backup_root, inspect_zip_backup, restore_drive_backup_root,
+    BackupArchiveSummary, BackupCreateReport, BackupFileEntry, BackupManifest, BackupProgress,
+    BackupRestoreReport, BACKUP_FORMAT_V1, BACKUP_MANIFEST_NAME,
+};
 use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
 pub use clone::{
     build_clone_migration_plan, build_clone_migration_plan_with_letters,
@@ -27,6 +34,13 @@ pub use diskpart::{
     PartitionMediaStrategy,
 };
 use dism_adapter::{build_apply_image_args, DismApplyRequest};
+pub use multiboot::{
+    add_multiboot_images_root, init_multiboot_layout_root, match_distro_category,
+    multiboot_categories, remove_multiboot_image_root, safe_rel_path, scan_multiboot_root,
+    validate_category, validate_non_system_drive_root, MultibootAddReport, MultibootAddRequest,
+    MultibootCategoryInfo, MultibootCopyOutcome, MultibootDriveStatus, MultibootInstalledItem,
+    MultibootProgress, MULTIBOOT_EXTENSIONS,
+};
 pub use partition_ops::{
     build_partition_operation_plan, execute_partition_operation_streaming, PartitionAction,
     PartitionCreateKind, PartitionFs, PartitionOperationPlan, PartitionOperationResult,

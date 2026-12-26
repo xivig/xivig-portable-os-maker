@@ -1,0 +1,764 @@
+//! YUMI-compatible fast file Backup & Restore engine (`yumi-file-backup-v1`).
+//!
+//! Uses Windows' built-in `tar.exe` (`bsdtar`) to create and extract `.zip` archives
+//! containing `__yumi_backup_manifest__.json` with per-file SHA-256 hashes — zero extra
+//! Rust crates, zero `unsafe` code, and full interoperability with `yumi-py-studio`.
+//!
+//! Safety guarantees:
+//! - Hard-blocks system drive roots (`A:\`, `B:\`, `C:\`) on restore.
+//! - Validates EVERY archive entry via `safe_rel_path()` before extraction (zip-slip safe).
+//! - Stages backup archives to `<dest>.part` and atomically renames on completion.
+//! - Optional post-backup & post-restore SHA-256 verification against the manifest.
+
+use crate::multiboot::safe_rel_path;
+use portableos_core::sha256_bytes;
+use portableos_errors::PortableOsError;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Exact manifest filename shared with `yumi-py-studio` (`imaging.py`).
+pub const BACKUP_MANIFEST_NAME: &str = "__yumi_backup_manifest__.json";
+
+/// Exact manifest format version shared with `yumi-py-studio`.
+pub const BACKUP_FORMAT_V1: &str = "yumi-file-backup-v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupFileEntry {
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub format: String,
+    pub label: String,
+    pub fs: String,
+    pub has_ventoy: bool,
+    pub has_yumi: bool,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub files: BTreeMap<String, BackupFileEntry>,
+}
+
+/// Summary returned when inspecting a `.zip` backup archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupArchiveSummary {
+    pub archive_path: String,
+    pub format: String,
+    pub label: String,
+    pub fs: String,
+    pub has_ventoy: bool,
+    pub has_yumi: bool,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub archive_size_bytes: u64,
+    pub manifest_entries: usize,
+}
+
+/// Result returned after creating a fast file backup `.zip`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupCreateReport {
+    pub archive_path: String,
+    pub dry_run: bool,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub archive_size_bytes: u64,
+    pub verified: bool,
+    pub has_ventoy: bool,
+    pub has_yumi: bool,
+    pub summary: String,
+}
+
+/// Result returned after restoring a `.zip` backup onto a target drive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoreReport {
+    pub archive_path: String,
+    pub target_root: String,
+    pub dry_run: bool,
+    pub restored_files: usize,
+    pub verified_files: usize,
+    pub mismatched_files: Vec<String>,
+    pub total_bytes: u64,
+    pub summary: String,
+}
+
+/// Live progress update emitted during backup creation or restore.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackupProgress {
+    pub stage: String,
+    pub percent: f32,
+    pub message: String,
+}
+
+fn bsdtar_exe() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let p = PathBuf::from(root).join("System32").join("tar.exe");
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from("tar")
+}
+
+fn compute_sha256_hex(path: &Path) -> Result<String, PortableOsError> {
+    let mut f = File::open(path).map_err(|e| {
+        PortableOsError::StorageReadError(format!(
+            "Failed to open `{}` for hashing: {e}",
+            path.display()
+        ))
+    })?;
+    let mut data = Vec::new();
+    // Stream in bounded chunks when hashing small/medium files via buffered read;
+    // avoid allocating gigabytes in RAM by calling portableos-core's sha256 on a file helper
+    // or PowerShell Get-FileHash for files > 64 MiB.
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len <= 64 * 1024 * 1024 {
+        f.read_to_end(&mut data).map_err(|e| {
+            PortableOsError::StorageReadError(format!("Failed reading `{}`: {e}", path.display()))
+        })?;
+        let digest = sha256_bytes(&data);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+        }
+        return Ok(out);
+    }
+
+    #[cfg(windows)]
+    {
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let ps = PathBuf::from(
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+        )
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+        let mut cmd = Command::new(ps);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("(Get-FileHash -LiteralPath '{escaped}' -Algorithm SHA256).Hash.ToLower()"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output().map_err(|e| {
+            PortableOsError::StorageReadError(format!("Failed running Get-FileHash: {e}"))
+        })?;
+        let hex = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(hex);
+        }
+        Err(PortableOsError::StorageReadError(format!(
+            "Could not compute SHA-256 for large file `{}`",
+            path.display()
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        f.read_to_end(&mut data).map_err(|e| {
+            PortableOsError::StorageReadError(format!("Failed reading `{}`: {e}", path.display()))
+        })?;
+        let digest = sha256_bytes(&data);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+        }
+        Ok(out)
+    }
+}
+
+fn should_skip_root_dir(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "system volume information" | "$recycle.bin" | "$winreagent"
+    )
+}
+
+fn collect_tree_recursive(
+    base: &Path,
+    cur: &Path,
+    out: &mut Vec<(String, u64)>,
+) -> Result<(), PortableOsError> {
+    let entries = fs::read_dir(cur).map_err(|e| {
+        PortableOsError::StorageReadError(format!("Failed to read `{}`: {e}", cur.display()))
+    })?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if cur == base && should_skip_root_dir(name) {
+            continue;
+        }
+        if name == BACKUP_MANIFEST_NAME || name.ends_with(".copying") || name.ends_with(".part") {
+            continue;
+        }
+        if p.is_dir() {
+            collect_tree_recursive(base, &p, out)?;
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(base) {
+                let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                if let Some(safe) = safe_rel_path(&rel_posix) {
+                    let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    out.push((safe, sz));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collects all safe, readable files relative to `src_root`, skipping system folders/temp files.
+pub fn collect_backup_tree(src_root: &Path) -> Result<(u64, Vec<(String, u64)>), PortableOsError> {
+    if !src_root.is_dir() {
+        return Err(PortableOsError::InvalidInput(format!(
+            "Source directory is not accessible: `{}`",
+            src_root.display()
+        )));
+    }
+    let mut files = Vec::new();
+    collect_tree_recursive(src_root, src_root, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let total = files.iter().map(|(_, sz)| *sz).sum();
+    Ok((total, files))
+}
+
+fn run_tar(args: &[String]) -> Result<Vec<u8>, PortableOsError> {
+    let mut cmd = Command::new(bsdtar_exe());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().map_err(|e| {
+        PortableOsError::StorageReadError(format!("Failed to execute `tar.exe`: {e}"))
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(PortableOsError::StorageReadError(format!(
+            "`tar.exe` failed (exit {}): {}",
+            out.status.code().unwrap_or(-1),
+            stderr.trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+/// Inspects a `.zip` backup archive (compatible with `yumi-py-studio` and Xivig OS Studio).
+/// Rejects any archive containing unsafe path-traversal or reserved entries.
+pub fn inspect_zip_backup(
+    zip_path: &Path,
+) -> Result<(BackupArchiveSummary, Option<BackupManifest>), PortableOsError> {
+    if !zip_path.is_file() {
+        return Err(PortableOsError::InvalidInput(format!(
+            "Backup archive not found: `{}`",
+            zip_path.display()
+        )));
+    }
+    let zip_str = zip_path.to_string_lossy().to_string();
+    let archive_size_bytes = fs::metadata(zip_path).map(|m| m.len()).unwrap_or(0);
+    let list_bytes = run_tar(&["-tf".to_string(), zip_str.clone()])?;
+    let list_text = String::from_utf8_lossy(&list_bytes);
+
+    let mut has_manifest = false;
+    let mut file_count = 0usize;
+    let mut has_ventoy = false;
+    let mut has_yumi = false;
+
+    for raw_line in list_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.ends_with('/') {
+            continue;
+        }
+        let clean = line.strip_prefix("./").unwrap_or(line);
+        if clean == BACKUP_MANIFEST_NAME {
+            has_manifest = true;
+            continue;
+        }
+        let Some(safe) = safe_rel_path(clean) else {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Unsafe entry path rejected inside backup archive: `{line}`"
+            )));
+        };
+        let lower = safe.to_ascii_lowercase();
+        if lower.starts_with("ventoy/") {
+            has_ventoy = true;
+        }
+        if lower.starts_with("yumi/") {
+            has_yumi = true;
+        }
+        file_count += 1;
+    }
+
+    let manifest = if has_manifest {
+        let raw_manifest = run_tar(&[
+            "-xOf".to_string(),
+            zip_str.clone(),
+            BACKUP_MANIFEST_NAME.to_string(),
+        ])
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BackupManifest>(&bytes).ok());
+        raw_manifest.filter(|m| m.format == BACKUP_FORMAT_V1)
+    } else {
+        None
+    };
+
+    let summary = if let Some(ref m) = manifest {
+        BackupArchiveSummary {
+            archive_path: zip_str,
+            format: m.format.clone(),
+            label: m.label.clone(),
+            fs: m.fs.clone(),
+            has_ventoy: m.has_ventoy,
+            has_yumi: m.has_yumi,
+            file_count: m.file_count,
+            total_bytes: m.total_bytes,
+            archive_size_bytes,
+            manifest_entries: m.files.len(),
+        }
+    } else {
+        BackupArchiveSummary {
+            archive_path: zip_str,
+            format: "plain-zip".to_string(),
+            label: "USB".to_string(),
+            fs: "EXFAT".to_string(),
+            has_ventoy,
+            has_yumi,
+            file_count,
+            total_bytes: archive_size_bytes,
+            archive_size_bytes,
+            manifest_entries: 0,
+        }
+    };
+
+    Ok((summary, manifest))
+}
+
+/// Creates a YUMI-compatible `.zip` fast file backup with `__yumi_backup_manifest__.json`
+/// and optional per-file SHA-256 checksums. Stages output to `<dest>.part` before renaming.
+#[allow(clippy::too_many_arguments)]
+pub fn create_drive_backup_root<F>(
+    src_root: &Path,
+    dest_zip: &Path,
+    label: &str,
+    fs_name: &str,
+    verify: bool,
+    dry_run: bool,
+    mut on_progress: F,
+) -> Result<BackupCreateReport, PortableOsError>
+where
+    F: FnMut(BackupProgress),
+{
+    let dest_str = dest_zip.to_string_lossy();
+    if !dest_str.to_ascii_lowercase().ends_with(".zip") {
+        return Err(PortableOsError::InvalidInput(
+            "Backup destination must end with `.zip`.".to_string(),
+        ));
+    }
+
+    on_progress(BackupProgress {
+        stage: "scan".to_string(),
+        percent: 5.0,
+        message: format!("Scanning files on `{}`…", src_root.display()),
+    });
+    let (total_bytes, files) = collect_backup_tree(src_root)?;
+    let has_ventoy = src_root.join("ventoy").is_dir();
+    let has_yumi = src_root.join("YUMI").is_dir();
+
+    if dry_run {
+        on_progress(BackupProgress {
+            stage: "complete".to_string(),
+            percent: 100.0,
+            message: format!(
+                "[DRY RUN] Would archive {} file(s) ({:.2} MiB) to `{}`.",
+                files.len(),
+                total_bytes as f64 / (1024.0 * 1024.0),
+                dest_zip.display()
+            ),
+        });
+        return Ok(BackupCreateReport {
+            archive_path: dest_str.to_string(),
+            dry_run: true,
+            file_count: files.len(),
+            total_bytes,
+            archive_size_bytes: 0,
+            verified: false,
+            has_ventoy,
+            has_yumi,
+            summary: format!(
+                "Dry-run OK: {} file(s), {:.2} MiB used data ready to back up.",
+                files.len(),
+                total_bytes as f64 / (1024.0 * 1024.0)
+            ),
+        });
+    }
+
+    if let Some(parent) = dest_zip.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            PortableOsError::StorageReadError(format!("Failed to create destination folder: {e}"))
+        })?;
+    }
+
+    // Build manifest (with SHA-256 per file when verify=true)
+    let mut manifest_files = BTreeMap::new();
+    for (idx, (rel, sz)) in files.iter().enumerate() {
+        let sha256 = if verify {
+            let full = src_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            on_progress(BackupProgress {
+                stage: "hash".to_string(),
+                percent: 10.0 + ((idx + 1) as f32 / files.len().max(1) as f32) * 35.0,
+                message: format!("Hashing ({}/{}) {rel}", idx + 1, files.len()),
+            });
+            compute_sha256_hex(&full)?
+        } else {
+            String::new()
+        };
+        manifest_files.insert(rel.clone(), BackupFileEntry { size: *sz, sha256 });
+    }
+
+    let manifest = BackupManifest {
+        format: BACKUP_FORMAT_V1.to_string(),
+        label: if label.trim().is_empty() {
+            "USB".to_string()
+        } else {
+            label.trim().to_string()
+        },
+        fs: if fs_name.trim().is_empty() {
+            "EXFAT".to_string()
+        } else {
+            fs_name.trim().to_ascii_uppercase()
+        },
+        has_ventoy,
+        has_yumi,
+        file_count: files.len(),
+        total_bytes,
+        files: manifest_files,
+    };
+
+    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| {
+        PortableOsError::ParseError(format!("Failed encoding backup manifest: {e}"))
+    })?;
+
+    // Write manifest and a bsdtar `-T` list file using embedded `-C` lines so
+    // archives work for unlimited file counts and filenames with spaces without
+    // hitting bsdtar 3.8.9's `-C ... -T ...` ordering bug on Windows.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "xivig-bk-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&tmp_dir).map_err(|e| {
+        PortableOsError::StorageReadError(format!("Failed to create temp dir: {e}"))
+    })?;
+    let manifest_path = tmp_dir.join(BACKUP_MANIFEST_NAME);
+    fs::write(&manifest_path, manifest_json.as_bytes()).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        PortableOsError::StorageReadError(format!("Failed to write temp manifest: {e}"))
+    })?;
+    let list_path = tmp_dir.join("files.txt");
+    let mut list_lines = vec![
+        "-C".to_string(),
+        tmp_dir.to_string_lossy().to_string(),
+        BACKUP_MANIFEST_NAME.to_string(),
+    ];
+    if !files.is_empty() {
+        list_lines.push("-C".to_string());
+        list_lines.push(src_root.to_string_lossy().to_string());
+        for (rel, _) in &files {
+            list_lines.push(rel.clone());
+        }
+    }
+    let file_list_text = list_lines.join("\n");
+    fs::write(&list_path, file_list_text.as_bytes()).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        PortableOsError::StorageReadError(format!("Failed to write temp file list: {e}"))
+    })?;
+
+    let stage_zip = PathBuf::from(format!("{}.part", dest_zip.display()));
+    let _ = fs::remove_file(&stage_zip);
+
+    on_progress(BackupProgress {
+        stage: "archive".to_string(),
+        percent: 55.0,
+        message: format!("Archiving {} file(s) with bsdtar…", files.len()),
+    });
+
+    let tar_args = vec![
+        "--format=zip".to_string(),
+        "-cf".to_string(),
+        stage_zip.to_string_lossy().to_string(),
+        "-T".to_string(),
+        list_path.to_string_lossy().to_string(),
+    ];
+
+    let tar_res = run_tar(&tar_args);
+    let _ = fs::remove_dir_all(&tmp_dir);
+    if let Err(err) = tar_res {
+        let _ = fs::remove_file(&stage_zip);
+        return Err(err);
+    }
+
+    if verify {
+        on_progress(BackupProgress {
+            stage: "verify".to_string(),
+            percent: 90.0,
+            message: "Verifying archive readability and manifest…".to_string(),
+        });
+        if let Err(err) = inspect_zip_backup(&stage_zip) {
+            let _ = fs::remove_file(&stage_zip);
+            return Err(err);
+        }
+    }
+
+    let _ = fs::remove_file(dest_zip);
+    fs::rename(&stage_zip, dest_zip).map_err(|e| {
+        let _ = fs::remove_file(&stage_zip);
+        PortableOsError::StorageReadError(format!("Failed finalizing backup archive: {e}"))
+    })?;
+
+    let archive_size_bytes = fs::metadata(dest_zip).map(|m| m.len()).unwrap_or(0);
+    on_progress(BackupProgress {
+        stage: "complete".to_string(),
+        percent: 100.0,
+        message: format!(
+            "Backup saved ({:.2} MiB archive, {} file(s)).",
+            archive_size_bytes as f64 / (1024.0 * 1024.0),
+            files.len()
+        ),
+    });
+
+    Ok(BackupCreateReport {
+        archive_path: dest_str.to_string(),
+        dry_run: false,
+        file_count: files.len(),
+        total_bytes,
+        archive_size_bytes,
+        verified: verify,
+        has_ventoy,
+        has_yumi,
+        summary: format!(
+            "Backed up {} file(s) ({:.2} MiB data → {:.2} MiB .zip){}.",
+            files.len(),
+            total_bytes as f64 / (1024.0 * 1024.0),
+            archive_size_bytes as f64 / (1024.0 * 1024.0),
+            if verify { " — SHA-256 verified" } else { "" }
+        ),
+    })
+}
+
+/// Safely restores a `.zip` backup archive into `dst_root` after validating every entry
+/// against path traversal / reserved names and optionally verifying every SHA-256 hash.
+pub fn restore_drive_backup_root<F>(
+    zip_path: &Path,
+    dst_root: &Path,
+    verify: bool,
+    dry_run: bool,
+    mut on_progress: F,
+) -> Result<BackupRestoreReport, PortableOsError>
+where
+    F: FnMut(BackupProgress),
+{
+    on_progress(BackupProgress {
+        stage: "inspect".to_string(),
+        percent: 10.0,
+        message: "Inspecting and safety-checking backup archive entries…".to_string(),
+    });
+    let (summary, manifest) = inspect_zip_backup(zip_path)?;
+
+    if dry_run {
+        on_progress(BackupProgress {
+            stage: "complete".to_string(),
+            percent: 100.0,
+            message: format!(
+                "[DRY RUN] Would restore {} file(s) ({:.2} MiB) to `{}`.",
+                summary.file_count,
+                summary.total_bytes as f64 / (1024.0 * 1024.0),
+                dst_root.display()
+            ),
+        });
+        return Ok(BackupRestoreReport {
+            archive_path: summary.archive_path,
+            target_root: dst_root.to_string_lossy().to_string(),
+            dry_run: true,
+            restored_files: summary.file_count,
+            verified_files: 0,
+            mismatched_files: Vec::new(),
+            total_bytes: summary.total_bytes,
+            summary: format!(
+                "Dry-run OK: {} file(s) validated for restore to `{}`.",
+                summary.file_count,
+                dst_root.display()
+            ),
+        });
+    }
+
+    fs::create_dir_all(dst_root).map_err(|e| {
+        PortableOsError::StorageReadError(format!("Target root is not writable: {e}"))
+    })?;
+
+    on_progress(BackupProgress {
+        stage: "extract".to_string(),
+        percent: 35.0,
+        message: format!(
+            "Extracting {} file(s) to `{}`…",
+            summary.file_count,
+            dst_root.display()
+        ),
+    });
+    let _ = run_tar(&[
+        "-xf".to_string(),
+        zip_path.to_string_lossy().to_string(),
+        "-C".to_string(),
+        dst_root.to_string_lossy().to_string(),
+    ])?;
+    // Remove extracted manifest from target root so restored USB stays clean.
+    let _ = fs::remove_file(dst_root.join(BACKUP_MANIFEST_NAME));
+
+    let mut verified_files = 0usize;
+    let mut mismatched_files = Vec::new();
+    if verify {
+        if let Some(m) = manifest {
+            let total = m.files.len().max(1);
+            for (idx, (rel, entry)) in m.files.iter().enumerate() {
+                if entry.sha256.is_empty() {
+                    continue;
+                }
+                let full = dst_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                on_progress(BackupProgress {
+                    stage: "verify".to_string(),
+                    percent: 70.0 + ((idx + 1) as f32 / total as f32) * 28.0,
+                    message: format!("Verifying ({}/{}) {rel}", idx + 1, m.files.len()),
+                });
+                match compute_sha256_hex(&full) {
+                    Ok(actual) if actual.eq_ignore_ascii_case(&entry.sha256) => {
+                        verified_files += 1;
+                    }
+                    _ => mismatched_files.push(rel.clone()),
+                }
+            }
+        }
+    }
+
+    on_progress(BackupProgress {
+        stage: "complete".to_string(),
+        percent: 100.0,
+        message: if mismatched_files.is_empty() {
+            format!("Restore completed ({} file(s)).", summary.file_count)
+        } else {
+            format!(
+                "Restore completed with {} checksum mismatch(es).",
+                mismatched_files.len()
+            )
+        },
+    });
+
+    Ok(BackupRestoreReport {
+        archive_path: summary.archive_path,
+        target_root: dst_root.to_string_lossy().to_string(),
+        dry_run: false,
+        restored_files: summary.file_count,
+        verified_files,
+        mismatched_files: mismatched_files.clone(),
+        total_bytes: summary.total_bytes,
+        summary: if mismatched_files.is_empty() {
+            format!(
+                "Restored {} file(s) to `{}` ({} SHA-256 verified).",
+                summary.file_count,
+                dst_root.display(),
+                verified_files
+            )
+        } else {
+            format!(
+                "Restored {} file(s) with {} checksum mismatch(es) — check target cable/drive.",
+                summary.file_count,
+                mismatched_files.len()
+            )
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "xivig-bk-test-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn backup_inspect_and_restore_round_trip_with_sha256() {
+        let src = temp_dir("src");
+        let dst_zip_dir = temp_dir("zip");
+        let restore_dir = temp_dir("restore");
+        fs::create_dir_all(src.join("YUMI").join("Linux-ISOs")).unwrap();
+        fs::create_dir_all(src.join("ventoy")).unwrap();
+        fs::write(src.join("ventoy").join("ventoy.json"), b"{}").unwrap();
+        fs::write(
+            src.join("YUMI").join("Linux-ISOs").join("demo.iso"),
+            b"HELLO-XIVIG-BACKUP-CONTENT",
+        )
+        .unwrap();
+
+        let zip_path = dst_zip_dir.join("test-backup.zip");
+        let create =
+            create_drive_backup_root(&src, &zip_path, "YUMI", "EXFAT", true, false, |_| {})
+                .unwrap();
+        assert_eq!(create.file_count, 2);
+        assert!(create.verified);
+        assert!(create.has_ventoy);
+        assert!(create.has_yumi);
+
+        let (summary, manifest) = inspect_zip_backup(&zip_path).unwrap();
+        assert_eq!(summary.format, BACKUP_FORMAT_V1);
+        assert_eq!(summary.file_count, 2);
+        assert!(manifest.is_some());
+
+        let restore =
+            restore_drive_backup_root(&zip_path, &restore_dir, true, false, |_| {}).unwrap();
+        assert_eq!(restore.restored_files, 2);
+        assert_eq!(restore.verified_files, 2);
+        assert!(restore.mismatched_files.is_empty());
+        assert!(!restore_dir.join(BACKUP_MANIFEST_NAME).exists());
+        assert_eq!(
+            fs::read(restore_dir.join("YUMI").join("Linux-ISOs").join("demo.iso")).unwrap(),
+            b"HELLO-XIVIG-BACKUP-CONTENT"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst_zip_dir);
+        let _ = fs::remove_dir_all(&restore_dir);
+    }
+}

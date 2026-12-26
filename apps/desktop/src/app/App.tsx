@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { Sidebar } from "../components/Sidebar";
+import { BackupRestoreView } from "../features/backup/BackupRestoreView";
 import { CloneMigrateView } from "../features/clone/CloneMigrateView";
 import { DashboardView } from "../features/dashboard/DashboardView";
 import { DeployView } from "../features/deployment/DeployView";
 import { DevicesView } from "../features/devices/DevicesView";
 import { ImagesView } from "../features/images/ImagesView";
 import { HistoryView } from "../features/jobs/HistoryView";
+import { MultibootView } from "../features/multiboot/MultibootView";
 import { PartitionsView } from "../features/partitions/PartitionsView";
 import { RecoveryView } from "../features/recovery/RecoveryView";
 import { AboutView } from "../features/settings/AboutView";
@@ -30,6 +32,14 @@ const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
   partitions: {
     title: "Partition Utility",
     subtitle: "Safe DiskPart manager for GPT/MBR, create, format, resize & clean",
+  },
+  multiboot: {
+    title: "Multiboot USB",
+    subtitle: "YUMI-compatible ISO/IMG/VHD(x) category manager & Ventoy config",
+  },
+  backup: {
+    title: "Backup & Restore",
+    subtitle: "Fast yumi-file-backup-v1 .zip archives with SHA-256 verification",
   },
   images: {
     title: "Images",
@@ -169,6 +179,8 @@ export default function App() {
             {activeSection === "deploy" && <DeployView />}
             {activeSection === "clone" && <CloneMigrateView />}
             {activeSection === "partitions" && <PartitionsView />}
+            {activeSection === "multiboot" && <MultibootView />}
+            {activeSection === "backup" && <BackupRestoreView />}
             {activeSection === "images" && <ImagesView />}
             {activeSection === "devices" && <DevicesView />}
             {activeSection === "history" && <HistoryView />}

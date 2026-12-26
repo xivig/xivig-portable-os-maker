@@ -8,6 +8,34 @@ pub const PROGRESS_EVENT: &str = "deployment-progress";
 /// Event name emitted per destination disk during concurrent multi-disk clone/migration batches.
 pub const MULTI_CLONE_PROGRESS_EVENT: &str = "multi-clone-progress";
 
+/// Event name emitted while copying ISO/IMG/VHD(x) images into a YUMI multiboot USB.
+pub const MULTIBOOT_PROGRESS_EVENT: &str = "multiboot-progress";
+
+/// Event name emitted during fast `.zip` backup creation or restore.
+pub const BACKUP_PROGRESS_EVENT: &str = "backup-progress";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultibootProgressEvent {
+    pub file_name: String,
+    pub file_index: usize,
+    pub total_files: usize,
+    pub percent: f32,
+    pub message: String,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupProgressEvent {
+    pub stage: String,
+    pub percent: f32,
+    pub message: String,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentProgressEvent {

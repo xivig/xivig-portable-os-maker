@@ -3952,6 +3952,7 @@ dependencies = [
  "portableos-verification",
  "portableos-win-privilege",
  "serde",
+ "serde_json",
  "tracing",
  "windows-recovery",
 ]

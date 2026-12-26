@@ -20,6 +20,7 @@ dism-adapter = { path = "../dism-adapter" }
 bcdboot-adapter = { path = "../bcdboot-adapter" }
 windows-recovery = { path = "../windows-recovery" }
 serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

@@ -3,11 +3,18 @@ import type {
   AppInfo,
   ApprovalPlanRequest,
   AuditChainStatus,
+  BackupArchiveSummary,
+  BackupCreateReport,
+  BackupRestoreReport,
   CloneExecutionReport,
   CloneMigrationPlan,
   CloneMode,
   MultiCloneExecutionReport,
   MultiCloneMigrationPlan,
+  MultibootAddReport,
+  MultibootAddRequest,
+  MultibootCategoryInfo,
+  MultibootDriveStatus,
   CompatibilityCheck,
   DeploymentPlan,
   DiskInfo,
@@ -1023,5 +1030,116 @@ export async function runLinuxDryRun(params: {
     editionIndex: params.editionIndex,
     deviceId: params.disk.fingerprint.deviceId,
     installMethod: params.installMethod,
+  });
+}
+
+export async function getMultibootCategories(): Promise<MultibootCategoryInfo[]> {
+  if (!isTauriRuntime()) {
+    return [
+      { id: "Linux-ISOs", label: "Linux", color: "#f59e42" },
+      { id: "Tiny-Distros", label: "Tiny", color: "#6ee7b7" },
+      { id: "Anonymous-Browsers", label: "Anon", color: "#818cf8" },
+      { id: "AntiVirus-Utilities", label: "Antivirus", color: "#f87171" },
+      { id: "System-Tools", label: "System", color: "#4f8ef7" },
+      { id: "Penetration-Testing", label: "PenTest", color: "#e879f9" },
+      { id: "Windows-Installers", label: "Windows", color: "#38bdf8" },
+      { id: "Windows-PE", label: "WinPE", color: "#fb923c" },
+      { id: "Windows-On-VHD", label: "WinVHD", color: "#2dd4bf" },
+      { id: "Other-OS", label: "Other", color: "#94a3b8" },
+    ];
+  }
+  return invoke<MultibootCategoryInfo[]>("get_multiboot_categories");
+}
+
+export async function pickMultibootImages(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("pick_multiboot_images");
+}
+
+export async function scanMultibootDrive(
+  driveRoot: string
+): Promise<MultibootDriveStatus> {
+  return invoke<MultibootDriveStatus>("scan_multiboot_drive", { driveRoot });
+}
+
+export async function initMultibootLayout(
+  driveRoot: string
+): Promise<MultibootDriveStatus> {
+  return invoke<MultibootDriveStatus>("init_multiboot_layout", { driveRoot });
+}
+
+export async function addMultibootImages(params: {
+  driveRoot: string;
+  requests: MultibootAddRequest[];
+  dryRun: boolean;
+}): Promise<MultibootAddReport> {
+  return invoke<MultibootAddReport>("add_multiboot_images", {
+    driveRoot: params.driveRoot,
+    requests: params.requests,
+    dryRun: params.dryRun,
+  });
+}
+
+export async function removeMultibootImage(params: {
+  driveRoot: string;
+  category: string;
+  fileName: string;
+}): Promise<MultibootDriveStatus> {
+  return invoke<MultibootDriveStatus>("remove_multiboot_image", {
+    driveRoot: params.driveRoot,
+    category: params.category,
+    fileName: params.fileName,
+  });
+}
+
+export async function pickBackupSaveZip(
+  defaultName?: string
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_backup_save_zip", {
+    defaultName: defaultName ?? null,
+  });
+}
+
+export async function pickBackupOpenZip(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_backup_open_zip");
+}
+
+export async function inspectBackupZip(
+  zipPath: string
+): Promise<BackupArchiveSummary> {
+  return invoke<BackupArchiveSummary>("inspect_backup_zip", { zipPath });
+}
+
+export async function createDriveBackup(params: {
+  srcDriveRoot: string;
+  destZip: string;
+  label: string;
+  fsName: string;
+  verify: boolean;
+  dryRun: boolean;
+}): Promise<BackupCreateReport> {
+  return invoke<BackupCreateReport>("create_drive_backup", {
+    srcDriveRoot: params.srcDriveRoot,
+    destZip: params.destZip,
+    label: params.label,
+    fsName: params.fsName,
+    verify: params.verify,
+    dryRun: params.dryRun,
+  });
+}
+
+export async function restoreDriveBackup(params: {
+  zipPath: string;
+  dstDriveRoot: string;
+  verify: boolean;
+  dryRun: boolean;
+}): Promise<BackupRestoreReport> {
+  return invoke<BackupRestoreReport>("restore_drive_backup", {
+    zipPath: params.zipPath,
+    dstDriveRoot: params.dstDriveRoot,
+    verify: params.verify,
+    dryRun: params.dryRun,
   });
 }
