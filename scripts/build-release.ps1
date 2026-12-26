@@ -12,12 +12,17 @@ param(
     [switch]$AllowUnsignedDevBuild,
     [switch]$AllowDirtyWorkingTree,
     [switch]$IncludeExperimentalClone,
+    [switch]$PortableOnly,
     [string]$CertThumbprint = "",
     [switch]$UseCertStore,
     [string]$SignCertPfx = ""
 )
 
 $ErrorActionPreference = "Stop"
+$buildStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+function Step-Stamp {
+    return ("{0:0.0}s" -f $buildStopwatch.Elapsed.TotalSeconds)
+}
 
 # Derive product name and version dynamically from tauri.conf.json (single source of truth).
 $tauriConfPath = "apps\desktop\src-tauri\tauri.conf.json"
@@ -112,15 +117,29 @@ function Invoke-NativeCapture {
     }
 }
 
-# Mandatory Tauri CLI capability preflight (`--no-binary-patching` & `--no-sign`).
-$bundleHelp = Invoke-NativeCapture { pnpm --filter @xivig/desktop tauri bundle --help }
-if ($LASTEXITCODE -ne 0) {
-    throw "RELEASE BLOCKED: Failed to run 'tauri bundle --help' (exit $LASTEXITCODE): $bundleHelp"
+# Prefer direct local tauri.cmd over repeated `pnpm --filter` wrapper calls (saves ~10-15s/build).
+$tauriBin = Resolve-Path "apps\desktop\node_modules\.bin\tauri.cmd" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path
+if ($tauriBin) {
+    $tauriPrefix = "`"$tauriBin`""
+} else {
+    $tauriPrefix = "pnpm --filter @xivig/desktop tauri"
 }
-if ($bundleHelp -notmatch '--no-binary-patching' -or $bundleHelp -notmatch '--no-sign') {
-    throw "RELEASE BLOCKED: Installed Tauri CLI does not advertise required --no-binary-patching / --no-sign flags."
+
+# Mandatory Tauri CLI capability preflight (`--no-binary-patching` & `--no-sign`) when bundling.
+if (-not $PortableOnly) {
+    $bundleHelp = Invoke-NativeCapture {
+        if ($tauriBin) { & $tauriBin bundle --help } else { pnpm --filter @xivig/desktop tauri bundle --help }
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "RELEASE BLOCKED: Failed to run 'tauri bundle --help' (exit $LASTEXITCODE): $bundleHelp"
+    }
+    if ($bundleHelp -notmatch '--no-binary-patching' -or $bundleHelp -notmatch '--no-sign') {
+        throw "RELEASE BLOCKED: Installed Tauri CLI does not advertise required --no-binary-patching / --no-sign flags."
+    }
 }
-$tauriCliVersion = ((Invoke-NativeCapture { pnpm --filter @xivig/desktop tauri --version }) -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\$\s' } | Select-Object -Last 1)
+$tauriCliVersion = ((Invoke-NativeCapture {
+    if ($tauriBin) { & $tauriBin --version } else { pnpm --filter @xivig/desktop tauri --version }
+}) -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\$\s' } | Select-Object -Last 1)
 $rustcVersion = ((Invoke-NativeCapture { rustc --version }) -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 1)
 $nodeVersion = ((Invoke-NativeCapture { node --version }) -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 1)
 $pnpmVersion = ((Invoke-NativeCapture { pnpm --version }) -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 1)
@@ -193,39 +212,46 @@ function Invoke-CodeSign {
     Assert-ValidSignature -TargetPath $TargetPath
 }
 
-Write-Output "[1/7] Building & signing xivig-os-worker.exe ONCE (features: $(if ($workerFeatures.Count -gt 0) { $workerFeatures -join ',' } else { 'default' }))..."
+Write-Output "[1/7] Building xivig-os-worker.exe + xivig-os-studio-desktop.exe in a single MSVC session [$(Step-Stamp)]..."
 $workerCargoArgs = "cargo build --release -p xivig-os-worker --offline"
 if ($workerFeatures.Count -gt 0) {
     $workerCargoArgs += " --features " + ($workerFeatures -join ",")
 }
-cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && $workerCargoArgs"
-if ($LASTEXITCODE -ne 0) { throw "xivig-os-worker release build failed" }
-if (-not (Test-Path $workerExe)) { throw "RELEASE BLOCKED: Missing $workerExe after build" }
-Invoke-CodeSign -TargetPath $workerExe
-$expectedWorkerHash = (Get-FileHash -LiteralPath $workerExe -Algorithm SHA256).Hash.ToLowerInvariant()
-
-Write-Output "[2/7] Building desktop executable (--no-bundle) & signing ONCE (features: $buildFeatures)..."
-$buildArgs = @("tauri", "build", "--no-bundle")
+$buildArgs = @("build", "--no-bundle")
 if ($desktopFeatures.Count -gt 0) {
     $buildArgs += @("--features", ($desktopFeatures -join ","))
 }
-$buildCmd = "pnpm --filter @xivig/desktop " + ($buildArgs -join " ")
-cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && $buildCmd"
-if ($LASTEXITCODE -ne 0) { throw "Tauri desktop build failed" }
-
+$tauriBuildCmd = "$tauriPrefix " + ($buildArgs -join " ")
+# Note: running worker + desktop inside ONE VsDevCmd session avoids spawning MSVC dev-env twice.
+cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && $workerCargoArgs && pushd apps\desktop && $tauriBuildCmd && popd"
+if ($LASTEXITCODE -ne 0) { throw "Release build failed (worker or desktop)" }
+if (-not (Test-Path $workerExe)) { throw "RELEASE BLOCKED: Missing $workerExe after build" }
 if (-not (Test-Path $desktopExe)) { throw "RELEASE BLOCKED: Missing $desktopExe after build" }
+
+Write-Output "[2/7] Signing worker & desktop ONCE & recording exact SHA-256 hashes [$(Step-Stamp)]..."
+Invoke-CodeSign -TargetPath $workerExe
+$expectedWorkerHash = (Get-FileHash -LiteralPath $workerExe -Algorithm SHA256).Hash.ToLowerInvariant()
 Invoke-CodeSign -TargetPath $desktopExe
 Copy-Item $desktopExe $portableExe -Force
 Assert-ValidSignature -TargetPath $portableExe
 $expectedDesktopHash = (Get-FileHash -LiteralPath $desktopExe -Algorithm SHA256).Hash.ToLowerInvariant()
 
-Write-Output "[3/7] Bundling pre-signed binaries (--no-binary-patching --no-sign preserves exact hashes)..."
-$bundleArgs = @("tauri", "bundle", "--bundles", "nsis,msi", "--no-binary-patching", "--no-sign")
+$nsisExtractionVerified = $false
+$msiEmbeddedWorkerDir = ""
+$msiEmbeddedDesktopSha256 = ""
+$nsisEmbeddedWorkerDir = ""
+$nsisEmbeddedDesktopSha256 = ""
+
+if ($PortableOnly) {
+    Write-Output "[3-6/7] -PortableOnly: skipping NSIS/MSI bundling & extraction [$(Step-Stamp)]."
+} else {
+Write-Output "[3/7] Bundling pre-signed binaries (--no-binary-patching --no-sign preserves exact hashes) [$(Step-Stamp)]..."
+$bundleArgs = @("bundle", "--bundles", "nsis,msi", "--no-binary-patching", "--no-sign")
 if ($desktopFeatures.Count -gt 0) {
     $bundleArgs += @("--features", ($desktopFeatures -join ","))
 }
-$bundleCmd = "pnpm --filter @xivig/desktop " + ($bundleArgs -join " ")
-cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && $bundleCmd"
+$bundleCmd = "$tauriPrefix " + ($bundleArgs -join " ")
+cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && pushd apps\desktop && $bundleCmd && popd"
 if ($LASTEXITCODE -ne 0) { throw "Tauri bundle step failed" }
 
 foreach ($artifact in @($nsisInstaller, $msiInstaller)) {
@@ -234,11 +260,11 @@ foreach ($artifact in @($nsisInstaller, $msiInstaller)) {
     }
 }
 
-Write-Output "[4/7] Signing final NSIS & MSI installers ONCE & verifying..."
+Write-Output "[4/7] Signing final NSIS & MSI installers ONCE & verifying [$(Step-Stamp)]..."
 Invoke-CodeSign -TargetPath $nsisInstaller
 Invoke-CodeSign -TargetPath $msiInstaller
 
-Write-Output "[5/7] Verifying MSI extracted payload (exact worker + desktop SHA-256 & signatures)..."
+Write-Output "[5/7] Verifying MSI extracted payload (exact worker + desktop SHA-256 & signatures) [$(Step-Stamp)]..."
 $wixManifest = "target\release\wix\x64\main.wxs"
 $nsisManifest = "target\release\nsis\x64\installer.nsi"
 if (-not (Test-Path $wixManifest) -or -not (Select-String -Path $wixManifest -Pattern 'Name="xivig-os-worker\.exe"' -Quiet)) {
@@ -249,8 +275,6 @@ if (-not (Test-Path $nsisManifest) -or -not (Select-String -Path $nsisManifest -
 }
 
 $extractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("xivig-msi-verify-" + [guid]::NewGuid().ToString("N"))
-$msiEmbeddedWorkerDir = ""
-$msiEmbeddedDesktopSha256 = ""
 New-Item -ItemType Directory -Path $extractDir | Out-Null
 try {
     $msiAbs = (Resolve-Path $msiInstaller).Path
@@ -285,10 +309,7 @@ try {
     if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue }
 }
 
-Write-Output "[6/7] Verifying NSIS extracted payload (mandatory in production)..."
-$nsisExtractionVerified = $false
-$nsisEmbeddedWorkerDir = ""
-$nsisEmbeddedDesktopSha256 = ""
+Write-Output "[6/7] Verifying NSIS extracted payload (mandatory in production) [$(Step-Stamp)]..."
 if ($sevenZip) {
     $nsisExtractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("xivig-nsis-verify-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $nsisExtractDir | Out-Null
@@ -327,6 +348,7 @@ if ($sevenZip) {
 } else {
     Write-Warning "7z.exe not installed: NSIS payload verified by manifest only (dev build; mandatory in production)."
 }
+}
 
 Write-Output "[7/7] Writing portable ZIP, verified SHA256SUMS.txt, and release-manifest.json..."
 $portableDir = "target\release\bundle\portable"
@@ -349,19 +371,30 @@ Keep BOTH executables in the SAME folder:
 Copying only $portableExeName without xivig-os-worker.exe will disable real disk writes.
 "@ | Set-Content -LiteralPath (Join-Path $portableStage "PORTABLE-README.txt") -Encoding UTF8
     if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
-    Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $portableZip -CompressionLevel Optimal
+    $bsdtar = Join-Path $env:SystemRoot "System32\tar.exe"
+    if (Test-Path -LiteralPath $bsdtar) {
+        & $bsdtar --format=zip -cf $portableZip -C $portableStage $portableExeName "xivig-os-worker.exe" "PORTABLE-README.txt"
+        if ($LASTEXITCODE -ne 0) { throw "tar.exe portable ZIP creation failed (exit $LASTEXITCODE)" }
+    } else {
+        Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $portableZip -CompressionLevel Optimal
+    }
     $portableZipSha256 = (Get-FileHash -LiteralPath $portableZip -Algorithm SHA256).Hash.ToLowerInvariant()
     "$portableZipSha256  $portableZipName" | Set-Content -LiteralPath "$portableZip.sha256" -Encoding UTF8
-    Write-Output "Created portable bundle: $portableZip"
+    Write-Output "Created portable bundle: $portableZip [$(Step-Stamp)]"
 } finally {
     if (Test-Path $portableStage) { Remove-Item -Recurse -Force $portableStage -ErrorAction SilentlyContinue }
 }
 
-$files = @($portableExe, $desktopExe, $workerExe, $nsisInstaller, $msiInstaller)
+$files = if ($PortableOnly) { @($portableExe, $desktopExe, $workerExe) } else { @($portableExe, $desktopExe, $workerExe, $nsisInstaller, $msiInstaller) }
+$cachedHashes = @{
+    $workerExe  = $expectedWorkerHash
+    $desktopExe = $expectedDesktopHash
+    $portableExe = $expectedDesktopHash
+}
 $artifacts = @()
 $lines = foreach ($f in $files) {
     $item = Get-Item $f
-    $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+    $h = if ($cachedHashes.ContainsKey($f)) { $cachedHashes[$f] } else { (Get-FileHash $f -Algorithm SHA256).Hash.ToLower() }
     $artifacts += [ordered]@{
         path      = $f
         sizeBytes = $item.Length

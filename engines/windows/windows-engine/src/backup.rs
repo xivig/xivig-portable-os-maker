@@ -1,8 +1,8 @@
-//! YUMI-compatible fast file Backup & Restore engine (`yumi-file-backup-v1`).
+//! XIVIG fast file Backup & Restore engine (`xivig-file-backup-v1`).
 //!
 //! Uses Windows' built-in `tar.exe` (`bsdtar`) to create and extract `.zip` archives
-//! containing `__yumi_backup_manifest__.json` with per-file SHA-256 hashes — zero extra
-//! Rust crates, zero `unsafe` code, and full interoperability with `yumi-py-studio`.
+//! containing `__xivig_backup_manifest__.json` with per-file SHA-256 hashes — zero extra
+//! Rust crates and zero `unsafe` code.
 //!
 //! Safety guarantees:
 //! - Hard-blocks system drive roots (`A:\`, `B:\`, `C:\`) on restore.
@@ -26,11 +26,11 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Exact manifest filename shared with `yumi-py-studio` (`imaging.py`).
-pub const BACKUP_MANIFEST_NAME: &str = "__yumi_backup_manifest__.json";
+/// Manifest filename stored inside XIVIG backup `.zip` archives.
+pub const BACKUP_MANIFEST_NAME: &str = "__xivig_backup_manifest__.json";
 
-/// Exact manifest format version shared with `yumi-py-studio`.
-pub const BACKUP_FORMAT_V1: &str = "yumi-file-backup-v1";
+/// Manifest format identifier for XIVIG fast file backups.
+pub const BACKUP_FORMAT_V1: &str = "xivig-file-backup-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupFileEntry {
@@ -44,7 +44,7 @@ pub struct BackupManifest {
     pub label: String,
     pub fs: String,
     pub has_ventoy: bool,
-    pub has_yumi: bool,
+    pub has_xivig: bool,
     pub file_count: usize,
     pub total_bytes: u64,
     pub files: BTreeMap<String, BackupFileEntry>,
@@ -59,7 +59,7 @@ pub struct BackupArchiveSummary {
     pub label: String,
     pub fs: String,
     pub has_ventoy: bool,
-    pub has_yumi: bool,
+    pub has_xivig: bool,
     pub file_count: usize,
     pub total_bytes: u64,
     pub archive_size_bytes: u64,
@@ -77,7 +77,7 @@ pub struct BackupCreateReport {
     pub archive_size_bytes: u64,
     pub verified: bool,
     pub has_ventoy: bool,
-    pub has_yumi: bool,
+    pub has_xivig: bool,
     pub summary: String,
 }
 
@@ -267,7 +267,7 @@ fn run_tar(args: &[String]) -> Result<Vec<u8>, PortableOsError> {
     Ok(out.stdout)
 }
 
-/// Inspects a `.zip` backup archive (compatible with `yumi-py-studio` and Xivig OS Studio).
+/// Inspects a `.zip` backup archive for Xivig OS Studio.
 /// Rejects any archive containing unsafe path-traversal or reserved entries.
 pub fn inspect_zip_backup(
     zip_path: &Path,
@@ -286,7 +286,7 @@ pub fn inspect_zip_backup(
     let mut has_manifest = false;
     let mut file_count = 0usize;
     let mut has_ventoy = false;
-    let mut has_yumi = false;
+    let mut has_xivig = false;
 
     for raw_line in list_text.lines() {
         let line = raw_line.trim();
@@ -307,8 +307,8 @@ pub fn inspect_zip_backup(
         if lower.starts_with("ventoy/") {
             has_ventoy = true;
         }
-        if lower.starts_with("yumi/") {
-            has_yumi = true;
+        if lower.starts_with("xivig/") {
+            has_xivig = true;
         }
         file_count += 1;
     }
@@ -333,7 +333,7 @@ pub fn inspect_zip_backup(
             label: m.label.clone(),
             fs: m.fs.clone(),
             has_ventoy: m.has_ventoy,
-            has_yumi: m.has_yumi,
+            has_xivig: m.has_xivig,
             file_count: m.file_count,
             total_bytes: m.total_bytes,
             archive_size_bytes,
@@ -346,7 +346,7 @@ pub fn inspect_zip_backup(
             label: "USB".to_string(),
             fs: "EXFAT".to_string(),
             has_ventoy,
-            has_yumi,
+            has_xivig,
             file_count,
             total_bytes: archive_size_bytes,
             archive_size_bytes,
@@ -357,7 +357,7 @@ pub fn inspect_zip_backup(
     Ok((summary, manifest))
 }
 
-/// Creates a YUMI-compatible `.zip` fast file backup with `__yumi_backup_manifest__.json`
+/// Creates a XIVIG `.zip` fast file backup with `__xivig_backup_manifest__.json`
 /// and optional per-file SHA-256 checksums. Stages output to `<dest>.part` before renaming.
 #[allow(clippy::too_many_arguments)]
 pub fn create_drive_backup_root<F>(
@@ -386,7 +386,7 @@ where
     });
     let (total_bytes, files) = collect_backup_tree(src_root)?;
     let has_ventoy = src_root.join("ventoy").is_dir();
-    let has_yumi = src_root.join("YUMI").is_dir();
+    let has_xivig = src_root.join("XIVIG").is_dir();
 
     if dry_run {
         on_progress(BackupProgress {
@@ -407,7 +407,7 @@ where
             archive_size_bytes: 0,
             verified: false,
             has_ventoy,
-            has_yumi,
+            has_xivig,
             summary: format!(
                 "Dry-run OK: {} file(s), {:.2} MiB used data ready to back up.",
                 files.len(),
@@ -452,7 +452,7 @@ where
             fs_name.trim().to_ascii_uppercase()
         },
         has_ventoy,
-        has_yumi,
+        has_xivig,
         file_count: files.len(),
         total_bytes,
         files: manifest_files,
@@ -560,7 +560,7 @@ where
         archive_size_bytes,
         verified: verify,
         has_ventoy,
-        has_yumi,
+        has_xivig,
         summary: format!(
             "Backed up {} file(s) ({:.2} MiB data → {:.2} MiB .zip){}.",
             files.len(),
@@ -914,9 +914,9 @@ mod tests {
     fn fast_clone_copies_and_verifies_files_between_roots() {
         let src = temp_dir("clone-src");
         let dst = temp_dir("clone-dst");
-        fs::create_dir_all(src.join("YUMI").join("System-Tools")).unwrap();
+        fs::create_dir_all(src.join("XIVIG").join("System-Tools")).unwrap();
         fs::write(
-            src.join("YUMI").join("System-Tools").join("tool.iso"),
+            src.join("XIVIG").join("System-Tools").join("tool.iso"),
             b"ISO-DATA-999",
         )
         .unwrap();
@@ -929,7 +929,7 @@ mod tests {
         assert_eq!(rep.verified_files, 2);
         assert!(rep.mismatched_files.is_empty());
         assert_eq!(
-            fs::read(dst.join("YUMI").join("System-Tools").join("tool.iso")).unwrap(),
+            fs::read(dst.join("XIVIG").join("System-Tools").join("tool.iso")).unwrap(),
             b"ISO-DATA-999"
         );
 
@@ -942,23 +942,23 @@ mod tests {
         let src = temp_dir("src");
         let dst_zip_dir = temp_dir("zip");
         let restore_dir = temp_dir("restore");
-        fs::create_dir_all(src.join("YUMI").join("Linux-ISOs")).unwrap();
+        fs::create_dir_all(src.join("XIVIG").join("Linux-ISOs")).unwrap();
         fs::create_dir_all(src.join("ventoy")).unwrap();
         fs::write(src.join("ventoy").join("ventoy.json"), b"{}").unwrap();
         fs::write(
-            src.join("YUMI").join("Linux-ISOs").join("demo.iso"),
+            src.join("XIVIG").join("Linux-ISOs").join("demo.iso"),
             b"HELLO-XIVIG-BACKUP-CONTENT",
         )
         .unwrap();
 
         let zip_path = dst_zip_dir.join("test-backup.zip");
         let create =
-            create_drive_backup_root(&src, &zip_path, "YUMI", "EXFAT", true, false, |_| {})
+            create_drive_backup_root(&src, &zip_path, "XIVIG", "EXFAT", true, false, |_| {})
                 .unwrap();
         assert_eq!(create.file_count, 2);
         assert!(create.verified);
         assert!(create.has_ventoy);
-        assert!(create.has_yumi);
+        assert!(create.has_xivig);
 
         let (summary, manifest) = inspect_zip_backup(&zip_path).unwrap();
         assert_eq!(summary.format, BACKUP_FORMAT_V1);
@@ -972,7 +972,13 @@ mod tests {
         assert!(restore.mismatched_files.is_empty());
         assert!(!restore_dir.join(BACKUP_MANIFEST_NAME).exists());
         assert_eq!(
-            fs::read(restore_dir.join("YUMI").join("Linux-ISOs").join("demo.iso")).unwrap(),
+            fs::read(
+                restore_dir
+                    .join("XIVIG")
+                    .join("Linux-ISOs")
+                    .join("demo.iso")
+            )
+            .unwrap(),
             b"HELLO-XIVIG-BACKUP-CONTENT"
         );
 

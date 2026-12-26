@@ -92,7 +92,7 @@ export function BackupRestoreView() {
   }, [disks]);
 
   const [selectedRoot, setSelectedRoot] = useState("");
-  const [driveIsYumi, setDriveIsYumi] = useState<boolean>(false);
+  const [driveIsXivig, setDriveIsXivig] = useState<boolean>(false);
   const [dryRun, setDryRun] = useState(false);
 
   // Card 1: Save a copy
@@ -137,19 +137,19 @@ export function BackupRestoreView() {
     [mountedDrives, selectedRoot]
   );
 
-  // Detect YUMI layout on selected drive (for accurate TARGET DRIVE badge)
+  // Detect XIVIG layout on selected drive (for accurate TARGET DRIVE badge)
   useEffect(() => {
     if (!selectedRoot || !isTauriRuntime()) {
-      setDriveIsYumi(false);
+      setDriveIsXivig(false);
       return;
     }
     let active = true;
     void scanMultibootDrive(selectedRoot)
       .then((s) => {
-        if (active) setDriveIsYumi(s.hasYumiDir);
+        if (active) setDriveIsXivig(s.hasXivigDir);
       })
       .catch(() => {
-        if (active) setDriveIsYumi(false);
+        if (active) setDriveIsXivig(false);
       });
     return () => {
       active = false;
@@ -213,7 +213,7 @@ export function BackupRestoreView() {
             Raw sector-by-sector <code>.img</code> imaging requires privileged raw disk access via the signed worker,
             which is not yet enabled in this build.
             <br/><br/>
-            Keep <strong>Fast backup (.zip)</strong> checked to save a portable <code>yumi-file-backup-v1</code> archive
+            Keep <strong>Fast backup (.zip)</strong> checked to save a portable <code>xivig-file-backup-v1</code> archive
             (skips empty <strong>${formatGb(drive.sizeBytes)}</strong> space with SHA-256 verification), or use
             <strong>Clone &amp; Migrate</strong> for full OS disk cloning.
           </div>
@@ -320,7 +320,7 @@ export function BackupRestoreView() {
             <div class="xv-swal-subtitle">
               Raw sector-by-sector <code>.img</code> flashing${newDiskId ? " (with new disk ID)" : ""} is not yet
               exposed through the signed privileged worker in this build.
-              Use a <code>yumi-file-backup-v1</code> <strong>.zip</strong> backup above to restore files cleanly with SHA-256 verification.
+              Use a <code>xivig-file-backup-v1</code> <strong>.zip</strong> backup above to restore files cleanly with SHA-256 verification.
             </div>
           `,
           confirmButtonText: "Got it",
@@ -716,7 +716,7 @@ export function BackupRestoreView() {
                 </div>
                 <div className="small xv-text-secondary mt-1">
                   {formatGb(selectedDrive.sizeBytes)} ·{" "}
-                  {driveIsYumi ? "YUMI multiboot drive" : selectedDrive.model} ·{" "}
+                  {driveIsXivig ? "XIVIG multiboot drive" : selectedDrive.model} ·{" "}
                   {selectedDrive.serial ?? "no serial reported"}
                 </div>
               </>
@@ -932,7 +932,7 @@ export function BackupRestoreView() {
 
         <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
           <span className="small xv-text-secondary">
-            Want to keep your YUMI drive and add an ISO alongside the others instead?
+            Want to keep your XIVIG drive and add an ISO alongside the others instead?
           </span>
           <button
             type="button"
@@ -982,7 +982,7 @@ export function BackupRestoreView() {
             <span className="small xv-text-secondary font-monospace">
               Last inspected: {lastArchive.format} · {lastArchive.fileCount} files (
               {formatBytesGiB(lastArchive.totalBytes)})
-              {lastArchive.hasYumi ? " · YUMI" : ""}
+              {lastArchive.hasXivig ? " · XIVIG" : ""}
               {lastArchive.hasVentoy ? " · Ventoy" : ""}
             </span>
           )}
@@ -1044,7 +1044,7 @@ export function BackupRestoreView() {
         </div>
         <p className="small xv-text-secondary mb-3">
           Erases the whole disk — any other volumes or partitions on it too — and formats it from
-          scratch as one plain drive (no YUMI). Use it when a drive is corrupted or won&apos;t
+          scratch as one plain drive (no XIVIG). Use it when a drive is corrupted or won&apos;t
           prepare, or you want a clean start.
         </p>
         <button

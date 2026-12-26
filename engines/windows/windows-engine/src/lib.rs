@@ -36,11 +36,12 @@ pub use diskpart::{
 };
 use dism_adapter::{build_apply_image_args, DismApplyRequest};
 pub use multiboot::{
-    add_multiboot_images_root, init_multiboot_layout_root, match_distro_category,
-    multiboot_categories, remove_multiboot_image_root, safe_rel_path, scan_multiboot_root,
-    validate_category, validate_non_system_drive_root, MultibootAddReport, MultibootAddRequest,
-    MultibootCategoryInfo, MultibootCopyOutcome, MultibootDriveStatus, MultibootInstalledItem,
-    MultibootProgress, MULTIBOOT_EXTENSIONS,
+    add_multiboot_images_root, build_ventoy_cli_args, detect_ventoy_exe_in, has_vtoy_efi_partition,
+    init_multiboot_layout_root, match_distro_category, multiboot_categories,
+    remove_multiboot_image_root, safe_rel_path, scan_multiboot_root, validate_category,
+    validate_non_system_drive_root, MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo,
+    MultibootCopyOutcome, MultibootDriveStatus, MultibootInstalledItem, MultibootProgress,
+    PrepareMultibootReport, VentoyBootloaderStatus, MULTIBOOT_EXTENSIONS,
 };
 pub use partition_ops::{
     build_partition_operation_plan, execute_partition_operation_streaming, PartitionAction,

@@ -16,6 +16,8 @@ import type {
   MultibootAddRequest,
   MultibootCategoryInfo,
   MultibootDriveStatus,
+  PrepareMultibootReport,
+  VentoyBootloaderStatus,
   CompatibilityCheck,
   DeploymentPlan,
   DiskInfo,
@@ -1061,6 +1063,33 @@ export async function scanMultibootDrive(
   driveRoot: string
 ): Promise<MultibootDriveStatus> {
   return invoke<MultibootDriveStatus>("scan_multiboot_drive", { driveRoot });
+}
+
+export async function checkVentoyStatus(
+  deviceId: string
+): Promise<VentoyBootloaderStatus> {
+  return invoke<VentoyBootloaderStatus>("check_ventoy_status", { deviceId });
+}
+
+export async function pickAndSaveVentoyExe(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_and_save_ventoy_exe");
+}
+
+export async function prepareMultibootDrive(params: {
+  deviceId: string;
+  driveRoot: string;
+  fsName: string;
+  supportSecureBoot: boolean;
+  updateOnly: boolean;
+}): Promise<PrepareMultibootReport> {
+  return invoke<PrepareMultibootReport>("prepare_multiboot_drive", {
+    deviceId: params.deviceId,
+    driveRoot: params.driveRoot,
+    fsName: params.fsName,
+    supportSecureBoot: params.supportSecureBoot,
+    updateOnly: params.updateOnly,
+  });
 }
 
 export async function initMultibootLayout(

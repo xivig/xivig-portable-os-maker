@@ -9,10 +9,13 @@ import {
 import { formatBytesGiB, isSelectableTarget } from "../../lib/format";
 import {
   addMultibootImages,
+  checkVentoyStatus,
   formatIpcError,
   initMultibootLayout,
   isTauriRuntime,
+  pickAndSaveVentoyExe,
   pickMultibootImages,
+  prepareMultibootDrive,
   removeMultibootImage,
   scanMultibootDrive,
 } from "../../lib/ipc";
@@ -22,6 +25,7 @@ import type {
   MultibootAddReport,
   MultibootDriveStatus,
   MultibootProgressEvent,
+  VentoyBootloaderStatus,
 } from "../../types";
 
 interface CatalogCategoryMeta {
@@ -54,6 +58,7 @@ interface MountedDriveOption {
   root: string;
   label: string;
   diskNumber: number;
+  deviceId: string;
   model: string;
   filesystem: string;
   sizeBytes: number;
@@ -93,6 +98,7 @@ export function MultibootView() {
           root,
           label: p.label || "Data Volume",
           diskNumber: d.fingerprint.diskNumber,
+          deviceId: d.fingerprint.deviceId,
           model: d.fingerprint.model,
           filesystem: p.filesystem,
           sizeBytes: p.sizeBytes,
@@ -114,6 +120,8 @@ export function MultibootView() {
 
   const [selectedRoot, setSelectedRoot] = useState<string>("");
   const [status, setStatus] = useState<MultibootDriveStatus | null>(null);
+  const [ventoyStatus, setVentoyStatus] = useState<VentoyBootloaderStatus | null>(null);
+  const refreshDisks = useAppStore((s) => s.refreshDisks);
 
   // Distribution browser state (matches screenshot)
   const [searchQuery, setSearchQuery] = useState("");
@@ -165,10 +173,22 @@ export function MultibootView() {
           setErrorMsg(formatIpcError(err));
         }
       });
+    const drv = mountedDrives.find((d) => d.root === selectedRoot);
+    if (drv) {
+      void checkVentoyStatus(drv.deviceId)
+        .then((vs) => {
+          if (active) setVentoyStatus(vs);
+        })
+        .catch(() => {
+          if (active) setVentoyStatus(null);
+        });
+    } else {
+      setVentoyStatus(null);
+    }
     return () => {
       active = false;
     };
-  }, [selectedRoot]);
+  }, [selectedRoot, mountedDrives]);
 
   const filteredDistros = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -207,8 +227,8 @@ export function MultibootView() {
       setStatus(res);
       void refreshAuditData();
       await showDeploySuccessAlert(
-        "YUMI Multiboot Layout Ready",
-        `Prepared YUMI category folders, ventoy/ventoy.json (existing file preserved), and Installed.txt on ${res.driveRoot}.`
+        "XIVIG Multiboot Layout Ready",
+        `Prepared XIVIG category folders, ventoy/ventoy.json (existing file preserved), and Installed.txt on ${res.driveRoot}.`
       );
     } catch (err) {
       const msg = formatIpcError(err);
@@ -308,7 +328,7 @@ export function MultibootView() {
       icon: "warning",
       iconColor: "#ef4444",
       title: `Remove ${fileName}?`,
-      text: `Deletes YUMI\\${category}\\${fileName} from ${selectedRoot} and updates Installed.txt.`,
+      text: `Deletes XIVIG\\${category}\\${fileName} from ${selectedRoot} and updates Installed.txt.`,
       showCancelButton: true,
       reverseButtons: true,
       focusCancel: true,
@@ -338,7 +358,7 @@ export function MultibootView() {
       void refreshAuditData();
       await showDeploySuccessAlert(
         "Image Removed",
-        `Removed YUMI\\${category}\\${fileName} and updated Installed.txt.`
+        `Removed XIVIG\\${category}\\${fileName} and updated Installed.txt.`
       );
     } catch (err) {
       const msg = formatIpcError(err);
@@ -380,6 +400,23 @@ export function MultibootView() {
     });
   };
 
+  const handleLocateVentoy = async () => {
+    try {
+      const picked = await pickAndSaveVentoyExe();
+      if (!picked) return;
+      const drv = mountedDrives.find((d) => d.root === selectedRoot);
+      if (drv) {
+        setVentoyStatus(await checkVentoyStatus(drv.deviceId));
+      }
+      await showDeploySuccessAlert(
+        "Ventoy2Disk.exe Linked",
+        `Saved bootloader installer path: ${picked}`
+      );
+    } catch (err) {
+      await showErrorAlert("Ventoy Selection Failed", formatIpcError(err));
+    }
+  };
+
   const handlePrepareSelectedDrive = async () => {
     if (!selectedRoot) {
       await showErrorAlert(
@@ -389,56 +426,144 @@ export function MultibootView() {
       return;
     }
     const drive = mountedDrives.find((d) => d.root === selectedRoot);
-    const label = drive
-      ? `Disk ${drive.diskNumber} (${drive.root.slice(0, 2)}) · ${drive.label}`
-      : selectedRoot;
+    if (!drive) return;
 
+    const liveVentoy = await checkVentoyStatus(drive.deviceId).catch(() => ventoyStatus);
+    if (liveVentoy) setVentoyStatus(liveVentoy);
+
+    if (!liveVentoy?.ventoyExePath) {
+      const pick = await Swal.fire({
+        icon: "warning",
+        iconColor: "#f59e0b",
+        title: "Locate Ventoy2Disk.exe to Install Bootloader",
+        html: `
+          <div class="xv-swal-subtitle text-start">
+            Creating folders alone (<code>XIVIG/</code>) does <strong>not</strong> make a USB bootable.
+            To install the real <strong>MBR/EFI bootloader + 32 MB <code>VTOYEFI</code> partition</strong>,
+            Xivig invokes the official <code>Ventoy2Disk.exe</code> binary:
+            <ol class="mt-2 mb-2 ps-3">
+              <li>Download official Ventoy from <a href="https://www.ventoy.net/en/download.html" target="_blank" rel="noreferrer">ventoy.net</a> and extract the zip.</li>
+              <li>Click <strong>Locate Ventoy2Disk.exe…</strong> below (saved once for future builds).</li>
+            </ol>
+          </div>
+        `,
+        showCancelButton: true,
+        confirmButtonText: "Locate Ventoy2Disk.exe…",
+        cancelButtonText: "Cancel",
+        buttonsStyling: false,
+        customClass: {
+          popup: "xv-swal-popup",
+          title: "xv-swal-title",
+          htmlContainer: "xv-swal-body",
+          confirmButton: "xv-swal-confirm xv-swal-confirm--success",
+          cancelButton: "xv-swal-cancel",
+          actions: "xv-swal-actions",
+        },
+      });
+      if (pick.isConfirmed) {
+        await handleLocateVentoy();
+      }
+      return;
+    }
+
+    const label = `Disk ${drive.diskNumber} (${drive.root.slice(0, 2)}) · ${drive.label}`;
+    const alreadyHasBootloader = Boolean(liveVentoy.hasVtoyEfiPartition);
+
+    playWarningSound();
     const confirm = await Swal.fire({
-      icon: "question",
-      iconColor: "#0d6efd",
-      title: `Prepare ${label}?`,
+      icon: alreadyHasBootloader ? "question" : "warning",
+      iconColor: alreadyHasBootloader ? "#0d6efd" : "#ef4444",
+      title: alreadyHasBootloader
+        ? `Update Bootloader on ${label}?`
+        : `Install Bootloader & Prepare ${label}?`,
       html: `
         <div class="xv-swal-subtitle text-start">
-          Creates the Xivig / YUMI multiboot structure (<code>YUMI/&lt;Category&gt;/</code>,
-          <code>YUMI/Installed.txt</code>, and <code>ventoy/ventoy.json</code>) on <code>${selectedRoot}</code>.
-          Existing files and any Ventoy bootloader are kept intact.
-          <div class="form-check mt-3 p-2 rounded border">
+          ${
+            alreadyHasBootloader
+              ? "Updates the 32 MB <code>VTOYEFI</code> bootloader (keeping your ISOs intact) and syncs the <code>XIVIG/</code> layout."
+              : "<strong>ERASES ALL DATA on Disk " +
+                drive.diskNumber +
+                "</strong>, installs the real Ventoy MBR/EFI bootloader + 32 MB <code>VTOYEFI</code> partition, verifies it exists, and creates the <code>XIVIG/</code> layout."
+          }
+          <div class="mt-2">
+            <label class="form-label small fw-semibold mb-1">Data Partition Filesystem</label>
+            <select id="xv-mb-fs-opt" class="form-select form-select-sm" ${alreadyHasBootloader ? "disabled" : ""}>
+              <option value="EXFAT" selected>exFAT (recommended for &gt;4 GB ISOs)</option>
+              <option value="NTFS">NTFS</option>
+              <option value="FAT32">FAT32</option>
+            </select>
+          </div>
+          <div class="form-check mt-2 p-2 rounded border">
             <input id="xv-mb-sb-opt" type="checkbox" class="form-check-input ms-0 me-2" />
             <label class="form-check-label small" for="xv-mb-sb-opt">
-              <strong>Support Secure Boot</strong> (OFF by default to avoid <code>0x1A</code> MOK errors —
-              keep OFF when using Ventoy <code>/NOSB</code> with BIOS Secure Boot disabled)
+              <strong>Support Secure Boot</strong> (OFF by default → passes <code>/NOSB</code> to avoid <code>0x1A</code> MOK errors)
             </label>
           </div>
-          <div class="small mt-2 text-muted">
-            Note: Xivig OS Studio prepares the YUMI/Ventoy folder &amp; config layout. To install or
-            update the Ventoy EFI boot binary itself with <code>/NOSB</code>, run Ventoy2Disk or YUMI Prepare.
+          <div class="small mt-2 font-monospace text-muted">
+            Bootloader: ${liveVentoy.ventoyExePath}
           </div>
         </div>
       `,
       showCancelButton: true,
       reverseButtons: true,
-      confirmButtonText: "Prepare Drive",
+      focusCancel: !alreadyHasBootloader,
+      confirmButtonText: alreadyHasBootloader
+        ? "Update Bootloader (UAC)"
+        : "Erase & Install Bootloader (UAC)",
       cancelButtonText: "Cancel",
       buttonsStyling: false,
       preConfirm: () => {
-        const cb = document.getElementById("xv-mb-sb-opt") as HTMLInputElement | null;
-        return { supportSecureBoot: Boolean(cb?.checked) };
+        const fsEl = document.getElementById("xv-mb-fs-opt") as HTMLSelectElement | null;
+        const sbEl = document.getElementById("xv-mb-sb-opt") as HTMLInputElement | null;
+        return {
+          fsName: fsEl?.value ?? "EXFAT",
+          supportSecureBoot: Boolean(sbEl?.checked),
+        };
       },
       customClass: {
         popup: "xv-swal-popup",
         title: "xv-swal-title",
         htmlContainer: "xv-swal-body",
-        confirmButton: "xv-swal-confirm xv-swal-confirm--success",
+        confirmButton: alreadyHasBootloader
+          ? "xv-swal-confirm xv-swal-confirm--success"
+          : "xv-swal-confirm xv-swal-confirm--danger",
         cancelButton: "xv-swal-cancel",
         actions: "xv-swal-actions",
       },
     });
-    if (!confirm.isConfirmed) return;
-    await handleInitLayout();
+    if (!confirm.isConfirmed || !confirm.value) return;
+
+    const { fsName, supportSecureBoot } = confirm.value as {
+      fsName: string;
+      supportSecureBoot: boolean;
+    };
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const report = await prepareMultibootDrive({
+        deviceId: drive.deviceId,
+        driveRoot: drive.root,
+        fsName,
+        supportSecureBoot,
+        updateOnly: alreadyHasBootloader,
+      });
+      setStatus(report.driveStatus);
+      setVentoyStatus(await checkVentoyStatus(drive.deviceId).catch(() => null));
+      void refreshDisks();
+      void refreshAuditData();
+      await showDeploySuccessAlert("Bootloader Installed & Verified", report.summary);
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setErrorMsg(msg);
+      await showErrorAlert("Bootloader Installation Failed", msg);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const selectedDriveInfo = mountedDrives.find((d) => d.root === selectedRoot) ?? null;
-  const needsSetup = !status?.hasYumiDir;
+  const hasBootloader = Boolean(ventoyStatus?.hasVtoyEfiPartition);
+  const needsSetup = !status?.hasXivigDir || !hasBootloader;
 
   return (
     <div
@@ -454,13 +579,13 @@ export function MultibootView() {
         void handlePickImages(selectedDistro);
       }}
     >
-      {/* GET STARTED onboarding card (matches YUMI screenshot when drive isn't prepared yet) */}
+      {/* GET STARTED onboarding card (when drive isn't prepared yet) */}
       {needsSetup && (
         <div className="xv-mb-onboard">
           <span className="xv-dt-pill xv-dt-pill--info mb-2">GET STARTED</span>
           <h2 className="h5 fw-bold xv-text-primary mb-1">
             {selectedDriveInfo
-              ? "This drive isn't currently set up for Xivig Multiboot"
+              ? "This drive isn't currently set up for XIVIG MULTIBOOT INSTALLER"
               : "Choose a USB drive to get started"}
           </h2>
           <p className="small xv-text-secondary mb-3">
@@ -516,7 +641,7 @@ export function MultibootView() {
                 <div className="fw-bold small xv-text-primary">Prepare it</div>
                 <div className="small xv-text-secondary">
                   Click <strong>Prepare Selected Drive…</strong> below. It sets up the
-                  Xivig / YUMI multiboot folders &amp; config (Secure Boot support defaults to OFF
+                  XIVIG multiboot folders &amp; config (Secure Boot support defaults to OFF
                   to avoid <code>0x1A</code> MOK errors) — you&apos;ll confirm first.
                 </div>
               </div>
@@ -537,15 +662,27 @@ export function MultibootView() {
 
           <div className="xv-mb-warn-bar mb-3">
             {selectedDriveInfo ? (
-              <>
-                Preparing sets up <code>YUMI/</code> folders, <code>Installed.txt</code>, and{" "}
-                <code>ventoy/ventoy.json</code> on{" "}
-                <strong>
-                  Disk {selectedDriveInfo.diskNumber} ({selectedDriveInfo.root.slice(0, 2)})
-                </strong>
-                . Existing files and Ventoy bootloaders are preserved — nothing changes until you
-                confirm.
-              </>
+              hasBootloader ? (
+                <>
+                  Bootloader <code>VTOYEFI</code> is present on{" "}
+                  <strong>
+                    Disk {selectedDriveInfo.diskNumber} ({selectedDriveInfo.root.slice(0, 2)})
+                  </strong>
+                  . Click <strong>Prepare Selected Drive…</strong> to finish creating the{" "}
+                  <code>XIVIG/</code> folders and config (existing ISOs are preserved).
+                </>
+              ) : (
+                <>
+                  <strong>No bootloader detected (<code>VTOYEFI</code> missing)</strong> on{" "}
+                  <strong>
+                    Disk {selectedDriveInfo.diskNumber} ({selectedDriveInfo.root.slice(0, 2)})
+                  </strong>
+                  . Clicking <strong>Prepare Selected Drive…</strong> runs official{" "}
+                  <code>Ventoy2Disk.exe</code> (Secure Boot OFF <code>/NOSB</code> by default) to
+                  install the real MBR/EFI bootloader and <strong>erases all data</strong> on this
+                  drive. Back up any ISO you want to keep first!
+                </>
+              )
             ) : (
               <>
                 Plug in a USB flash drive or external SSD/HDD with a drive letter to enable{" "}
@@ -565,6 +702,14 @@ export function MultibootView() {
             </button>
             <button
               type="button"
+              className="xv-dt-btn-outline"
+              onClick={() => void handleLocateVentoy()}
+              disabled={busy || !isTauriRuntime()}
+            >
+              {ventoyStatus?.ventoyExePath ? "Change Ventoy2Disk.exe…" : "Locate Ventoy2Disk.exe…"}
+            </button>
+            <button
+              type="button"
               className="xv-dt-btn-soft"
               onClick={() => void handleSecureBootHelp()}
             >
@@ -577,6 +722,16 @@ export function MultibootView() {
       {/* Header matching screenshot: Choose a Distribution */}
       <div className="d-flex flex-wrap align-items-start justify-content-between gap-2">
         <div>
+          <div
+            className="fw-bold font-monospace mb-1"
+            style={{
+              fontSize: "0.72rem",
+              letterSpacing: "0.1em",
+              color: "var(--xv-accent-bright)",
+            }}
+          >
+            XIVIG MULTIBOOT INSTALLER
+          </div>
           <h2 className="h5 mb-1 fw-bold xv-text-primary">Choose a Distribution</h2>
           <p className="mb-0 small xv-text-secondary">
             Pick one from the list below, then add its ISO — or drag and drop ISO files onto this
@@ -820,9 +975,14 @@ export function MultibootView() {
             {status && (
               <>
                 <span
-                  className={`xv-dt-pill ${status.hasYumiDir ? "xv-dt-pill--safe" : "xv-dt-pill--idle"}`}
+                  className={`xv-dt-pill ${hasBootloader ? "xv-dt-pill--safe" : "xv-dt-pill--danger"}`}
                 >
-                  YUMI: {status.hasYumiDir ? "Ready" : "Missing"}
+                  Bootloader: {hasBootloader ? "VTOYEFI Ready" : "MISSING"}
+                </span>
+                <span
+                  className={`xv-dt-pill ${status.hasXivigDir ? "xv-dt-pill--safe" : "xv-dt-pill--idle"}`}
+                >
+                  XIVIG: {status.hasXivigDir ? "Ready" : "Missing"}
                 </span>
                 <span
                   className={`xv-dt-pill ${status.hasVentoyJson ? "xv-dt-pill--safe" : "xv-dt-pill--info"}`}
@@ -837,7 +997,7 @@ export function MultibootView() {
               onClick={handleInitLayout}
               disabled={busy || !selectedRoot || !isTauriRuntime()}
             >
-              Initialize YUMI Layout
+              Init XIVIG Folders Only
             </button>
             <button
               type="button"
@@ -865,8 +1025,8 @@ export function MultibootView() {
 
         <p className="small xv-text-secondary mt-2 mb-0">
           Preserves any existing Ventoy bootloader on the drive and writes{" "}
-          <code>YUMI/&lt;Category&gt;/</code>, <code>YUMI/Installed.txt</code>, and{" "}
-          <code>ventoy/ventoy.json</code> (interoperable with <code>yumi-py-studio</code>).
+          <code>XIVIG/&lt;Category&gt;/</code>, <code>XIVIG/Installed.txt</code>, and{" "}
+          <code>ventoy/ventoy.json</code>.
         </p>
 
         {errorMsg && (
@@ -1004,14 +1164,14 @@ export function MultibootView() {
             Installed Images on {selectedRoot || "Drive"}
           </h3>
           <span className="small xv-text-secondary">
-            {status ? `${status.installedCount} images · ${formatBytesGiB(status.totalImageBytes)}` : "Synced with YUMI/Installed.txt"}
+            {status ? `${status.installedCount} images · ${formatBytesGiB(status.totalImageBytes)}` : "Synced with XIVIG/Installed.txt"}
           </span>
         </div>
 
         {!status || status.items.length === 0 ? (
           <div className="small xv-text-secondary text-center py-2">
             {isTauriRuntime()
-              ? "No bootable images found in YUMI/<Category>/ on the selected drive."
+              ? "No bootable images found in XIVIG/<Category>/ on the selected drive."
               : "Launch the desktop app to scan mounted USB drives."}
           </div>
         ) : (

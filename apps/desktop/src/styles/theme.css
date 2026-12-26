@@ -7,22 +7,25 @@
 
 :root,
 [data-bs-theme="dark"] {
-  --xv-bg-base: #090b0f;
-  --xv-bg-sidebar: #0d1016;
-  --xv-bg-topbar: rgba(11, 14, 20, 0.9);
-  --xv-bg-glow-1: rgba(99, 102, 241, 0.08);
-  --xv-bg-glow-2: rgba(14, 165, 233, 0.04);
+  --xv-bg-base: #090512;
+  --xv-bg-sidebar: rgba(16, 8, 30, 0.88);
+  --xv-bg-topbar: rgba(14, 7, 26, 0.82);
+  --xv-bg-glow-1: rgba(168, 85, 247, 0.18);
+  --xv-bg-glow-2: rgba(0, 180, 255, 0.12);
+  --xv-bg-glow-3: rgba(236, 0, 140, 0.10);
+  --xv-bg-glow-4: rgba(190, 242, 2, 0.045);
+  --xv-watermark-opacity: 0.055;
 
-  --xv-surface-panel: #11151d;
-  --xv-surface-card: #161b25;
-  --xv-surface-card-hover: #1c2230;
-  --xv-surface-code: #080a0f;
-  --xv-surface-subtle: rgba(255, 255, 255, 0.035);
-  --xv-surface-elevated: rgba(255, 255, 255, 0.065);
+  --xv-surface-panel: rgba(20, 12, 34, 0.88);
+  --xv-surface-card: rgba(26, 17, 44, 0.9);
+  --xv-surface-card-hover: rgba(34, 22, 56, 0.95);
+  --xv-surface-code: #08040f;
+  --xv-surface-subtle: rgba(255, 255, 255, 0.04);
+  --xv-surface-elevated: rgba(255, 255, 255, 0.07);
 
-  --xv-border-subtle: rgba(255, 255, 255, 0.085);
-  --xv-border-strong: rgba(255, 255, 255, 0.16);
-  --xv-specular: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --xv-border-subtle: rgba(216, 180, 254, 0.11);
+  --xv-border-strong: rgba(216, 180, 254, 0.22);
+  --xv-specular: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 
   /* Primary interactive accent: Electric Cobalt / Royal Indigo */
   --xv-accent: #6366f1;
@@ -63,15 +66,18 @@
 }
 
 [data-bs-theme="light"] {
-  --xv-bg-base: #f3f4f6;
-  --xv-bg-sidebar: #ffffff;
-  --xv-bg-topbar: rgba(255, 255, 255, 0.94);
-  --xv-bg-glow-1: transparent;
-  --xv-bg-glow-2: transparent;
+  --xv-bg-base: #f5f6fc;
+  --xv-bg-sidebar: rgba(255, 255, 255, 0.88);
+  --xv-bg-topbar: rgba(255, 255, 255, 0.86);
+  --xv-bg-glow-1: rgba(168, 85, 247, 0.11);
+  --xv-bg-glow-2: rgba(14, 165, 233, 0.09);
+  --xv-bg-glow-3: rgba(236, 0, 140, 0.065);
+  --xv-bg-glow-4: rgba(132, 204, 22, 0.04);
+  --xv-watermark-opacity: 0.04;
 
-  --xv-surface-panel: #ffffff;
-  --xv-surface-card: #f9fafb;
-  --xv-surface-card-hover: #f3f4f6;
+  --xv-surface-panel: rgba(255, 255, 255, 0.94);
+  --xv-surface-card: rgba(250, 250, 255, 0.95);
+  --xv-surface-card-hover: #f3f4fb;
   --xv-surface-code: #0f172a;
   --xv-surface-subtle: rgba(15, 23, 42, 0.035);
   --xv-surface-elevated: rgba(15, 23, 42, 0.06);
@@ -181,11 +187,28 @@ pre,
   width: 100%;
   overflow: hidden;
   display: flex;
+  position: relative;
   background-color: var(--xv-bg-base);
   background-image:
-    radial-gradient(ellipse at 20% -10%, var(--xv-bg-glow-1), transparent 50%),
-    radial-gradient(ellipse at 90% 110%, var(--xv-bg-glow-2), transparent 45%);
+    radial-gradient(ellipse 58% 50% at 8% -4%, var(--xv-bg-glow-1), transparent 62%),
+    radial-gradient(ellipse 50% 48% at 95% 96%, var(--xv-bg-glow-2), transparent 58%),
+    radial-gradient(ellipse 46% 40% at 92% 6%, var(--xv-bg-glow-3), transparent 58%),
+    radial-gradient(ellipse 42% 38% at 24% 96%, var(--xv-bg-glow-4), transparent 55%);
   transition: background-color 0.2s ease;
+}
+
+.xv-layout::after {
+  content: "";
+  position: fixed;
+  right: -70px;
+  bottom: -70px;
+  width: 380px;
+  height: 380px;
+  background: url("/app-icon.png") center / contain no-repeat;
+  opacity: var(--xv-watermark-opacity);
+  pointer-events: none;
+  z-index: 0;
+  filter: saturate(1.1);
 }
 
 .xv-sidebar {
@@ -194,6 +217,8 @@ pre,
   flex-shrink: 0;
   overflow-y: auto;
   background: var(--xv-bg-sidebar);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border-right: 1px solid var(--xv-border-subtle);
   display: flex;
   flex-direction: column;

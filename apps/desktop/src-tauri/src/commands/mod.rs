@@ -39,14 +39,16 @@ use windows_engine::execute_partition_operation_streaming;
 use windows_engine::PartitionOperationResult;
 use windows_engine::{
     add_multiboot_images_root, build_clone_migration_plan, build_multi_clone_migration_plan,
-    build_partition_operation_plan, clone_drive_files_root, collect_used_drive_letters,
-    create_drive_backup_root, init_multiboot_layout_root, inspect_zip_backup, multiboot_categories,
+    build_partition_operation_plan, build_ventoy_cli_args, clone_drive_files_root,
+    collect_used_drive_letters, create_drive_backup_root, detect_ventoy_exe_in,
+    has_vtoy_efi_partition, init_multiboot_layout_root, inspect_zip_backup, multiboot_categories,
     remove_multiboot_image_root, restore_drive_backup_root, run_multi_clone_migration_dry_run,
     run_windows_deployment_dry_run, scan_multiboot_root, validate_non_system_drive_root,
     ActiveJobCancel, BackupArchiveSummary, BackupCreateReport, BackupRestoreReport,
     CloneMigrationPlan, CloneMode, FastCloneReport, MultiCloneExecutionReport,
     MultiCloneMigrationPlan, MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo,
-    MultibootDriveStatus, PartitionAction, PartitionOperationPlan,
+    MultibootDriveStatus, PartitionAction, PartitionOperationPlan, PrepareMultibootReport,
+    VentoyBootloaderStatus,
 };
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
@@ -1569,6 +1571,246 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     .map_err(|err| PortableOsError::StorageReadError(format!("multiboot picker failed: {err}")))?
 }
 
+fn ventoy_saved_path_file() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("XivigOSStudio").join("ventoy-path.txt")
+}
+
+fn find_ventoy_exe(app: &tauri::AppHandle) -> Option<PathBuf> {
+    use tauri::Manager;
+    let mut candidates = Vec::new();
+    if let Ok(saved) = std::fs::read_to_string(ventoy_saved_path_file()) {
+        let trimmed = saved.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("ventoy").join("Ventoy2Disk.exe"));
+            candidates.push(dir.join("resources").join("ventoy").join("Ventoy2Disk.exe"));
+            candidates.push(dir.join("Ventoy2Disk.exe"));
+        }
+    }
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("ventoy").join("Ventoy2Disk.exe"));
+        candidates.push(res_dir.join("Ventoy2Disk.exe"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local)
+                .join("XivigOSStudio")
+                .join("ventoy")
+                .join("Ventoy2Disk.exe"),
+        );
+    }
+    candidates.push(PathBuf::from(r"resources\ventoy\Ventoy2Disk.exe"));
+    detect_ventoy_exe_in(&candidates)
+}
+
+#[tauri::command]
+pub async fn check_ventoy_status(
+    app: tauri::AppHandle,
+    device_id: String,
+) -> Result<VentoyBootloaderStatus, PortableOsError> {
+    let exe_path = find_ventoy_exe(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let disk = WindowsReadOnlyStorageBackend.inspect_disk(&device_id)?;
+        let has_vtoy = has_vtoy_efi_partition(&disk);
+        let partition_count = disk.partitions.len();
+        Ok(VentoyBootloaderStatus {
+            ventoy_exe_path: exe_path.map(|p| p.to_string_lossy().to_string()),
+            has_vtoy_efi_partition: has_vtoy,
+            partition_count,
+            is_bootable_layout: has_vtoy,
+        })
+    })
+    .await
+    .map_err(|err| {
+        PortableOsError::StorageReadError(format!("ventoy status check failed: {err}"))
+    })?
+}
+
+#[tauri::command]
+pub async fn pick_and_save_ventoy_exe() -> Result<Option<String>, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Locate Official Ventoy2Disk.exe'
+$dlg.Filter = 'Ventoy2Disk (Ventoy2Disk.exe)|Ventoy2Disk.exe'
+$dlg.Multiselect = $false
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write($dlg.FileName)
+}
+"#;
+        let out = run_winforms_dialog_ps(script, "ventoy-picker")?;
+        if out.is_empty() {
+            return Ok(None);
+        }
+        let path = PathBuf::from(&out);
+        let is_expected = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("Ventoy2Disk.exe"));
+        if !path.is_file() || !is_expected {
+            return Err(PortableOsError::SafetyViolation(
+                "Selected file must be an existing `Ventoy2Disk.exe` binary.".to_string(),
+            ));
+        }
+        let cfg = ventoy_saved_path_file();
+        if let Some(parent) = cfg.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&cfg, out.as_bytes()).map_err(|e| {
+            PortableOsError::StorageReadError(format!("Failed saving Ventoy path: {e}"))
+        })?;
+        Ok(Some(out))
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("ventoy picker failed: {err}")))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_multiboot_drive(
+    app: tauri::AppHandle,
+    device_id: String,
+    drive_root: String,
+    fs_name: String,
+    support_secure_boot: bool,
+    update_only: bool,
+) -> Result<PrepareMultibootReport, PortableOsError> {
+    let ventoy_exe = find_ventoy_exe(&app).ok_or_else(|| {
+        PortableOsError::InvalidInput(
+            "Ventoy bootloader (`Ventoy2Disk.exe`) was not found. Click 'Locate Ventoy2Disk.exe…' (download official Ventoy from https://www.ventoy.net/en/download.html and extract it) so Xivig can install the real MBR/EFI bootloader (`VTOYEFI`).".to_string(),
+        )
+    })?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = WindowsReadOnlyStorageBackend;
+        let disk = storage.inspect_disk(&device_id)?;
+        if !disk.is_selectable_target() {
+            return Err(PortableOsError::SafetyViolation(
+                "Host system, boot, or read-only disk is hard-blocked from multiboot preparation."
+                    .to_string(),
+            ));
+        }
+        let _ = validate_non_system_drive_root(&drive_root)?;
+        let disk_num = disk.fingerprint.disk_number;
+        let args = build_ventoy_cli_args(disk_num, &fs_name, support_secure_boot, update_only)?;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::process::{Command, Stdio};
+            let exe_dir = ventoy_exe
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let esc_exe = ventoy_exe.to_string_lossy().replace('\'', "''");
+            let esc_dir = exe_dir.replace('\'', "''");
+            let arg_list = args
+                .iter()
+                .map(|a| format!("'{}'", a.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ps_script = format!(
+                "$p = Start-Process -FilePath '{esc_exe}' -WorkingDirectory '{esc_dir}' -ArgumentList @({arg_list}) -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+            );
+            let ps = PathBuf::from(
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+            )
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+            let out = Command::new(ps)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(0x0800_0000)
+                .output()
+                .map_err(|e| {
+                    PortableOsError::StorageReadError(format!(
+                        "Failed to launch elevated Ventoy2Disk.exe: {e}"
+                    ))
+                })?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(PortableOsError::StorageReadError(format!(
+                    "Ventoy2Disk.exe failed or UAC was declined (exit {}): {}",
+                    out.status.code().unwrap_or(-1),
+                    err.trim()
+                )));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(PortableOsError::InvalidInput(
+                "Ventoy2Disk.exe bootloader installation is only supported on Windows.".to_string(),
+            ));
+        }
+
+        // Wait briefly for Windows VDS to surface the new 32 MB VTOYEFI partition, then VERIFY!
+        std::thread::sleep(std::time::Duration::from_millis(1800));
+        let post_disk = storage.inspect_disk(&device_id)?;
+        if !has_vtoy_efi_partition(&post_disk) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Ventoy2Disk.exe exited cleanly, but Disk {disk_num} still has no 32 MB `VTOYEFI` boot partition ({} partition(s) detected). Check Antivirus/UAC and retry.",
+                post_disk.partitions.len()
+            )));
+        }
+
+        let final_root = post_disk
+            .partitions
+            .iter()
+            .filter(|p| !p.label.to_ascii_uppercase().contains("VTOYEFI"))
+            .find_map(|p| {
+                p.drive_letter
+                    .as_deref()
+                    .and_then(|s| validate_non_system_drive_root(s).ok())
+            })
+            .unwrap_or_else(|| PathBuf::from(&drive_root));
+
+        let drive_status = init_multiboot_layout_root(&final_root)?;
+        let summary = format!(
+            "Installed & verified Ventoy bootloader (`VTOYEFI`) on Disk {disk_num} ({}) — Secure Boot {}, XIVIG layout ready.",
+            final_root.display(),
+            if support_secure_boot { "ON" } else { "OFF (/NOSB)" }
+        );
+        multiboot_audit_record(
+            &format!("vtoy-{}", sample_timestamp_utc().replace(':', "-")),
+            &final_root.to_string_lossy(),
+            if update_only {
+                "Update Ventoy Bootloader"
+            } else {
+                "Install Ventoy Bootloader"
+            },
+            "completed",
+            false,
+            &summary,
+        );
+
+        Ok(PrepareMultibootReport {
+            disk_number: disk_num,
+            drive_root: final_root.to_string_lossy().to_string(),
+            ventoy_exe_used: ventoy_exe.to_string_lossy().to_string(),
+            update_only,
+            secure_boot_enabled: support_secure_boot,
+            filesystem: fs_name.trim().to_ascii_uppercase(),
+            vtoy_efi_verified: true,
+            drive_status,
+            summary,
+        })
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("ventoy prepare failed: {err}")))?
+}
+
 #[tauri::command]
 pub async fn scan_multiboot_drive(
     drive_root: String,
@@ -1591,10 +1833,10 @@ pub async fn init_multiboot_layout(
         multiboot_audit_record(
             &format!("init-{}", sample_timestamp_utc().replace(':', "-")),
             &status.drive_root,
-            "Init YUMI Layout",
+            "Init XIVIG Layout",
             "completed",
             false,
-            "Created YUMI category folders, ventoy/ventoy.json (preserving existing), and Installed.txt.",
+            "Created XIVIG category folders, ventoy/ventoy.json (preserving existing), and Installed.txt.",
         );
         Ok(status)
     })
@@ -1693,7 +1935,7 @@ pub async fn remove_multiboot_image(
             "Remove Multiboot Image",
             "completed",
             false,
-            &format!("Removed YUMI\\{category}\\{file_name} and regenerated Installed.txt."),
+            &format!("Removed XIVIG\\{category}\\{file_name} and regenerated Installed.txt."),
         );
         Ok(status)
     })

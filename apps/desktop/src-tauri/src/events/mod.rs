@@ -8,7 +8,7 @@ pub const PROGRESS_EVENT: &str = "deployment-progress";
 /// Event name emitted per destination disk during concurrent multi-disk clone/migration batches.
 pub const MULTI_CLONE_PROGRESS_EVENT: &str = "multi-clone-progress";
 
-/// Event name emitted while copying ISO/IMG/VHD(x) images into a YUMI multiboot USB.
+/// Event name emitted while copying ISO/IMG/VHD(x) images into a XIVIG multiboot USB.
 pub const MULTIBOOT_PROGRESS_EVENT: &str = "multiboot-progress";
 
 /// Event name emitted during fast `.zip` backup creation or restore.

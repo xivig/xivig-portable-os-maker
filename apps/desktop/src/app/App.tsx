@@ -34,12 +34,12 @@ const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
     subtitle: "Safe DiskPart manager for GPT/MBR, create, format, resize & clean",
   },
   multiboot: {
-    title: "Multiboot USB",
-    subtitle: "YUMI-compatible ISO/IMG/VHD(x) category manager & Ventoy config",
+    title: "XIVIG MULTIBOOT INSTALLER",
+    subtitle: "XIVIG ISO/IMG/VHD(x) category manager & Ventoy config",
   },
   backup: {
     title: "Backup & Restore",
-    subtitle: "Fast yumi-file-backup-v1 .zip archives with SHA-256 verification",
+    subtitle: "Fast xivig-file-backup-v1 .zip archives with SHA-256 verification",
   },
   images: {
     title: "Images",

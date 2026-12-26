@@ -445,12 +445,31 @@ export interface MultibootInstalledItem {
 
 export interface MultibootDriveStatus {
   driveRoot: string;
-  hasYumiDir: boolean;
+  hasXivigDir: boolean;
   hasVentoyDir: boolean;
   hasVentoyJson: boolean;
   installedCount: number;
   totalImageBytes: number;
   items: MultibootInstalledItem[];
+}
+
+export interface VentoyBootloaderStatus {
+  ventoyExePath: string | null;
+  hasVtoyEfiPartition: boolean;
+  partitionCount: number;
+  isBootableLayout: boolean;
+}
+
+export interface PrepareMultibootReport {
+  diskNumber: number;
+  driveRoot: string;
+  ventoyExeUsed: string;
+  updateOnly: boolean;
+  secureBootEnabled: boolean;
+  filesystem: string;
+  vtoyEfiVerified: boolean;
+  driveStatus: MultibootDriveStatus;
+  summary: string;
 }
 
 export interface MultibootAddRequest {
@@ -493,7 +512,7 @@ export interface BackupArchiveSummary {
   label: string;
   fs: string;
   hasVentoy: boolean;
-  hasYumi: boolean;
+  hasXivig: boolean;
   fileCount: number;
   totalBytes: number;
   archiveSizeBytes: number;
@@ -508,7 +527,7 @@ export interface BackupCreateReport {
   archiveSizeBytes: number;
   verified: boolean;
   hasVentoy: boolean;
-  hasYumi: boolean;
+  hasXivig: boolean;
   summary: string;
 }
 

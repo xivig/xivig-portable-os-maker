@@ -1,9 +1,9 @@
-//! YUMI-compatible Multiboot USB manager (layout, category matching, queued copy, scan & remove).
+//! XIVIG Multiboot USB manager (layout, category matching, queued copy, scan & remove).
 //!
-//! Matches the exact `yumi-py-studio` on-disk structure:
-//! - `YUMI/<Category>/<image.iso|.img|.vhd|.vhdx>`
-//! - `YUMI/Installed.txt` (CRLF `Category\filename` order, rewritten from live drive contents)
-//! - `ventoy/ventoy.json` (`VTOY_DEFAULT_MENU_MODE: "1"`, `VTOY_DEFAULT_SEARCH_ROOT: "/YUMI"`)
+//! On-disk structure:
+//! - `XIVIG/<Category>/<image.iso|.img|.vhd|.vhdx>`
+//! - `XIVIG/Installed.txt` (CRLF `Category\filename` order, rewritten from live drive contents)
+//! - `ventoy/ventoy.json` (`VTOY_DEFAULT_MENU_MODE: "1"`, `VTOY_DEFAULT_SEARCH_ROOT: "/XIVIG"`)
 //!
 //! Safety guarantees:
 //! - Hard-blocks system drive roots (`A:\`, `B:\`, `C:\`) and empty/relative paths.
@@ -18,10 +18,10 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Supported bootable image extensions matching `yumi-py-studio`.
+/// Supported bootable image extensions for XIVIG multiboot.
 pub const MULTIBOOT_EXTENSIONS: &[&str] = &["iso", "img", "vhd", "vhdx"];
 
-/// Metadata describing one YUMI multiboot category folder.
+/// Metadata describing one XIVIG multiboot category folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MultibootCategoryInfo {
@@ -40,17 +40,102 @@ pub struct MultibootInstalledItem {
     pub relative_path: String,
 }
 
-/// Live summary of a mounted drive's YUMI / Ventoy multiboot layout.
+/// Live summary of a mounted drive's XIVIG / Ventoy multiboot layout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MultibootDriveStatus {
     pub drive_root: String,
-    pub has_yumi_dir: bool,
+    pub has_xivig_dir: bool,
     pub has_ventoy_dir: bool,
     pub has_ventoy_json: bool,
     pub installed_count: usize,
     pub total_image_bytes: u64,
     pub items: Vec<MultibootInstalledItem>,
+}
+
+/// Live check for Ventoy bootloader binary availability and the USB's `VTOYEFI` boot partition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VentoyBootloaderStatus {
+    pub ventoy_exe_path: Option<String>,
+    pub has_vtoy_efi_partition: bool,
+    pub partition_count: usize,
+    pub is_bootable_layout: bool,
+}
+
+/// Result returned after preparing a multiboot drive with the real Ventoy bootloader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareMultibootReport {
+    pub disk_number: u32,
+    pub drive_root: String,
+    pub ventoy_exe_used: String,
+    pub update_only: bool,
+    pub secure_boot_enabled: bool,
+    pub filesystem: String,
+    pub vtoy_efi_verified: bool,
+    pub drive_status: MultibootDriveStatus,
+    pub summary: String,
+}
+
+/// Returns `true` when `disk` contains a real Ventoy `VTOYEFI` boot partition
+/// (either explicitly labeled `VTOYEFI`, or a 2nd+ partition sized ~20–128 MiB with FAT/EFI role).
+pub fn has_vtoy_efi_partition(disk: &portableos_models::DiskInfo) -> bool {
+    if disk.partitions.len() < 2 {
+        return false;
+    }
+    const MIN_MIB: u64 = 20 * 1024 * 1024;
+    const MAX_MIB: u64 = 128 * 1024 * 1024;
+    disk.partitions.iter().any(|p| {
+        let lbl = p.label.trim().to_ascii_uppercase();
+        if lbl.contains("VTOYEFI") {
+            return true;
+        }
+        let is_small_boot = p.size_bytes >= MIN_MIB && p.size_bytes <= MAX_MIB;
+        let is_fat_or_efi = matches!(
+            p.filesystem,
+            portableos_models::FilesystemType::Fat32 | portableos_models::FilesystemType::Unknown
+        ) || p.role == portableos_models::PartitionRole::Efi;
+        is_small_boot && is_fat_or_efi
+    })
+}
+
+/// Finds the first existing `Ventoy2Disk.exe` from an ordered candidate list.
+pub fn detect_ventoy_exe_in(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+/// Builds strict allowlisted `Ventoy2Disk.exe` CLI arguments.
+/// Defaults to `/NOSB` (Secure Boot support OFF) when `support_secure_boot` is `false`.
+pub fn build_ventoy_cli_args(
+    disk_number: u32,
+    fs_name: &str,
+    support_secure_boot: bool,
+    update_only: bool,
+) -> Result<Vec<String>, PortableOsError> {
+    let fs_upper = fs_name.trim().to_ascii_uppercase();
+    if !matches!(fs_upper.as_str(), "EXFAT" | "NTFS" | "FAT32") {
+        return Err(PortableOsError::InvalidInput(format!(
+            "Unsupported Ventoy filesystem `{fs_name}` (expected EXFAT, NTFS, or FAT32)."
+        )));
+    }
+    let mut args = vec![
+        "VTOYCLI".to_string(),
+        if update_only {
+            "/U".to_string()
+        } else {
+            "/I".to_string()
+        },
+        format!("/PhyDrive:{disk_number}"),
+        "/NOUSBCheck".to_string(),
+    ];
+    if !support_secure_boot {
+        args.push("/NOSB".to_string());
+    }
+    if !update_only && fs_upper != "EXFAT" {
+        args.push(format!("/FS:{fs_upper}"));
+    }
+    Ok(args)
 }
 
 /// Queued source image requested for addition to a multiboot drive.
@@ -101,7 +186,7 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Returns all 10 YUMI-compatible multiboot category folders.
+/// Returns all XIVIG multiboot category folders.
 pub fn multiboot_categories() -> Vec<MultibootCategoryInfo> {
     let entries = [
         ("Linux-ISOs", "Linux", "#f59e42"),
@@ -158,7 +243,7 @@ pub fn safe_rel_path(raw: &str) -> Option<String> {
     }
 }
 
-/// Validates that a user-supplied category matches one of the known YUMI categories.
+/// Validates that a user-supplied category matches one of the known XIVIG categories.
 pub fn validate_category(category: &str) -> Result<String, PortableOsError> {
     let trimmed = category.trim();
     if let Some(found) = multiboot_categories()
@@ -197,7 +282,7 @@ pub fn validate_non_system_drive_root(raw: &str) -> Result<PathBuf, PortableOsEr
     )))
 }
 
-/// Deterministic filename-to-YUMI-category classifier.
+/// Deterministic filename-to-XIVIG-category classifier.
 pub fn match_distro_category(file_name: &str) -> String {
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".vhd") || lower.ends_with(".vhdx") {
@@ -277,9 +362,9 @@ fn is_supported_image_file(path: &Path) -> bool {
         .is_some_and(|ext| MULTIBOOT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-fn read_installed_order(yumi_dir: &Path) -> HashMap<String, usize> {
+fn read_installed_order(xivig_dir: &Path) -> HashMap<String, usize> {
     let mut order = HashMap::new();
-    let p = yumi_dir.join("Installed.txt");
+    let p = xivig_dir.join("Installed.txt");
     if let Ok(raw) = fs::read_to_string(p) {
         for (idx, line) in raw.lines().enumerate() {
             let key = line.trim().replace('/', "\\").to_ascii_lowercase();
@@ -292,17 +377,17 @@ fn read_installed_order(yumi_dir: &Path) -> HashMap<String, usize> {
 }
 
 fn write_installed_txt(
-    yumi_dir: &Path,
+    xivig_dir: &Path,
     items: &[MultibootInstalledItem],
 ) -> Result<(), PortableOsError> {
-    fs::create_dir_all(yumi_dir).map_err(|e| {
-        PortableOsError::StorageReadError(format!("Failed to create YUMI folder: {e}"))
+    fs::create_dir_all(xivig_dir).map_err(|e| {
+        PortableOsError::StorageReadError(format!("Failed to create XIVIG folder: {e}"))
     })?;
     let mut content = String::new();
     for item in items {
         content.push_str(&format!("{}\\{}\r\n", item.category, item.file_name));
     }
-    let path = yumi_dir.join("Installed.txt");
+    let path = xivig_dir.join("Installed.txt");
     fs::write(&path, content.as_bytes()).map_err(|e| {
         PortableOsError::StorageReadError(format!("Failed to write Installed.txt: {e}"))
     })
@@ -310,14 +395,14 @@ fn write_installed_txt(
 
 /// Scans an arbitrary directory root (used both by drive commands and tempdir unit tests).
 pub fn scan_multiboot_root(root: &Path) -> Result<MultibootDriveStatus, PortableOsError> {
-    let yumi_dir = root.join("YUMI");
+    let xivig_dir = root.join("XIVIG");
     let ventoy_dir = root.join("ventoy");
     let ventoy_json = ventoy_dir.join("ventoy.json");
 
     let mut items = Vec::new();
-    if yumi_dir.is_dir() {
-        let order = read_installed_order(&yumi_dir);
-        if let Ok(cat_entries) = fs::read_dir(&yumi_dir) {
+    if xivig_dir.is_dir() {
+        let order = read_installed_order(&xivig_dir);
+        if let Ok(cat_entries) = fs::read_dir(&xivig_dir) {
             for cat_entry in cat_entries.flatten() {
                 let cat_path = cat_entry.path();
                 if !cat_path.is_dir() {
@@ -361,7 +446,7 @@ pub fn scan_multiboot_root(root: &Path) -> Result<MultibootDriveStatus, Portable
     let total_image_bytes = items.iter().map(|i| i.size_bytes).sum();
     Ok(MultibootDriveStatus {
         drive_root: root.to_string_lossy().to_string(),
-        has_yumi_dir: yumi_dir.is_dir(),
+        has_xivig_dir: xivig_dir.is_dir(),
         has_ventoy_dir: ventoy_dir.is_dir(),
         has_ventoy_json: ventoy_json.is_file(),
         installed_count: items.len(),
@@ -370,7 +455,7 @@ pub fn scan_multiboot_root(root: &Path) -> Result<MultibootDriveStatus, Portable
     })
 }
 
-/// Creates the YUMI/Ventoy multiboot directory layout and `ventoy/ventoy.json`
+/// Creates the XIVIG/Ventoy multiboot directory layout and `ventoy/ventoy.json`
 /// (preserving any existing `ventoy.json` entries if valid JSON).
 pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, PortableOsError> {
     if !root.is_dir() {
@@ -379,12 +464,12 @@ pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, P
             root.display()
         )));
     }
-    let yumi_dir = root.join("YUMI");
-    fs::create_dir_all(&yumi_dir).map_err(|e| {
-        PortableOsError::StorageReadError(format!("Failed to create YUMI directory: {e}"))
+    let xivig_dir = root.join("XIVIG");
+    fs::create_dir_all(&xivig_dir).map_err(|e| {
+        PortableOsError::StorageReadError(format!("Failed to create XIVIG directory: {e}"))
     })?;
     for cat in multiboot_categories() {
-        fs::create_dir_all(yumi_dir.join(&cat.id)).map_err(|e| {
+        fs::create_dir_all(xivig_dir.join(&cat.id)).map_err(|e| {
             PortableOsError::StorageReadError(format!(
                 "Failed to create category directory `{}`: {e}",
                 cat.id
@@ -401,7 +486,7 @@ pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, P
         let default_json = serde_json::json!({
             "control": [
                 { "VTOY_DEFAULT_MENU_MODE": "1" },
-                { "VTOY_DEFAULT_SEARCH_ROOT": "/YUMI" }
+                { "VTOY_DEFAULT_SEARCH_ROOT": "/XIVIG" }
             ],
             "theme": {
                 "ventoy_color": "#000"
@@ -416,11 +501,11 @@ pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, P
     }
 
     let status = scan_multiboot_root(root)?;
-    write_installed_txt(&yumi_dir, &status.items)?;
+    write_installed_txt(&xivig_dir, &status.items)?;
     scan_multiboot_root(root)
 }
 
-/// Copies one or more ISO/IMG/VHD(x) images into `YUMI/<Category>/` with atomic `.copying`
+/// Copies one or more ISO/IMG/VHD(x) images into `XIVIG/<Category>/` with atomic `.copying`
 /// staging, live byte progress, and automatic `Installed.txt` regeneration.
 pub fn add_multiboot_images_root<F>(
     root: &Path,
@@ -445,7 +530,7 @@ where
     let mut skipped_count = 0usize;
     let mut failed_count = 0usize;
     let total_files = requests.len();
-    let yumi_dir = root.join("YUMI");
+    let xivig_dir = root.join("XIVIG");
 
     for (idx, req) in requests.iter().enumerate() {
         let src = PathBuf::from(req.source_path.trim());
@@ -497,7 +582,7 @@ where
             None => match_distro_category(&file_name),
         };
 
-        let dst_dir = yumi_dir.join(&category);
+        let dst_dir = xivig_dir.join(&category);
         let dst = dst_dir.join(&file_name);
         if dst.exists() {
             skipped_count += 1;
@@ -520,7 +605,7 @@ where
                 file_index: idx + 1,
                 total_files,
                 percent: ((idx + 1) as f32 / total_files as f32) * 100.0,
-                message: format!("[DRY RUN] Would copy {file_name} → YUMI\\{category}\\"),
+                message: format!("[DRY RUN] Would copy {file_name} → XIVIG\\{category}\\"),
             });
             outcomes.push(MultibootCopyOutcome {
                 file_name,
@@ -574,7 +659,7 @@ where
                         total_files,
                         percent: pct as f32,
                         message: format!(
-                            "Copying {file_name} ({:.1} / {:.1} MiB) → YUMI\\{category}\\",
+                            "Copying {file_name} ({:.1} / {:.1} MiB) → XIVIG\\{category}\\",
                             written as f64 / (1024.0 * 1024.0),
                             file_size as f64 / (1024.0 * 1024.0)
                         ),
@@ -619,7 +704,7 @@ where
         scan_multiboot_root(root)?
     } else {
         let cur = scan_multiboot_root(root)?;
-        write_installed_txt(&yumi_dir, &cur.items)?;
+        write_installed_txt(&xivig_dir, &cur.items)?;
         scan_multiboot_root(root)?
     };
 
@@ -634,7 +719,7 @@ where
     })
 }
 
-/// Removes an installed multiboot image strictly inside `YUMI/<category>/<file_name>`
+/// Removes an installed multiboot image strictly inside `XIVIG/<category>/<file_name>`
 /// and rewrites `Installed.txt` from the live drive state.
 pub fn remove_multiboot_image_root(
     root: &Path,
@@ -646,11 +731,11 @@ pub fn remove_multiboot_image_root(
         .filter(|s| !s.contains('/'))
         .ok_or_else(|| PortableOsError::SafetyViolation("Unsafe image filename.".to_string()))?;
 
-    let yumi_dir = root.join("YUMI");
-    let target = yumi_dir.join(&valid_cat).join(&safe_name);
+    let xivig_dir = root.join("XIVIG");
+    let target = xivig_dir.join(&valid_cat).join(&safe_name);
     if !target.is_file() {
         return Err(PortableOsError::InvalidInput(format!(
-            "Image not found: YUMI\\{valid_cat}\\{safe_name}"
+            "Image not found: XIVIG\\{valid_cat}\\{safe_name}"
         )));
     }
     fs::remove_file(&target).map_err(|e| {
@@ -658,7 +743,7 @@ pub fn remove_multiboot_image_root(
     })?;
 
     let updated = scan_multiboot_root(root)?;
-    write_installed_txt(&yumi_dir, &updated.items)?;
+    write_installed_txt(&xivig_dir, &updated.items)?;
     scan_multiboot_root(root)
 }
 
@@ -718,7 +803,7 @@ mod tests {
         fs::write(&iso_path, b"FAKE-ISO-PAYLOAD-1234").unwrap();
 
         let status = init_multiboot_layout_root(&root).unwrap();
-        assert!(status.has_yumi_dir);
+        assert!(status.has_xivig_dir);
         assert!(status.has_ventoy_json);
 
         let report = add_multiboot_images_root(
@@ -748,7 +833,7 @@ mod tests {
         .unwrap();
         assert_eq!(dup.skipped_count, 1);
 
-        let installed = fs::read_to_string(root.join("YUMI").join("Installed.txt")).unwrap();
+        let installed = fs::read_to_string(root.join("XIVIG").join("Installed.txt")).unwrap();
         assert!(installed.contains("System-Tools\\gparted-live-1.6.iso"));
 
         let after_rm =
@@ -757,5 +842,46 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn ventoy_cli_args_default_nosb_and_vtoyefi_detection_rejects_single_partition() {
+        let install_args = build_ventoy_cli_args(6, "EXFAT", false, false).unwrap();
+        assert_eq!(
+            install_args,
+            vec!["VTOYCLI", "/I", "/PhyDrive:6", "/NOUSBCheck", "/NOSB"]
+        );
+
+        let ntfs_sb = build_ventoy_cli_args(6, "NTFS", true, false).unwrap();
+        assert_eq!(
+            ntfs_sb,
+            vec!["VTOYCLI", "/I", "/PhyDrive:6", "/NOUSBCheck", "/FS:NTFS"]
+        );
+
+        let update_args = build_ventoy_cli_args(6, "NTFS", false, true).unwrap();
+        assert_eq!(
+            update_args,
+            vec!["VTOYCLI", "/U", "/PhyDrive:6", "/NOUSBCheck", "/NOSB"]
+        );
+        assert!(build_ventoy_cli_args(6, "EXT4", false, false).is_err());
+
+        let mut disk = portableos_storage::SimulatedStorageBackend::default_fixtures()[3].clone();
+        assert!(!has_vtoy_efi_partition(&disk));
+
+        disk.partitions.push(portableos_models::PartitionInfo {
+            id: "vtoyefi".to_string(),
+            index: Some(2),
+            label: "VTOYEFI".to_string(),
+            filesystem: portableos_models::FilesystemType::Fat32,
+            role: portableos_models::PartitionRole::Efi,
+            offset_bytes: 0,
+            size_bytes: 32 * 1024 * 1024,
+            used_bytes: 16 * 1024 * 1024,
+            drive_letter: None,
+            partition_guid: None,
+            is_boot: false,
+            is_system: false,
+        });
+        assert!(has_vtoy_efi_partition(&disk));
     }
 }
