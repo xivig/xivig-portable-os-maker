@@ -627,10 +627,13 @@ pub fn verify_partition_operation_result(
                 .partitions
                 .iter()
                 .any(|p| p.index == Some(*partition_number));
+            let count_decreased = disk.partitions.len() < pre_partition_count;
+            let ok = !still_exists && count_decreased;
             (
-                !still_exists || disk.partitions.len() < pre_partition_count,
+                ok,
                 format!(
-                    "Post-op partitions: {} (was {}).",
+                    "Post-op Partition {partition_number} removed={}, partitions: {} (was {}).",
+                    !still_exists,
                     disk.partitions.len(),
                     pre_partition_count
                 ),
@@ -676,19 +679,66 @@ pub fn verify_partition_operation_result(
             )
         }
         PartitionAction::FormatPartition {
-            partition_number, ..
-        }
-        | PartitionAction::ResizePartition {
-            partition_number, ..
+            partition_number,
+            filesystem,
+            ..
         } => {
-            let exists = disk
+            let expected_fs = match filesystem {
+                PartitionFs::Ntfs => portableos_models::FilesystemType::Ntfs,
+                PartitionFs::Fat32 => portableos_models::FilesystemType::Fat32,
+                PartitionFs::Exfat => portableos_models::FilesystemType::ExFat,
+            };
+            match disk
                 .partitions
                 .iter()
-                .any(|p| p.index == Some(*partition_number));
-            (
-                exists,
-                format!("Post-op Partition {partition_number} present on refreshed disk={exists}."),
-            )
+                .find(|p| p.index == Some(*partition_number))
+            {
+                Some(p) if p.filesystem == expected_fs => (
+                    true,
+                    format!(
+                        "Post-op Partition {partition_number} verified filesystem {:?} (expected {:?}).",
+                        p.filesystem, expected_fs
+                    ),
+                ),
+                Some(p) => (
+                    false,
+                    format!(
+                        "Post-op mismatch: Partition {partition_number} filesystem is {:?} (expected {:?}).",
+                        p.filesystem, expected_fs
+                    ),
+                ),
+                None => (
+                    false,
+                    format!(
+                        "Post-op mismatch: Partition {partition_number} missing after format."
+                    ),
+                ),
+            }
+        }
+        PartitionAction::ResizePartition {
+            partition_number,
+            shrink_mb,
+            extend,
+        } => {
+            match disk
+                .partitions
+                .iter()
+                .find(|p| p.index == Some(*partition_number))
+            {
+                Some(p) => (
+                    true,
+                    format!(
+                        "Post-op Partition {partition_number} present at {} MiB (requested shrink={shrink_mb:?}, extend={extend}). Confirm exact delta against pre-op snapshot.",
+                        p.size_bytes / MIB
+                    ),
+                ),
+                None => (
+                    false,
+                    format!(
+                        "Post-op mismatch: Partition {partition_number} missing after resize."
+                    ),
+                ),
+            }
         }
     }
 }
@@ -1173,5 +1223,64 @@ mod tests {
             },
         )
         .is_ok());
+    }
+
+    #[test]
+    fn post_op_verify_rejects_wrong_filesystem_and_wrong_deleted_partition() {
+        let mut disk = sample_usb();
+        disk.partitions = vec![portableos_models::PartitionInfo {
+            id: "p1".to_string(),
+            index: Some(1),
+            label: "DATA".to_string(),
+            filesystem: portableos_models::FilesystemType::Fat32,
+            role: portableos_models::PartitionRole::Data,
+            offset_bytes: 1_048_576,
+            size_bytes: 1024 * MIB,
+            used_bytes: 0,
+            drive_letter: Some("F:".to_string()),
+            partition_guid: None,
+            is_boot: false,
+            is_system: false,
+        }];
+        let (ok_fmt_wrong, _) = verify_partition_operation_result(
+            &disk,
+            &PartitionAction::FormatPartition {
+                partition_number: 1,
+                filesystem: PartitionFs::Ntfs,
+                label: None,
+                quick: true,
+            },
+            1,
+        );
+        assert!(!ok_fmt_wrong);
+        let (ok_fmt_match, _) = verify_partition_operation_result(
+            &disk,
+            &PartitionAction::FormatPartition {
+                partition_number: 1,
+                filesystem: PartitionFs::Fat32,
+                label: None,
+                quick: true,
+            },
+            1,
+        );
+        assert!(ok_fmt_match);
+
+        // Even though count dropped (2 -> 1), partition 1 still exists so DeletePartition(1) MUST fail.
+        let (ok_del_wrong, _) = verify_partition_operation_result(
+            &disk,
+            &PartitionAction::DeletePartition {
+                partition_number: 1,
+            },
+            2,
+        );
+        assert!(!ok_del_wrong);
+        let (ok_del_right, _) = verify_partition_operation_result(
+            &disk,
+            &PartitionAction::DeletePartition {
+                partition_number: 2,
+            },
+            2,
+        );
+        assert!(ok_del_right);
     }
 }

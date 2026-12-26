@@ -169,6 +169,12 @@ pub fn build_clone_migration_plan_with_letters(
     mode: CloneMode,
     used_letters: &[char],
 ) -> Result<CloneMigrationPlan, PortableOsError> {
+    if mode == CloneMode::DiskClone {
+        return Err(PortableOsError::SafetyViolation(
+            "DiskClone is blocked until a true sector/partition-aware clone engine (Gate 0.7) is implemented. Use OsMigration (file-level) instead."
+                .to_string(),
+        ));
+    }
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
@@ -1263,7 +1269,11 @@ mod tests {
     fn blocks_cloning_onto_system_disk_or_self() {
         let disks = SimulatedStorageBackend::default_fixtures();
         let sys = &disks[0];
-        let plan_sys = build_clone_migration_plan(&disks[1], sys, CloneMode::DiskClone).unwrap();
+        // P0 Finding 1: DiskClone MUST fail closed until Gate 0.7 real clone engine lands.
+        assert!(build_clone_migration_plan(&disks[1], sys, CloneMode::DiskClone).is_err());
+        assert!(build_clone_migration_plan(&disks[1], &disks[2], CloneMode::DiskClone).is_err());
+
+        let plan_sys = build_clone_migration_plan(&disks[1], sys, CloneMode::OsMigration).unwrap();
         assert!(!plan_sys.compatible);
 
         let plan_self = build_clone_migration_plan(sys, sys, CloneMode::OsMigration).unwrap();
@@ -1345,18 +1355,25 @@ mod tests {
         let disks = SimulatedStorageBackend::default_fixtures();
         let source = &disks[0];
         assert!(
-            build_multi_clone_migration_plan(source, &[], CloneMode::DiskClone, &['C'], 2).is_err()
+            build_multi_clone_migration_plan(source, &[], CloneMode::OsMigration, &['C'], 2)
+                .is_err()
         );
 
         let dup = extra_target(7, BusType::Usb, true, false, 500);
         assert!(build_multi_clone_migration_plan(
             source,
             &[dup.clone(), dup],
-            CloneMode::DiskClone,
+            CloneMode::OsMigration,
             &['C'],
             2
         )
         .is_err());
+
+        let ok_t = extra_target(7, BusType::Usb, true, false, 500);
+        assert!(
+            build_multi_clone_migration_plan(source, &[ok_t], CloneMode::DiskClone, &['C'], 2)
+                .is_err()
+        );
 
         assert_eq!(normalize_batch_concurrency(0, 3), 2);
         assert_eq!(normalize_batch_concurrency(99, 6), 4);

@@ -39,11 +39,12 @@ use windows_engine::execute_partition_operation_streaming;
 use windows_engine::PartitionOperationResult;
 use windows_engine::{
     add_multiboot_images_root, build_clone_migration_plan, build_multi_clone_migration_plan,
-    build_partition_operation_plan, clone_drive_files_root,
+    build_os_migration_descriptor, build_partition_operation_plan, clone_drive_files_root,
     collect_used_drive_letters, create_drive_backup_root, detect_ventoy_exe_in,
-    has_vtoy_efi_partition, init_multiboot_layout_root, inspect_zip_backup, multiboot_categories,
-    preview_restore_conflicts, remove_multiboot_image_root, restore_drive_backup_root,
-    run_multi_clone_migration_dry_run, run_windows_deployment_dry_run, scan_multiboot_root,
+    detect_winpe_environment, has_vtoy_efi_partition, init_multiboot_layout_root,
+    inspect_zip_backup, multiboot_categories, preview_restore_conflicts,
+    remove_multiboot_image_root, restore_drive_backup_root, run_multi_clone_migration_dry_run,
+    run_windows_deployment_dry_run, scan_multiboot_root,
     validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
     verify_ventoy_exe_pin, ActiveJobCancel, BackupArchiveSummary, BackupCreateReport,
     BackupRestoreReport, CloneMigrationPlan, CloneMode, FastCloneReport, MultiCloneExecutionReport,
@@ -108,6 +109,34 @@ fn save_local_image_to_catalog(meta: &ImageMetadata) {
     if let Ok(json) = serde_json::to_string_pretty(&items) {
         let _ = std::fs::write(&path, json);
     }
+}
+
+/// P1 Finding 11: Mandatory pre-write checkpoint persistence that fails closed if durable
+/// recovery state cannot be recorded before a destructive operation starts.
+fn persist_checkpoint_required(
+    job_id: &str,
+    plan_id: &str,
+    fp: &DiskFingerprint,
+    stage: DeploymentStage,
+    error_summary: Option<String>,
+) -> Result<(), PortableOsError> {
+    let cp = DeploymentCheckpoint {
+        job_id: job_id.to_string(),
+        plan_id: plan_id.to_string(),
+        target_fingerprint: fp.clone(),
+        last_stage: stage,
+        disk_may_be_modified: !matches!(
+            stage,
+            DeploymentStage::IdentityRevalidated | DeploymentStage::VerifiedComplete
+        ),
+        error_summary,
+        timestamp_utc: sample_timestamp_utc(),
+    };
+    record_checkpoint(&checkpoints_log_path(), &cp).map_err(|err| {
+        PortableOsError::SafetyViolation(format!(
+            "Refusing to begin destructive operation `{job_id}`: mandatory recovery checkpoint failed ({err})"
+        ))
+    })
 }
 
 fn persist_checkpoint(
@@ -383,10 +412,19 @@ pub async fn issue_destructive_approval(
                 target_device_id,
                 mode,
             } => {
+                if mode == CloneMode::DiskClone {
+                    return Err(PortableOsError::SafetyViolation(
+                        "DiskClone is blocked until a true sector/partition-aware clone engine (Gate 0.7) is implemented. Use OS Migration (file-level) instead."
+                            .to_string(),
+                    ));
+                }
                 let source = storage.inspect_disk(&source_device_id)?;
                 let target = storage.inspect_disk(&target_device_id)?;
                 let plan = build_clone_migration_plan(&source, &target, mode)?;
-                let json = canonical_json(&plan)?;
+                let env = detect_winpe_environment();
+                let descriptor =
+                    build_os_migration_descriptor(&source, &target, &plan.source_os_drive, env)?;
+                let json = canonical_json(&(&plan, &descriptor))?;
                 store.issue(
                     "clone-migrate",
                     &plan.plan_id,
@@ -757,6 +795,12 @@ pub async fn plan_clone_migration(
     mode: CloneMode,
 ) -> Result<CloneMigrationPlan, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
+        if mode == CloneMode::DiskClone {
+            return Err(PortableOsError::SafetyViolation(
+                "DiskClone is blocked until a true sector/partition-aware clone engine (Gate 0.7) is implemented. Select OS Migration (file-level) instead."
+                    .to_string(),
+            ));
+        }
         let storage = WindowsReadOnlyStorageBackend;
         let source = storage.inspect_disk(&source_device_id)?;
         let target = storage.inspect_disk(&target_device_id)?;
@@ -784,6 +828,12 @@ pub async fn run_clone_migration(
     let store = approvals.inner().clone();
     cancel.reset();
     tauri::async_runtime::spawn_blocking(move || {
+        if mode == CloneMode::DiskClone {
+            return Err(PortableOsError::SafetyViolation(
+                "DiskClone is blocked until a true sector/partition-aware clone engine (Gate 0.7) is implemented. Select OS Migration (file-level) instead."
+                    .to_string(),
+            ));
+        }
         let started = Instant::now();
         let storage = WindowsReadOnlyStorageBackend;
         let source = storage.inspect_disk(&source_device_id)?;
@@ -832,7 +882,10 @@ pub async fn run_clone_migration(
                     "Backend approval token is required for real clone/migration".to_string(),
                 )
             })?;
-            let plan_json = canonical_json(&plan)?;
+            let env = detect_winpe_environment();
+            let descriptor =
+                build_os_migration_descriptor(&source, &target, &plan.source_os_drive, env)?;
+            let plan_json = canonical_json(&(&plan, &descriptor))?;
             let (approval, plan_digest) = store.consume(
                 aid,
                 "clone-migrate",
@@ -1757,14 +1810,9 @@ pub async fn prepare_multiboot_drive(
             emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
             PortableOsError::SafetyViolation(msg)
         })?;
-        let trusted_override = std::env::var("XIVIG_TRUSTED_VENTOY_SHA256")
-            .ok()
-            .or_else(|| {
-                ventoy_exe
-                    .parent()
-                    .and_then(|d| std::fs::read_to_string(d.join("ventoy-sha256.txt")).ok())
-            });
-        verify_ventoy_exe_pin(&ventoy_sha256, trusted_override.as_deref()).inspect_err(|e| {
+        // P0 Finding 3: Never trust an adjacent user-writable `ventoy-sha256.txt` sidecar;
+        // enforce the compiled-in official Ventoy release SHA-256 pin strictly.
+        verify_ventoy_exe_pin(&ventoy_sha256, None).inspect_err(|e| {
             let msg = e.to_string();
             emit_mb(0.0, msg.clone(), true, Some(msg));
         })?;
@@ -1809,6 +1857,14 @@ pub async fn prepare_multiboot_drive(
             None,
         );
 
+        let vtoy_job_id = format!("vtoy-{}", sample_timestamp_utc().replace(':', "-"));
+        persist_checkpoint_required(
+            &vtoy_job_id,
+            &v_req.plan_id(),
+            &disk.fingerprint,
+            DeploymentStage::IdentityRevalidated,
+            None,
+        )?;
         let report_json = run_elevated_worker_cancellable(
             Some(&app),
             "ventoy-install",

@@ -75,15 +75,16 @@ pub fn reject_reparse_ancestors(path: &Path) -> Result<(), PortableOsError> {
         if matches!(component, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
-        if !current.exists() {
-            break;
-        }
-        let meta = fs::symlink_metadata(&current).map_err(|e| {
-            PortableOsError::StorageReadError(format!(
-                "failed to inspect directory metadata `{}`: {e}",
-                current.display()
-            ))
-        })?;
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(PortableOsError::StorageReadError(format!(
+                    "failed to inspect directory metadata `{}`: {e}",
+                    current.display()
+                )));
+            }
+        };
         if meta.file_type().is_symlink() {
             return Err(PortableOsError::SafetyViolation(format!(
                 "Refused symlink/reparse point in path chain: `{}`",

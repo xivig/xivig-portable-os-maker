@@ -9,6 +9,39 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
+/// Typed operation-specific checkpoint stages (P1 Finding 9) so restore, Ventoy, partition,
+/// and migration jobs never overload OS deployment stage names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OperationCheckpointKind {
+    BackupScanning,
+    BackupArchiveWritten,
+    BackupVerified,
+    RestoreStaging,
+    RestoreCommitStarted,
+    RestoreCommitted,
+    VentoyStaged,
+    VentoyBootloaderWriting,
+    VentoyVerified,
+    PartitionLayoutChanged,
+    MigrationPartitioningCompleted,
+    MigrationFileCopyCompleted,
+    BootVerificationFailed,
+}
+
+impl OperationCheckpointKind {
+    pub fn disk_may_be_modified(self) -> bool {
+        !matches!(
+            self,
+            Self::BackupScanning
+                | Self::BackupArchiveWritten
+                | Self::BackupVerified
+                | Self::RestoreStaging
+                | Self::VentoyStaged
+        )
+    }
+}
+
 /// Last durable stage reached before a deployment finished or was interrupted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -312,5 +345,15 @@ mod tests {
         assert!(Revalidating.can_cancel_safely());
         assert!(!Executing.can_cancel_safely());
         assert!(!Verifying.can_cancel_safely());
+    }
+
+    #[test]
+    fn typed_operation_checkpoints_classify_modification_state() {
+        assert!(!OperationCheckpointKind::RestoreStaging.disk_may_be_modified());
+        assert!(OperationCheckpointKind::RestoreCommitStarted.disk_may_be_modified());
+        assert!(!OperationCheckpointKind::VentoyStaged.disk_may_be_modified());
+        assert!(OperationCheckpointKind::VentoyBootloaderWriting.disk_may_be_modified());
+        assert!(OperationCheckpointKind::PartitionLayoutChanged.disk_may_be_modified());
+        assert!(OperationCheckpointKind::BootVerificationFailed.disk_may_be_modified());
     }
 }

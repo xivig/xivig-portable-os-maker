@@ -41,8 +41,9 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{
-    build_clone_migration_plan, build_multi_clone_migration_plan,
-    execute_clone_migration_real_streaming, execute_multi_clone_migration_real_streaming,
+    build_clone_migration_plan, build_multi_clone_migration_plan, build_os_migration_descriptor,
+    detect_winpe_environment, execute_clone_migration_real_streaming,
+    execute_multi_clone_migration_real_streaming, CloneMode,
 };
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::{
@@ -535,15 +536,9 @@ fn run_request(
                         .to_string(),
                 ));
             }
-            let trusted_override =
-                std::env::var("XIVIG_TRUSTED_VENTOY_SHA256")
-                    .ok()
-                    .or_else(|| {
-                        ventoy_exe
-                            .parent()
-                            .and_then(|d| std::fs::read_to_string(d.join("ventoy-sha256.txt")).ok())
-                    });
-            verify_ventoy_exe_pin(&actual_sha, trusted_override.as_deref())?;
+            // P0 Finding 3: NEVER trust an adjacent user-writable `ventoy-sha256.txt` sidecar!
+            // Pin strictly to the compiled-in official Ventoy release SHA-256.
+            verify_ventoy_exe_pin(&actual_sha, None)?;
 
             let v_req = VentoyInstallRequest {
                 target_fingerprint: disk.fingerprint.clone(),
@@ -594,10 +589,49 @@ fn run_request(
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                let mut cmd = std::process::Command::new(&ventoy_exe);
-                if let Some(parent) = ventoy_exe.parent() {
-                    cmd.current_dir(parent);
+                // P0 Finding 3: Stage Ventoy2Disk.exe + sibling assets into an Admin/SYSTEM-only
+                // directory, re-hash the staged copy to defeat TOCTOU file replacement, and run
+                // THAT protected copy instead of the original user-accessible path!
+                let stage_dir =
+                    std::env::temp_dir().join(format!("xivig-ventoy-stage-{request_id}"));
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                portableos_security::ensure_admin_only_dir(&stage_dir)?;
+                let stage_exe = stage_dir.join("Ventoy2Disk.exe");
+                std::fs::copy(&ventoy_exe, &stage_exe).map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    PortableOsError::SafetyViolation(format!(
+                        "Failed staging Ventoy2Disk.exe into protected worker directory: {e}"
+                    ))
+                })?;
+                if let Some(src_dir) = ventoy_exe.parent() {
+                    for sub in ["ventoy", "altexe"] {
+                        let asset_dir = src_dir.join(sub);
+                        if asset_dir.is_dir() {
+                            let dst_sub = stage_dir.join(sub);
+                            let _ = std::fs::create_dir_all(&dst_sub);
+                            if let Ok(entries) = std::fs::read_dir(&asset_dir) {
+                                for entry in entries.flatten() {
+                                    let p = entry.path();
+                                    if p.is_file() {
+                                        if let Some(name) = p.file_name() {
+                                            let _ = std::fs::copy(&p, dst_sub.join(name));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
+                let staged_sha =
+                    portableos_core::sha256_file_hex(&stage_exe).inspect_err(|_| {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                    })?;
+                if let Err(e) = verify_ventoy_exe_pin(&staged_sha, None) {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(e);
+                }
+                let mut cmd = std::process::Command::new(&stage_exe);
+                cmd.current_dir(&stage_dir);
                 let out = cmd
                     .args(&args)
                     .stdin(std::process::Stdio::null())
@@ -606,10 +640,12 @@ fn run_request(
                     .creation_flags(0x0800_0000)
                     .output()
                     .map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
                         PortableOsError::StorageReadError(format!(
-                            "Failed executing Ventoy2Disk.exe inside worker: {e}"
+                            "Failed executing staged Ventoy2Disk.exe inside worker: {e}"
                         ))
                     })?;
+                let _ = std::fs::remove_dir_all(&stage_dir);
                 if !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr);
                     return Err(PortableOsError::StorageReadError(format!(
@@ -724,10 +760,19 @@ fn run_request(
             mode,
             typed_confirmation,
         } => {
+            if mode == CloneMode::DiskClone {
+                return Err(PortableOsError::SafetyViolation(
+                    "Worker rejected DiskClone: true sector/partition-aware Disk Clone (Gate 0.7) is not yet available. Use OsMigration (file-level) instead."
+                        .to_string(),
+                ));
+            }
             let source = storage.revalidate_identity(&source_fingerprint)?;
             let target = storage.revalidate_identity(&target_fingerprint)?;
             let plan = build_clone_migration_plan(&source, &target, mode)?;
-            let canonical = serde_json::to_string(&plan)
+            let env = detect_winpe_environment();
+            let descriptor =
+                build_os_migration_descriptor(&source, &target, &plan.source_os_drive, env)?;
+            let canonical = serde_json::to_string(&(&plan, &descriptor))
                 .map_err(|e| PortableOsError::ParseError(format!("canonical clone json: {e}")))?;
             let actual_digest = compute_canonical_plan_digest(
                 "clone-migrate",
@@ -740,14 +785,15 @@ fn run_request(
             validate_diskpart_script(&plan.diskpart_script, Some(target.fingerprint.disk_number))?;
 
             let details = format!(
-                "Xivig OS Studio Privileged Worker\n\nERASE ALL DATA on target:\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n• Operation: {:?}\n\nProceed with real clone/migration?",
+                "Xivig OS Studio Privileged Worker\n\nERASE ALL DATA on target:\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n• Operation: {:?} (consistency: {})\n\nProceed with real OS migration?",
                 target.fingerprint.disk_number,
                 target.fingerprint.model,
                 target.fingerprint.serial.as_deref().unwrap_or("N/A"),
                 target.fingerprint.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                mode
+                mode,
+                descriptor.environment.consistency_tier
             );
-            confirm_elevated_destructive_op("Confirm Real Clone / Migration", &details)?;
+            confirm_elevated_destructive_op("Confirm Real OS Migration", &details)?;
 
             let mut runner = RealWindowsCommandRunner::new(&plan.plan_id, &plan.diskpart_script)?;
             let report = execute_clone_migration_real_streaming(
@@ -769,6 +815,12 @@ fn run_request(
             max_concurrency,
             typed_confirmation,
         } => {
+            if mode == CloneMode::DiskClone {
+                return Err(PortableOsError::SafetyViolation(
+                    "Worker rejected multi-target DiskClone: true sector/partition-aware Disk Clone (Gate 0.7) is not yet available. Use OsMigration (file-level) instead."
+                        .to_string(),
+                ));
+            }
             let source = storage.revalidate_identity(&source_fingerprint)?;
             let mut targets = Vec::with_capacity(target_fingerprints.len());
             for fp in &target_fingerprints {

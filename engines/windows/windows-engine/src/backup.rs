@@ -116,6 +116,17 @@ pub struct BackupCreateReport {
     pub summary: String,
 }
 
+/// Explicit verification outcome for backup restore (never claims verified with zero hashes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestoreVerificationStatus {
+    Verified,
+    #[default]
+    NotRequested,
+    NotVerifiable,
+    Failed,
+}
+
 /// Result returned after restoring a `.zip` backup onto a target drive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +136,8 @@ pub struct BackupRestoreReport {
     pub dry_run: bool,
     pub restored_files: usize,
     pub verified_files: usize,
+    #[serde(default)]
+    pub verification_status: RestoreVerificationStatus,
     pub mismatched_files: Vec<String>,
     pub total_bytes: u64,
     pub summary: String,
@@ -1003,6 +1016,11 @@ where
             dry_run: true,
             restored_files: summary.file_count,
             verified_files: 0,
+            verification_status: if !verify {
+                RestoreVerificationStatus::NotRequested
+            } else {
+                RestoreVerificationStatus::NotVerifiable
+            },
             mismatched_files: Vec::new(),
             total_bytes: summary.total_bytes,
             summary: format!(
@@ -1062,75 +1080,146 @@ where
 
     let mut verified_files = 0usize;
     let mut mismatched_files = Vec::new();
-    if verify {
-        if let Some(ref m) = manifest {
-            let total = m.files.len().max(1);
-            let ver_started = std::time::Instant::now();
-            let mut ver_bytes = 0u64;
-            for (idx, (rel, entry)) in m.files.iter().enumerate() {
-                if entry.sha256.is_empty() {
-                    continue;
-                }
-                let full = stage_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                let (speed_mbps, eta_seconds) = calc_speed_eta(
-                    ver_bytes,
-                    summary.total_bytes,
-                    ver_started.elapsed().as_secs_f64(),
-                );
-                on_progress(BackupProgress {
-                    stage: "verify".to_string(),
-                    percent: 65.0 + ((idx + 1) as f32 / total as f32) * 25.0,
-                    bytes_done: ver_bytes,
-                    total_bytes: summary.total_bytes,
-                    speed_mbps,
-                    eta_seconds,
-                    message: format!(
-                        "Verifying staged ({}/{}) {rel}{}",
-                        idx + 1,
-                        m.files.len(),
-                        format_rate_suffix(speed_mbps, eta_seconds)
-                    ),
-                });
-                match compute_sha256_hex(&full) {
-                    Ok(actual) if actual.eq_ignore_ascii_case(&entry.sha256) => {
-                        verified_files += 1;
-                    }
-                    _ => {
-                        if mismatched_files.len() < MAX_REPORTED_MISMATCHES {
-                            mismatched_files.push(rel.clone());
-                        }
-                    }
-                }
-                ver_bytes += entry.size;
+    let verification_status = if verify {
+        let Some(ref m) = manifest else {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(PortableOsError::SafetyViolation(
+                "Restore verification requested, but archive has no Xivig SHA-256 manifest (NotVerifiable). Uncheck verification to restore a plain ZIP."
+                    .to_string(),
+            ));
+        };
+        let total = m.files.len().max(1);
+        let ver_started = std::time::Instant::now();
+        let mut ver_bytes = 0u64;
+        for (idx, (rel, entry)) in m.files.iter().enumerate() {
+            // P0 Finding 4: Reject empty or malformed SHA-256 hashes — NEVER silently skip!
+            let hash_ok =
+                entry.sha256.len() == 64 && entry.sha256.chars().all(|c| c.is_ascii_hexdigit());
+            if !hash_ok {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Restore verification requested, but manifest entry `{rel}` has a missing or invalid SHA-256 hash (NotVerifiable)."
+                )));
             }
+            let full = validate_contained_destination(&stage_dir, rel).inspect_err(|_| {
+                let _ = fs::remove_dir_all(&stage_dir);
+            })?;
+            let (speed_mbps, eta_seconds) = calc_speed_eta(
+                ver_bytes,
+                summary.total_bytes,
+                ver_started.elapsed().as_secs_f64(),
+            );
+            on_progress(BackupProgress {
+                stage: "verify".to_string(),
+                percent: 65.0 + ((idx + 1) as f32 / total as f32) * 25.0,
+                bytes_done: ver_bytes,
+                total_bytes: summary.total_bytes,
+                speed_mbps,
+                eta_seconds,
+                message: format!(
+                    "Verifying staged ({}/{}) {rel}{}",
+                    idx + 1,
+                    m.files.len(),
+                    format_rate_suffix(speed_mbps, eta_seconds)
+                ),
+            });
+            match compute_sha256_hex(&full) {
+                Ok(actual) if actual.eq_ignore_ascii_case(&entry.sha256) => {
+                    verified_files += 1;
+                }
+                _ => {
+                    if mismatched_files.len() < MAX_REPORTED_MISMATCHES {
+                        mismatched_files.push(rel.clone());
+                    }
+                }
+            }
+            ver_bytes += entry.size;
         }
-    }
+        if !mismatched_files.is_empty() || verified_files != m.files.len() {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Restore aborted before committing to `{}`: verified {}/{} file(s), {} mismatch(es) ({}).",
+                dst_root.display(),
+                verified_files,
+                m.files.len(),
+                mismatched_files.len(),
+                mismatched_files.join(", ")
+            )));
+        }
+        RestoreVerificationStatus::Verified
+    } else {
+        RestoreVerificationStatus::NotRequested
+    };
 
-    if !mismatched_files.is_empty() {
-        let _ = fs::remove_dir_all(&stage_dir);
-        return Err(PortableOsError::SafetyViolation(format!(
-            "Restore aborted before committing to `{}`: {} staged file(s) failed SHA-256 verification ({}).",
-            dst_root.display(),
-            mismatched_files.len(),
-            mismatched_files.join(", ")
-        )));
-    }
-
-    // Commit verified staged files into dst_root.
+    // P0 Finding 2: Transactional rollback-journaled commit!
+    // Never delete existing destination files before replacement succeeds: preserve them in
+    // `.xivig-restore-tx-<nanos>/backup`, record each move in a flushed `journal.json`, and
+    // roll back automatically if any commit step fails.
     on_progress(BackupProgress::basic(
         "commit",
         93.0,
         format!(
-            "Committing {} verified file(s) to `{}`…",
+            "Committing {} verified file(s) transactionally to `{}`…",
             summary.file_count,
             dst_root.display()
         ),
     ));
+    let tx_dir = dst_root.join(format!(
+        ".xivig-restore-tx-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let tx_backup_dir = tx_dir.join("backup");
+    let journal_path = tx_dir.join("journal.json");
+    let mut committed_entries: Vec<(String, bool)> = Vec::new();
     let commit_res = (|| -> Result<(), PortableOsError> {
+        fs::create_dir_all(&tx_backup_dir).map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed creating restore transaction dir `{}`: {e}",
+                tx_backup_dir.display()
+            ))
+        })?;
         let (_, staged_files) = collect_backup_tree(&stage_dir)?;
         for (rel, _) in staged_files {
             let src = validate_contained_destination(&stage_dir, &rel)?;
             let dst = validate_contained_destination(dst_root, &rel)?;
+            let had_existing = dst.exists();
+            if had_existing {
+                let bak = validate_contained_destination(&tx_backup_dir, &rel)?;
+                if let Some(parent) = bak.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        PortableOsError::StorageReadError(format!(
+                            "Failed creating tx backup folder `{}`: {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                fs::rename(&dst, &bak).map_err(|e| {
+                    PortableOsError::StorageReadError(format!(
+                        "Failed preserving existing `{rel}` before commit: {e}"
+                    ))
+                })?;
+            }
+            committed_entries.push((rel.clone(), had_existing));
+            if let Ok(jbytes) = serde_json::to_vec(&committed_entries) {
+                let mut jf = File::create(&journal_path).map_err(|e| {
+                    PortableOsError::StorageReadError(format!(
+                        "Failed updating restore journal `{}`: {e}",
+                        journal_path.display()
+                    ))
+                })?;
+                use std::io::Write as _;
+                jf.write_all(&jbytes)
+                    .and_then(|_| jf.sync_all())
+                    .map_err(|e| {
+                        PortableOsError::StorageReadError(format!(
+                            "Failed flushing restore journal `{}`: {e}",
+                            journal_path.display()
+                        ))
+                    })?;
+            }
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| {
                     PortableOsError::StorageReadError(format!(
@@ -1139,7 +1228,6 @@ where
                     ))
                 })?;
             }
-            let _ = fs::remove_file(&dst);
             fs::rename(&src, &dst).map_err(|e| {
                 PortableOsError::StorageReadError(format!(
                     "Failed committing `{rel}` to `{}`: {e}",
@@ -1149,8 +1237,40 @@ where
         }
         Ok(())
     })();
+    if let Err(commit_err) = commit_res {
+        // Attempt automatic rollback from tx_backup_dir in reverse order.
+        let mut rollback_errors = Vec::new();
+        for (rel, had_existing) in committed_entries.iter().rev() {
+            if let Ok(dst) = validate_contained_destination(dst_root, rel) {
+                if *had_existing {
+                    if let Ok(bak) = validate_contained_destination(&tx_backup_dir, rel) {
+                        if bak.exists() {
+                            let _ = fs::remove_file(&dst);
+                            if let Err(e) = fs::rename(&bak, &dst) {
+                                rollback_errors.push(format!("{rel}: {e}"));
+                            }
+                        }
+                    }
+                } else {
+                    let _ = fs::remove_file(&dst);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+        if rollback_errors.is_empty() {
+            let _ = fs::remove_dir_all(&tx_dir);
+            return Err(PortableOsError::StorageReadError(format!(
+                "Restore commit failed and was rolled back cleanly: {commit_err}"
+            )));
+        }
+        return Err(PortableOsError::StorageReadError(format!(
+            "Restore commit failed ({commit_err}). Partial rollback errors: {}. Preserved originals & journal kept in `{}`.",
+            rollback_errors.join("; "),
+            tx_dir.display()
+        )));
+    }
     let _ = fs::remove_dir_all(&stage_dir);
-    commit_res?;
+    let _ = fs::remove_dir_all(&tx_dir);
 
     on_progress(BackupProgress {
         stage: "complete".to_string(),
@@ -1172,20 +1292,21 @@ where
         dry_run: false,
         restored_files: summary.file_count,
         verified_files,
+        verification_status,
         mismatched_files: mismatched_files.clone(),
         total_bytes: summary.total_bytes,
-        summary: if mismatched_files.is_empty() {
+        summary: if verification_status == RestoreVerificationStatus::Verified {
             format!(
-                "Restored {} file(s) to `{}` ({} SHA-256 verified).",
+                "Restored {} file(s) to `{}` ({} SHA-256 verified, transactional commit).",
                 summary.file_count,
                 dst_root.display(),
                 verified_files
             )
         } else {
             format!(
-                "Restored {} file(s) with {} checksum mismatch(es) — check target cable/drive.",
+                "Restored {} file(s) to `{}` (unverified — no SHA-256 check requested).",
                 summary.file_count,
-                mismatched_files.len()
+                dst_root.display()
             )
         },
     })
@@ -1724,6 +1845,46 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&zip_dir);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn restore_rejects_empty_hashes_and_plain_zip_when_verify_requested() {
+        let dir = temp_dir("nv");
+        let dst = temp_dir("nv-dst");
+
+        let plain = dir.join("plain.zip");
+        write_test_stored_zip(&plain, &[("XIVIG/a.txt", b"hello")]);
+        assert!(restore_drive_backup_root(&plain, &dst, true, false, |_| {}).is_err());
+
+        let empty_zip = dir.join("empty-hash.zip");
+        let mut files = BTreeMap::new();
+        files.insert(
+            "XIVIG/a.txt".to_string(),
+            BackupFileEntry {
+                size: 5,
+                sha256: String::new(),
+            },
+        );
+        let manifest = BackupManifest {
+            format: BACKUP_FORMAT_V1.to_string(),
+            label: "XIVIG".to_string(),
+            fs: "EXFAT".to_string(),
+            has_ventoy: false,
+            has_xivig: true,
+            file_count: 1,
+            total_bytes: 5,
+            files,
+        };
+        let mb = serde_json::to_vec(&manifest).unwrap();
+        write_test_stored_zip(
+            &empty_zip,
+            &[(BACKUP_MANIFEST_NAME, &mb), ("XIVIG/a.txt", b"hello")],
+        );
+        assert!(restore_drive_backup_root(&empty_zip, &dst, true, false, |_| {}).is_err());
+        assert!(!dst.join("XIVIG/a.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dst);
     }
 }

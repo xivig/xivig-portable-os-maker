@@ -3,33 +3,49 @@
     Automated Safety Matrix Verification Runner for Xivig OS Studio (Gate 0.8).
 
 .DESCRIPTION
-    Executes the deterministic, non-destructive safety test matrix:
+    Executes the deterministic, non-destructive safety test matrix using `vswhere.exe`
+    for portable MSVC Build Tools discovery (no hardcoded VS version path):
     - Rust formatting check (`cargo fmt --all -- --check`)
     - Unit tests across core safety, security, recovery, verification, database & Windows engine crates
     - Clippy strict warnings check (`-D warnings`) across engine, worker & desktop crates
     - Feature-profile compilation checks (`--no-default-features`, default, `experimental-destructive-tools`)
     - Frontend typecheck, Vitest unit tests, and Vite production build
 
-    Physical disk & disposable Windows VHDX tests MUST be executed manually on a dedicated
-    test station following docs/HARDWARE_TEST_MATRIX.md. Never run destructive tests in CI.
+    Pass `-AllowOnline` on a fresh CI runner where Cargo dependencies are not pre-cached.
+    Physical disk & disposable Windows VHDX tests remain manual per docs/HARDWARE_TEST_MATRIX.md.
 #>
+param(
+    [switch]$AllowOnline
+)
 
 $ErrorActionPreference = "Stop"
 
 Write-Host "=== Xivig OS Studio Safety Matrix (Automated Non-Destructive) ===" -ForegroundColor Cyan
 
-$vsDev = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat"
-if (Test-Path $vsDev) {
+$offlineFlag = if ($AllowOnline) { "" } else { "--offline " }
+
+$vsDev = $null
+$vsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $vsWhere) {
+    $installPath = & $vsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+    if ($installPath) {
+        $candidate = Join-Path $installPath "Common7\Tools\VsDevCmd.bat"
+        if (Test-Path $candidate) { $vsDev = $candidate }
+    }
+}
+if ($vsDev) {
+    Write-Host "Using MSVC environment: $vsDev" -ForegroundColor DarkGray
     $cmdPrefix = "call `"$vsDev`" -arch=amd64 -host_arch=amd64 >nul && "
 } else {
+    Write-Host "vswhere did not find VsDevCmd.bat; assuming linker is already on PATH." -ForegroundColor Yellow
     $cmdPrefix = ""
 }
 
 $rustCmd = "${cmdPrefix}cargo fmt --all -- --check && " +
-    "cargo test --offline -p portableos-core -p portableos-models -p portableos-security -p portableos-recovery -p portableos-verification -p portableos-database -p windows-engine -p xivig-os-worker && " +
-    "cargo clippy --offline -p portableos-core -p portableos-models -p portableos-security -p portableos-recovery -p windows-engine -p xivig-os-worker -p xivig-os-studio-desktop --all-targets -- -D warnings && " +
-    "cargo check --offline -p xivig-os-worker -p xivig-os-studio-desktop --no-default-features && " +
-    "cargo check --offline -p xivig-os-worker -p xivig-os-studio-desktop --features experimental-destructive-tools"
+    "cargo test ${offlineFlag}-p portableos-core -p portableos-models -p portableos-security -p portableos-recovery -p portableos-verification -p portableos-database -p windows-engine -p xivig-os-worker && " +
+    "cargo clippy ${offlineFlag}-p portableos-core -p portableos-models -p portableos-security -p portableos-recovery -p windows-engine -p xivig-os-worker -p xivig-os-studio-desktop --all-targets -- -D warnings && " +
+    "cargo check ${offlineFlag}-p xivig-os-worker -p xivig-os-studio-desktop --no-default-features && " +
+    "cargo check ${offlineFlag}-p xivig-os-worker -p xivig-os-studio-desktop --features experimental-destructive-tools"
 
 cmd /c $rustCmd
 if ($LASTEXITCODE -ne 0) {

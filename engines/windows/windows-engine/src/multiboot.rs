@@ -166,8 +166,11 @@ pub fn detect_ventoy_exe_in(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()
 }
 
-/// Verifies `actual_sha256` matches either the pinned official Ventoy hash or an explicit
-/// operator-configured trusted SHA-256 override (`XIVIG_TRUSTED_VENTOY_SHA256` / sidecar file).
+/// Verifies `actual_sha256` against the compiled-in pinned official Ventoy release hash.
+///
+/// P0 Finding 3: Adjacent user-writable sidecar hash files (`ventoy-sha256.txt`) are no longer
+/// automatically trusted. An explicit `trusted_override` is honored ONLY when supplied by
+/// an administered/authenticated release configuration.
 pub fn verify_ventoy_exe_pin(
     actual_sha256: &str,
     trusted_override: Option<&str>,
@@ -180,11 +183,11 @@ pub fn verify_ventoy_exe_pin(
     }
     let expected = trusted_override
         .map(|s| s.trim_start_matches('\u{feff}').trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
         .unwrap_or_else(|| PINNED_VENTOY_EXE_SHA256.to_string());
     if !portableos_core::constant_time_eq(&actual, &expected) {
         return Err(PortableOsError::SafetyViolation(format!(
-            "Refusing to run untrusted/modified `Ventoy2Disk.exe` (SHA-256 mismatch: got `{actual}`, expected `{expected}`). Download official Ventoy or update `ventoy-sha256.txt`."
+            "Refusing to run untrusted/modified `Ventoy2Disk.exe` (SHA-256 mismatch: got `{actual}`, expected `{expected}`). Download official Ventoy 1.1.19."
         )));
     }
     Ok(())
