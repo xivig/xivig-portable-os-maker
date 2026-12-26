@@ -1693,17 +1693,43 @@ pub async fn prepare_multiboot_drive(
     })?;
 
     tauri::async_runtime::spawn_blocking(move || {
+        let emit_mb = |percent: f32, message: String, done: bool, error: Option<String>| {
+            let _ = app.emit(
+                MULTIBOOT_PROGRESS_EVENT,
+                MultibootProgressEvent {
+                    file_name: "Ventoy2Disk.exe".to_string(),
+                    file_index: 1,
+                    total_files: 1,
+                    percent,
+                    message,
+                    done,
+                    error,
+                },
+            );
+        };
+
         let storage = WindowsReadOnlyStorageBackend;
+        emit_mb(5.0, "Revalidating target disk identity…".to_string(), false, None);
         let disk = storage.inspect_disk(&device_id)?;
         if !disk.is_selectable_target() {
-            return Err(PortableOsError::SafetyViolation(
-                "Host system, boot, or read-only disk is hard-blocked from multiboot preparation."
-                    .to_string(),
-            ));
+            let msg = "Host system, boot, or read-only disk is hard-blocked from multiboot preparation.".to_string();
+            emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
+            return Err(PortableOsError::SafetyViolation(msg));
         }
         let _ = validate_non_system_drive_root(&drive_root)?;
         let disk_num = disk.fingerprint.disk_number;
         let args = build_ventoy_cli_args(disk_num, &fs_name, support_secure_boot, update_only)?;
+
+        emit_mb(
+            20.0,
+            format!(
+                "Launching elevated Ventoy2Disk.exe on Disk {disk_num} ({}, Secure Boot {})…",
+                if update_only { "Update /U" } else { "Install /I" },
+                if support_secure_boot { "ON" } else { "OFF /NOSB" }
+            ),
+            false,
+            None,
+        );
 
         #[cfg(windows)]
         {
@@ -1738,17 +1764,19 @@ pub async fn prepare_multiboot_drive(
                 .creation_flags(0x0800_0000)
                 .output()
                 .map_err(|e| {
-                    PortableOsError::StorageReadError(format!(
-                        "Failed to launch elevated Ventoy2Disk.exe: {e}"
-                    ))
+                    let msg = format!("Failed to launch elevated Ventoy2Disk.exe: {e}");
+                    emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
+                    PortableOsError::StorageReadError(msg)
                 })?;
             if !out.status.success() {
                 let err = String::from_utf8_lossy(&out.stderr);
-                return Err(PortableOsError::StorageReadError(format!(
+                let msg = format!(
                     "Ventoy2Disk.exe failed or UAC was declined (exit {}): {}",
                     out.status.code().unwrap_or(-1),
                     err.trim()
-                )));
+                );
+                emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
+                return Err(PortableOsError::StorageReadError(msg));
             }
         }
         #[cfg(not(windows))]
@@ -1759,13 +1787,21 @@ pub async fn prepare_multiboot_drive(
         }
 
         // Wait briefly for Windows VDS to surface the new 32 MB VTOYEFI partition, then VERIFY!
+        emit_mb(
+            70.0,
+            format!("Verifying 32 MB `VTOYEFI` boot partition on Disk {disk_num}…"),
+            false,
+            None,
+        );
         std::thread::sleep(std::time::Duration::from_millis(1800));
         let post_disk = storage.inspect_disk(&device_id)?;
         if !has_vtoy_efi_partition(&post_disk) {
-            return Err(PortableOsError::SafetyViolation(format!(
+            let msg = format!(
                 "Ventoy2Disk.exe exited cleanly, but Disk {disk_num} still has no 32 MB `VTOYEFI` boot partition ({} partition(s) detected). Check Antivirus/UAC and retry.",
                 post_disk.partitions.len()
-            )));
+            );
+            emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
+            return Err(PortableOsError::SafetyViolation(msg));
         }
 
         let final_root = post_disk
@@ -1779,12 +1815,19 @@ pub async fn prepare_multiboot_drive(
             })
             .unwrap_or_else(|| PathBuf::from(&drive_root));
 
+        emit_mb(
+            88.0,
+            format!("Initializing XIVIG folders & ventoy.json on {}…", final_root.display()),
+            false,
+            None,
+        );
         let drive_status = init_multiboot_layout_root(&final_root)?;
         let summary = format!(
             "Installed & verified Ventoy bootloader (`VTOYEFI`) on Disk {disk_num} ({}) — Secure Boot {}, XIVIG layout ready.",
             final_root.display(),
             if support_secure_boot { "ON" } else { "OFF (/NOSB)" }
         );
+        emit_mb(100.0, summary.clone(), true, None);
         multiboot_audit_record(
             &format!("vtoy-{}", sample_timestamp_utc().replace(':', "-")),
             &final_root.to_string_lossy(),

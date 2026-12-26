@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Swal from "sweetalert2";
+import { ActivityProgressBar } from "../../components/ActivityProgressBar";
 import {
   showDeploySuccessAlert,
   showErrorAlert,
@@ -680,16 +681,6 @@ export function BackupRestoreView() {
     });
   }, [jobHistory]);
 
-  const handleCopyLog = async () => {
-    const text = [...activityLog, ...recentAuditLines].join("\n") || activityText;
-    try {
-      await navigator.clipboard.writeText(text);
-      setActivityText("Copied activity & audit log to clipboard.");
-    } catch {
-      setActivityText("Clipboard unavailable in this environment.");
-    }
-  };
-
   const scrollTo = (ref: { current: HTMLDivElement | null }) => {
     ref.current?.scrollIntoView({ behavior: "smooth", block: "center" });
   };
@@ -1089,56 +1080,14 @@ export function BackupRestoreView() {
         </div>
       </div>
 
-      {/* Sticky Activity & Progress Footer */}
-      <div className="xv-dt-footer">
-        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
-          <div className="d-flex align-items-center gap-2 min-w-0 flex-grow-1">
-            <span className="fw-bold small xv-text-primary text-nowrap">
-              ∿ Activity &amp; Progress
-            </span>
-            <span
-              className={`xv-dt-pill ${
-                activityState === "RUNNING"
-                  ? "xv-dt-pill--info"
-                  : activityState === "DONE"
-                    ? "xv-dt-pill--safe"
-                    : activityState === "ERROR"
-                      ? "xv-dt-pill--danger"
-                      : "xv-dt-pill--idle"
-              }`}
-            >
-              {activityState}
-            </span>
-            <span className="small xv-text-secondary text-truncate">{activityText}</span>
-          </div>
-          <div className="d-flex align-items-center gap-2">
-            <button type="button" className="xv-dt-btn-outline py-1 px-3" onClick={handleCopyLog}>
-              Copy log
-            </button>
-            <button
-              type="button"
-              className="xv-dt-btn-outline py-1 px-3"
-              onClick={() => setActiveSection("recovery")}
-            >
-              Diagnostics...
-            </button>
-          </div>
-        </div>
-        {(activityState === "RUNNING" || activityPercent > 0) && (
-          <div className="progress mt-2" style={{ height: 6 }}>
-            <div
-              className={`progress-bar ${
-                activityState === "ERROR"
-                  ? "bg-danger"
-                  : activityState === "DONE"
-                    ? "bg-success"
-                    : "progress-bar-striped progress-bar-animated"
-              }`}
-              style={{ width: `${Math.max(2, Math.min(100, activityPercent))}%` }}
-            />
-          </div>
-        )}
-      </div>
+      {/* Shared Real-Time Sticky Activity & Progress Bar */}
+      <ActivityProgressBar
+        state={activityState}
+        text={activityText}
+        percent={activityPercent}
+        logLines={[...activityLog, ...recentAuditLines]}
+        onDiagnostics={() => setActiveSection("recovery")}
+      />
     </div>
   );
 }

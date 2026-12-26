@@ -1,6 +1,10 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useState } from "react";
 import Swal from "sweetalert2";
+import {
+  ActivityProgressBar,
+  type ActivityBarState,
+} from "../../components/ActivityProgressBar";
 import distroCatalogJson from "../../data/distros.json";
 import {
   showDeploySuccessAlert,
@@ -85,6 +89,7 @@ function normalizeRoot(raw: string): string {
 export function MultibootView() {
   const disks = useAppStore((s) => s.disks);
   const refreshAuditData = useAppStore((s) => s.refreshAuditData);
+  const setActiveSection = useAppStore((s) => s.setActiveSection);
 
   const mountedDrives = useMemo<MountedDriveOption[]>(() => {
     const out: MountedDriveOption[] = [];
@@ -126,6 +131,15 @@ export function MultibootView() {
   const [status, setStatus] = useState<MultibootDriveStatus | null>(null);
   const [ventoyStatus, setVentoyStatus] = useState<VentoyBootloaderStatus | null>(null);
   const refreshDisks = useAppStore((s) => s.refreshDisks);
+  const [activityState, setActivityState] = useState<ActivityBarState>("IDLE");
+  const [activityText, setActivityText] = useState("Idle");
+  const [activityPercent, setActivityPercent] = useState(0);
+  const [activityLog, setActivityLog] = useState<string[]>([]);
+
+  const pushLog = (line: string) => {
+    const ts = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    setActivityLog((prev) => [`${ts}  ${line}`, ...prev].slice(0, 60));
+  };
 
   // Distribution browser state (matches screenshot)
   const [searchQuery, setSearchQuery] = useState("");
@@ -151,7 +165,20 @@ export function MultibootView() {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
     void listen<MultibootProgressEvent>("multiboot-progress", (ev) => {
-      setProgress(ev.payload);
+      const p = ev.payload;
+      setProgress(p);
+      setActivityPercent(Math.max(0, Math.min(100, p.percent)));
+      setActivityText(p.message);
+      if (p.error) {
+        setActivityState("ERROR");
+        pushLog(`[ERROR] ${p.message}`);
+      } else if (p.done) {
+        setActivityState("DONE");
+        pushLog(`[DONE] ${p.message}`);
+      } else {
+        setActivityState("RUNNING");
+        pushLog(`[${p.percent.toFixed(0)}%] ${p.message}`);
+      }
     }).then((fn) => {
       unlisten = fn;
     });
@@ -226,9 +253,17 @@ export function MultibootView() {
     if (!selectedRoot) return;
     setBusy(true);
     setErrorMsg(null);
+    setActivityState("RUNNING");
+    setActivityPercent(15);
+    setActivityText(`Initializing XIVIG layout on ${selectedRoot}…`);
+    pushLog(`[START] init_xivig_layout ${selectedRoot}`);
     try {
       const res = await initMultibootLayout(selectedRoot);
       setStatus(res);
+      setActivityState("DONE");
+      setActivityPercent(100);
+      setActivityText(`XIVIG layout ready on ${res.driveRoot}.`);
+      pushLog(`[DONE] XIVIG layout ready on ${res.driveRoot}`);
       void refreshAuditData();
       await showDeploySuccessAlert(
         "XIVIG Multiboot Layout Ready",
@@ -237,6 +272,9 @@ export function MultibootView() {
     } catch (err) {
       const msg = formatIpcError(err);
       setErrorMsg(msg);
+      setActivityState("ERROR");
+      setActivityText(msg);
+      pushLog(`[ERROR] init_xivig_layout: ${msg}`);
       await showErrorAlert("Layout Initialization Failed", msg);
     } finally {
       setBusy(false);
@@ -543,6 +581,10 @@ export function MultibootView() {
     };
     setBusy(true);
     setErrorMsg(null);
+    setActivityState("RUNNING");
+    setActivityPercent(4);
+    setActivityText(`Starting Ventoy bootloader ${alreadyHasBootloader ? "update" : "install"} on Disk ${drive.diskNumber}…`);
+    pushLog(`[QUEUED] prepare_multiboot Disk ${drive.diskNumber} (${drive.root}) mode=${alreadyHasBootloader ? "update" : "install"} secureBoot=${supportSecureBoot}`);
     try {
       const report = await prepareMultibootDrive({
         deviceId: drive.deviceId,
@@ -553,12 +595,19 @@ export function MultibootView() {
       });
       setStatus(report.driveStatus);
       setVentoyStatus(await checkVentoyStatus(drive.deviceId).catch(() => null));
+      setActivityState("DONE");
+      setActivityPercent(100);
+      setActivityText(report.summary);
+      pushLog(`[VERIFIED] ${report.summary}`);
       void refreshDisks();
       void refreshAuditData();
       await showDeploySuccessAlert("Bootloader Installed & Verified", report.summary);
     } catch (err) {
       const msg = formatIpcError(err);
       setErrorMsg(msg);
+      setActivityState("ERROR");
+      setActivityText(msg);
+      pushLog(`[FAILED] prepare_multiboot: ${msg}`);
       await showErrorAlert("Bootloader Installation Failed", msg);
     } finally {
       setBusy(false);
@@ -1226,6 +1275,15 @@ export function MultibootView() {
           </div>
         )}
       </div>
+
+      {/* Shared Real-Time Sticky Activity & Progress Bar */}
+      <ActivityProgressBar
+        state={activityState}
+        text={activityText}
+        percent={activityPercent}
+        logLines={activityLog}
+        onDiagnostics={() => setActiveSection("recovery")}
+      />
     </div>
   );
 }
