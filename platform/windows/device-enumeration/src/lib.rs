@@ -49,7 +49,7 @@ foreach ($p in $allParts) {
   $key = [uint32]$p.DiskNumber
   if (-not $partsByDisk.ContainsKey($key)) { $partsByDisk[$key] = New-Object System.Collections.ArrayList }
   $dl = if ($p.DriveLetter) { "$($p.DriveLetter):" } else { $null }
-  $v = if ($dl -and $volsByDrive.ContainsKey($dl)) { $volsByDrive[$dl] } else { $null }
+  $v = if ($dl -and $volsByDrive.ContainsKey($dl)) { $volsByDrive[$dl] } elseif (-not $dl) { $p | Get-Volume -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }
   [void]$partsByDisk[$key].Add([ordered]@{
     index = [uint32]$p.PartitionNumber
     offsetBytes = [uint64]$p.Offset

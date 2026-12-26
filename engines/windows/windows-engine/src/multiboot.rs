@@ -79,7 +79,7 @@ pub struct PrepareMultibootReport {
 }
 
 /// Returns `true` when `disk` contains a real Ventoy `VTOYEFI` boot partition
-/// (either explicitly labeled `VTOYEFI`, or a 2nd+ partition sized ~20–128 MiB with FAT/EFI role).
+/// (either explicitly labeled `VTOYEFI`, or a 2nd+ letterless non-MSR partition sized ~20–128 MiB).
 pub fn has_vtoy_efi_partition(disk: &portableos_models::DiskInfo) -> bool {
     if disk.partitions.len() < 2 {
         return false;
@@ -92,11 +92,17 @@ pub fn has_vtoy_efi_partition(disk: &portableos_models::DiskInfo) -> bool {
             return true;
         }
         let is_small_boot = p.size_bytes >= MIN_MIB && p.size_bytes <= MAX_MIB;
+        let is_unassigned_boot_part = p.index.unwrap_or(0) >= 2
+            && p.drive_letter.is_none()
+            && p.role != portableos_models::PartitionRole::Msr;
         let is_fat_or_efi = matches!(
             p.filesystem,
-            portableos_models::FilesystemType::Fat32 | portableos_models::FilesystemType::Unknown
+            portableos_models::FilesystemType::Fat32
+                | portableos_models::FilesystemType::Unknown
+                | portableos_models::FilesystemType::Raw
+                | portableos_models::FilesystemType::Unallocated
         ) || p.role == portableos_models::PartitionRole::Efi;
-        is_small_boot && is_fat_or_efi
+        is_small_boot && is_unassigned_boot_part && is_fat_or_efi
     })
 }
 
@@ -883,5 +889,26 @@ mod tests {
             is_system: false,
         });
         assert!(has_vtoy_efi_partition(&disk));
+
+        // Also match Windows DiskInfo where VTOYEFI has no drive letter (label empty, fs=Unallocated).
+        let mut letterless =
+            portableos_storage::SimulatedStorageBackend::default_fixtures()[3].clone();
+        letterless
+            .partitions
+            .push(portableos_models::PartitionInfo {
+                id: "vtoyefi-raw".to_string(),
+                index: Some(2),
+                label: String::new(),
+                filesystem: portableos_models::FilesystemType::Unallocated,
+                role: portableos_models::PartitionRole::Data,
+                offset_bytes: 0,
+                size_bytes: 32 * 1024 * 1024,
+                used_bytes: 0,
+                drive_letter: None,
+                partition_guid: None,
+                is_boot: false,
+                is_system: false,
+            });
+        assert!(has_vtoy_efi_partition(&letterless));
     }
 }
