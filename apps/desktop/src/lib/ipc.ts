@@ -17,6 +17,7 @@ import type {
   MultibootCategoryInfo,
   MultibootDriveStatus,
   PrepareMultibootReport,
+  RestoreConflictReport,
   VentoyBootloaderStatus,
   CompatibilityCheck,
   DeploymentPlan,
@@ -1159,6 +1160,16 @@ export async function inspectBackupZip(
   zipPath: string
 ): Promise<BackupArchiveSummary> {
   return invoke<BackupArchiveSummary>("inspect_backup_zip", { zipPath });
+}
+
+export async function previewBackupRestoreConflicts(
+  zipPath: string,
+  dstDriveRoot: string
+): Promise<RestoreConflictReport> {
+  return invoke<RestoreConflictReport>("preview_backup_restore_conflicts", {
+    zipPath,
+    dstDriveRoot,
+  });
 }
 
 export async function createDriveBackup(params: {

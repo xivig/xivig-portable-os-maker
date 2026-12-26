@@ -77,3 +77,39 @@ pub struct DeploymentPlan {
     pub requires_external_caveat_ack: bool,
     pub dry_run_only: bool,
 }
+
+/// High-level operation category bound into approvals, recovery records, and audit logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OperationType {
+    WindowsDeploy,
+    LinuxDeploy,
+    OsMigration,
+    DiskClone,
+    PartitionOp,
+    VentoyInstall,
+    BackupCreate,
+    BackupRestore,
+}
+
+/// Explicit risk tier for storage operations (Workstreams A & D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OperationRisk {
+    ReadOnly,
+    ConfigurationChange,
+    StructuralModification,
+    DataDestructive,
+}
+
+/// Common operation identity context passed through approval, worker, verification, and recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationContext {
+    pub operation_id: String,
+    pub operation_type: OperationType,
+    pub source: Option<DiskFingerprint>,
+    pub target: DiskFingerprint,
+    pub plan_digest: String,
+    pub approval_id: String,
+}

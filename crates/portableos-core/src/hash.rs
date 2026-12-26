@@ -11,23 +11,39 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// Returns raw 32-byte SHA-256 digest of `input`.
-pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut data = input.to_vec();
-    data.push(0x80);
-    while (data.len() % 64) != 56 {
-        data.push(0);
+/// Streaming pure-Rust FIPS 180-4 SHA-256 hasher (zero `unsafe`, zero external crates).
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
     }
-    data.extend_from_slice(&bit_len.to_be_bytes());
+}
 
-    let mut w = [0u32; 64];
-    for chunk in data.as_chunks::<64>().0 {
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
+        let mut w = [0u32; 64];
         for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(*word);
         }
@@ -40,7 +56,7 @@ pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {
                 .wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -73,12 +89,94 @@ pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        let bytes = word.to_be_bytes();
-        out[i * 4..i * 4 + 4].copy_from_slice(&bytes);
+    pub fn update(&mut self, mut input: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(input.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = need.min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.h, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let (chunks, rem) = input.as_chunks::<64>();
+        for chunk in chunks {
+            Self::compress(&mut self.h, chunk);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    out
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            Self::compress(&mut self.h, &self.buf);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.h, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Returns raw 32-byte SHA-256 digest of `input`.
+pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(input);
+    hasher.finalize()
+}
+
+/// Streams `reader` through SHA-256 using a fixed 1 MiB buffer (constant memory for multi-GB files).
+pub fn sha256_reader<R: Read>(mut reader: R) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// Computes lowercase 64-character hex SHA-256 of `path` using constant-memory streaming I/O.
+pub fn sha256_file_hex(path: &Path) -> Result<String, crate::PortableOsError> {
+    let file = File::open(path).map_err(|e| {
+        crate::PortableOsError::StorageReadError(format!(
+            "Failed to open `{}` for SHA-256 hashing: {e}",
+            path.display()
+        ))
+    })?;
+    let digest = sha256_reader(file).map_err(|e| {
+        crate::PortableOsError::StorageReadError(format!(
+            "Failed streaming `{}` for SHA-256 hashing: {e}",
+            path.display()
+        ))
+    })?;
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
 }
 
 /// Returns lowercase 64-character hex SHA-256 digest of `input`.
@@ -192,5 +290,28 @@ mod tests {
         let b = csprng_hex::<32>().expect("csprng succeeds");
         assert_eq!(a.len(), 64);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn streaming_sha256_matches_one_shot_across_chunk_boundaries() {
+        let payload = b"Xivig OS Studio streaming SHA-256 test payload! ".repeat(2000);
+        let one_shot = sha256_hex(&payload);
+        let mut s = Sha256::new();
+        for chunk in payload.chunks(37) {
+            s.update(chunk);
+        }
+        let d = s.finalize();
+        let mut streamed = String::with_capacity(64);
+        for b in d {
+            streamed.push_str(&format!("{b:02x}"));
+        }
+        assert_eq!(streamed, one_shot);
+
+        let reader_d = sha256_reader(std::io::Cursor::new(&payload)).expect("reader hash");
+        let mut reader_hex = String::with_capacity(64);
+        for b in reader_d {
+            reader_hex.push_str(&format!("{b:02x}"));
+        }
+        assert_eq!(reader_hex, one_shot);
     }
 }

@@ -14,7 +14,8 @@ use portableos_models::{DeploymentPlan, DiskInfo};
 use portableos_storage::StorageProvider;
 pub use secure_fs::{
     apply_admin_only_windows_acl, apply_restrictive_windows_acl, ensure_admin_only_dir,
-    ensure_restricted_dir, reject_reparse_ancestors, write_exclusive_file,
+    ensure_restricted_dir, is_reparse_or_symlink, reject_reparse_ancestors,
+    validate_contained_destination, write_exclusive_file,
 };
 use serde::{Deserialize, Serialize};
 pub use worker_auth::{

@@ -10,6 +10,7 @@ pub use image::{
 };
 pub use plan::{
     DeploymentPlan, DeploymentProfile, ExecutionStep, ExecutionStepKind, InstallMethod,
+    OperationContext, OperationRisk, OperationType,
 };
 use serde::{Deserialize, Serialize};
 pub use storage::{

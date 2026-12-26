@@ -19,6 +19,7 @@ import {
   pickBackupSaveZip,
   pickRestoreImageOrZip,
   planPartitionAction,
+  previewBackupRestoreConflicts,
   restoreDriveBackup,
   scanMultibootDrive,
 } from "../../lib/ipc";
@@ -352,6 +353,26 @@ export function BackupRestoreView() {
       setLastArchive(summary);
 
       if (!dryRun) {
+        setActivityText("Checking destination for existing file conflicts…");
+        const conflicts = await previewBackupRestoreConflicts(filePath, drive.root);
+        const escapeHtml = (s: string) =>
+          s
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+        const conflictHtml =
+          conflicts.conflictingCount > 0
+            ? `<div class="mt-2 p-2 rounded text-start small" style="background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);max-height:140px;overflow:auto;">
+                 <div class="fw-semibold text-danger mb-1">
+                   ${conflicts.conflictingCount} existing file(s) will be overwritten:
+                 </div>
+                 <ul class="mb-0 ps-3" style="font-family:monospace;font-size:0.75rem;">
+                   ${conflicts.conflictingPaths.map((p) => `<li>${escapeHtml(p)}</li>`).join("")}
+                   ${conflicts.truncated ? `<li>…and ${conflicts.conflictingCount - conflicts.conflictingPaths.length} more</li>` : ""}
+                 </ul>
+               </div>`
+            : `<div class="mt-2 small text-success">No existing file conflicts detected on destination.</div>`;
         playWarningSound();
         const confirm = await Swal.fire({
           icon: "warning",
@@ -360,8 +381,8 @@ export function BackupRestoreView() {
           html: `
             <div class="xv-swal-subtitle">
               Restores <strong>${summary.fileCount}</strong> file(s) (${formatBytesGiB(summary.totalBytes)})
-              from <code>${summary.format}</code> onto <code>${drive.root}</code>.
-              Matching files will be overwritten.
+              from <code>${escapeHtml(summary.format)}</code> onto <code>${escapeHtml(drive.root)}</code>.
+              ${conflictHtml}
             </div>
           `,
           showCancelButton: true,

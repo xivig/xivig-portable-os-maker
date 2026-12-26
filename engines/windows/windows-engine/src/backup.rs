@@ -11,8 +11,9 @@
 //! - Optional post-backup & post-restore SHA-256 verification against the manifest.
 
 use crate::multiboot::safe_rel_path;
-use portableos_core::sha256_bytes;
+use portableos_core::sha256_file_hex;
 use portableos_errors::PortableOsError;
+use portableos_security::{is_reparse_or_symlink, validate_contained_destination};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -66,6 +67,38 @@ pub struct BackupArchiveSummary {
     pub manifest_entries: usize,
 }
 
+/// Maximum number of mismatched or conflicting paths retained in memory/reports.
+pub const MAX_REPORTED_MISMATCHES: usize = 50;
+
+/// Structured verification outcome so backups never report a misleading boolean status.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum BackupVerification {
+    #[default]
+    NotRequested,
+    Pending,
+    Verified {
+        files_checked: u64,
+        bytes_checked: u64,
+    },
+    Failed {
+        mismatched_paths: Vec<String>,
+        total_mismatches: usize,
+    },
+}
+
+/// Summary of destination files that would be overwritten by restoring an archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreConflictReport {
+    pub archive_path: String,
+    pub target_root: String,
+    pub total_archive_files: usize,
+    pub conflicting_count: usize,
+    pub conflicting_paths: Vec<String>,
+    pub truncated: bool,
+}
+
 /// Result returned after creating a fast file backup `.zip`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +109,8 @@ pub struct BackupCreateReport {
     pub total_bytes: u64,
     pub archive_size_bytes: u64,
     pub verified: bool,
+    #[serde(default)]
+    pub verification: BackupVerification,
     pub has_ventoy: bool,
     pub has_xivig: bool,
     pub summary: String,
@@ -167,76 +202,7 @@ fn bsdtar_exe() -> PathBuf {
 }
 
 fn compute_sha256_hex(path: &Path) -> Result<String, PortableOsError> {
-    let mut f = File::open(path).map_err(|e| {
-        PortableOsError::StorageReadError(format!(
-            "Failed to open `{}` for hashing: {e}",
-            path.display()
-        ))
-    })?;
-    let mut data = Vec::new();
-    // Stream in bounded chunks when hashing small/medium files via buffered read;
-    // avoid allocating gigabytes in RAM by calling portableos-core's sha256 on a file helper
-    // or PowerShell Get-FileHash for files > 64 MiB.
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len <= 64 * 1024 * 1024 {
-        f.read_to_end(&mut data).map_err(|e| {
-            PortableOsError::StorageReadError(format!("Failed reading `{}`: {e}", path.display()))
-        })?;
-        let digest = sha256_bytes(&data);
-        let mut out = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{b:02x}");
-        }
-        return Ok(out);
-    }
-
-    #[cfg(windows)]
-    {
-        let escaped = path.to_string_lossy().replace('\'', "''");
-        let ps = PathBuf::from(
-            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
-        )
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-        let mut cmd = Command::new(ps);
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!("(Get-FileHash -LiteralPath '{escaped}' -Algorithm SHA256).Hash.ToLower()"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-        let out = cmd.output().map_err(|e| {
-            PortableOsError::StorageReadError(format!("Failed running Get-FileHash: {e}"))
-        })?;
-        let hex = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Ok(hex);
-        }
-        Err(PortableOsError::StorageReadError(format!(
-            "Could not compute SHA-256 for large file `{}`",
-            path.display()
-        )))
-    }
-    #[cfg(not(windows))]
-    {
-        f.read_to_end(&mut data).map_err(|e| {
-            PortableOsError::StorageReadError(format!("Failed reading `{}`: {e}", path.display()))
-        })?;
-        let digest = sha256_bytes(&data);
-        let mut out = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{b:02x}");
-        }
-        Ok(out)
-    }
+    sha256_file_hex(path)
 }
 
 fn should_skip_root_dir(name: &str) -> bool {
@@ -252,23 +218,6 @@ pub const MAX_BACKUP_ENTRIES: usize = 50_000;
 pub const MAX_SINGLE_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const MAX_TOTAL_EXPANDED_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 pub const MAX_COMPRESSION_RATIO: u64 = 200;
-
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
 
 fn collect_tree_recursive(
     base: &Path,
@@ -625,6 +574,11 @@ where
             total_bytes,
             archive_size_bytes: 0,
             verified: false,
+            verification: if verify {
+                BackupVerification::Pending
+            } else {
+                BackupVerification::NotRequested
+            },
             has_ventoy,
             has_xivig,
             summary: format!(
@@ -795,7 +749,7 @@ where
         return Err(err);
     }
 
-    if verify {
+    let verification = if verify {
         on_progress(BackupProgress::basic(
             "verify",
             88.0,
@@ -838,9 +792,17 @@ where
         }
         let ver_started = std::time::Instant::now();
         let mut ver_bytes = 0u64;
+        let mut checked_files = 0u64;
         let total_m = m.files.len().max(1);
         for (idx, (rel, entry)) in m.files.iter().enumerate() {
-            let full = verify_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let full = match validate_contained_destination(&verify_dir, rel) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&verify_dir);
+                    let _ = fs::remove_file(&stage_zip);
+                    return Err(err);
+                }
+            };
             let meta = match fs::symlink_metadata(&full) {
                 Ok(mt) if !is_reparse_or_symlink(&mt) && mt.is_file() => mt,
                 _ => {
@@ -893,9 +855,16 @@ where
                 )));
             }
             ver_bytes += entry.size;
+            checked_files += 1;
         }
         let _ = fs::remove_dir_all(&verify_dir);
-    }
+        BackupVerification::Verified {
+            files_checked: checked_files,
+            bytes_checked: ver_bytes,
+        }
+    } else {
+        BackupVerification::NotRequested
+    };
 
     let _ = fs::remove_file(dest_zip);
     fs::rename(&stage_zip, dest_zip).map_err(|e| {
@@ -930,7 +899,8 @@ where
         file_count: files.len(),
         total_bytes,
         archive_size_bytes,
-        verified: verify,
+        verified: matches!(verification, BackupVerification::Verified { .. }),
+        verification,
         has_ventoy,
         has_xivig,
         summary: format!(
@@ -940,6 +910,60 @@ where
             archive_size_bytes as f64 / (1024.0 * 1024.0),
             if verify { " — SHA-256 verified" } else { "" }
         ),
+    })
+}
+
+/// Previews which existing files in `dst_root` would be overwritten by restoring `zip_path`.
+/// Returns a bounded list (up to `MAX_REPORTED_MISMATCHES`) so huge archives stay memory-safe.
+pub fn preview_restore_conflicts(
+    zip_path: &Path,
+    dst_root: &Path,
+) -> Result<RestoreConflictReport, PortableOsError> {
+    let (summary, manifest) = inspect_zip_backup(zip_path)?;
+    let archive_paths: Vec<String> = if let Some(m) = manifest {
+        m.files.into_keys().collect()
+    } else {
+        let list_bytes = run_tar(&["-tvf".to_string(), zip_path.to_string_lossy().to_string()])?;
+        let mut names = Vec::new();
+        for raw_line in String::from_utf8_lossy(&list_bytes).lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (mode_char, _, name) = parse_bsdtar_verbose_line(line)?;
+            if mode_char == 'd' || name.ends_with('/') {
+                continue;
+            }
+            let clean = name.strip_prefix("./").unwrap_or(&name);
+            if clean == BACKUP_MANIFEST_NAME {
+                continue;
+            }
+            if let Some(safe) = safe_rel_path(clean) {
+                names.push(safe);
+            }
+        }
+        names
+    };
+
+    let mut conflicting_count = 0usize;
+    let mut conflicting_paths = Vec::new();
+    for rel in &archive_paths {
+        let target = validate_contained_destination(dst_root, rel)?;
+        if target.exists() {
+            conflicting_count += 1;
+            if conflicting_paths.len() < MAX_REPORTED_MISMATCHES {
+                conflicting_paths.push(rel.clone());
+            }
+        }
+    }
+
+    Ok(RestoreConflictReport {
+        archive_path: summary.archive_path,
+        target_root: dst_root.to_string_lossy().to_string(),
+        total_archive_files: archive_paths.len(),
+        conflicting_count,
+        truncated: conflicting_count > conflicting_paths.len(),
+        conflicting_paths,
     })
 }
 
@@ -1071,7 +1095,11 @@ where
                     Ok(actual) if actual.eq_ignore_ascii_case(&entry.sha256) => {
                         verified_files += 1;
                     }
-                    _ => mismatched_files.push(rel.clone()),
+                    _ => {
+                        if mismatched_files.len() < MAX_REPORTED_MISMATCHES {
+                            mismatched_files.push(rel.clone());
+                        }
+                    }
                 }
                 ver_bytes += entry.size;
             }
@@ -1101,8 +1129,8 @@ where
     let commit_res = (|| -> Result<(), PortableOsError> {
         let (_, staged_files) = collect_backup_tree(&stage_dir)?;
         for (rel, _) in staged_files {
-            let src = stage_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let dst = dst_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let src = validate_contained_destination(&stage_dir, &rel)?;
+            let dst = validate_contained_destination(dst_root, &rel)?;
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| {
                     PortableOsError::StorageReadError(format!(
@@ -1662,6 +1690,40 @@ mod tests {
         assert!(inspect_zip_backup(&extra_zip).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn previews_restore_conflicts_and_records_structured_verification() {
+        let src = temp_dir("cf-src");
+        let zip_dir = temp_dir("cf-zip");
+        let dst = temp_dir("cf-dst");
+        fs::create_dir_all(src.join("XIVIG")).unwrap();
+        fs::create_dir_all(dst.join("XIVIG")).unwrap();
+        fs::write(src.join("XIVIG/a.txt"), b"alpha").unwrap();
+        fs::write(src.join("XIVIG/b.txt"), b"beta").unwrap();
+        fs::write(dst.join("XIVIG/a.txt"), b"existing").unwrap();
+
+        let zip = zip_dir.join("bk.zip");
+        let report =
+            create_drive_backup_root(&src, &zip, "XIVIG", "EXFAT", true, false, |_| {}).unwrap();
+        assert!(report.verified);
+        assert_eq!(
+            report.verification,
+            BackupVerification::Verified {
+                files_checked: 2,
+                bytes_checked: 9,
+            }
+        );
+
+        let conflicts = preview_restore_conflicts(&zip, &dst).unwrap();
+        assert_eq!(conflicts.total_archive_files, 2);
+        assert_eq!(conflicts.conflicting_count, 1);
+        assert_eq!(conflicts.conflicting_paths, vec!["XIVIG/a.txt"]);
+        assert!(!conflicts.truncated);
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&zip_dir);
         let _ = fs::remove_dir_all(&dst);
     }
 }

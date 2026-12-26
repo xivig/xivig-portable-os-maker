@@ -17,6 +17,56 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Returns `true` if `meta` represents a symlink, junction, or Windows reparse point.
+pub fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates that a relative path stays strictly contained inside `base` with no traversal,
+/// absolute/prefix escapes, colons (ADS), null bytes, or reparse-point ancestors.
+pub fn validate_contained_destination(base: &Path, rel: &str) -> Result<PathBuf, PortableOsError> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains(':') {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Unsafe relative destination path rejected: `{rel}`"
+        )));
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Absolute destination path rejected: `{rel}`"
+        )));
+    }
+    let mut dest = base.to_path_buf();
+    for part in rel.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Path traversal segment rejected in destination: `{rel}`"
+            )));
+        }
+        dest.push(part);
+    }
+    if dest == base {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Relative destination resolved to base directory: `{rel}`"
+        )));
+    }
+    reject_reparse_ancestors(&dest)?;
+    Ok(dest)
+}
+
 /// Checks that no existing component in `path` is a symlink/reparse point.
 pub fn reject_reparse_ancestors(path: &Path) -> Result<(), PortableOsError> {
     let mut current = PathBuf::new();
@@ -193,5 +243,20 @@ mod tests {
         write_exclusive_file(&file, b"hello").expect("first create succeeds");
         assert!(write_exclusive_file(&file, b"evil").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_contained_destination_and_blocks_escapes() {
+        let base = std::env::temp_dir().join(format!("xivig-contain-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ok = validate_contained_destination(&base, "XIVIG/Linux/ubuntu.iso")
+            .expect("safe relative path");
+        assert!(ok.starts_with(&base));
+        assert!(validate_contained_destination(&base, "../escape.txt").is_err());
+        assert!(validate_contained_destination(&base, "/abs/path").is_err());
+        assert!(validate_contained_destination(&base, r"C:\Windows\System32").is_err());
+        assert!(validate_contained_destination(&base, "file.iso:ads").is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }

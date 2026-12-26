@@ -532,6 +532,21 @@ export interface BackupArchiveSummary {
   manifestEntries: number;
 }
 
+export type BackupVerification =
+  | { state: "not-requested" }
+  | { state: "pending" }
+  | { state: "verified"; files_checked: number; bytes_checked: number }
+  | { state: "failed"; mismatched_paths: string[]; total_mismatches: number };
+
+export interface RestoreConflictReport {
+  archivePath: string;
+  targetRoot: string;
+  totalArchiveFiles: number;
+  conflictingCount: number;
+  conflictingPaths: string[];
+  truncated: boolean;
+}
+
 export interface BackupCreateReport {
   archivePath: string;
   dryRun: boolean;
@@ -539,6 +554,7 @@ export interface BackupCreateReport {
   totalBytes: number;
   archiveSizeBytes: number;
   verified: boolean;
+  verification?: BackupVerification;
   hasVentoy: boolean;
   hasXivig: boolean;
   summary: string;

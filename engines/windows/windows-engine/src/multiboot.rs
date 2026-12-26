@@ -78,6 +78,56 @@ pub struct PrepareMultibootReport {
     pub summary: String,
 }
 
+/// Canonical, digest-bound Ventoy installation intent shared between the unelevated launcher
+/// and the privileged worker (`xivig-os-worker.exe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VentoyInstallRequest {
+    pub target_fingerprint: portableos_models::DiskFingerprint,
+    pub drive_root: String,
+    pub ventoy_exe_path: String,
+    pub expected_ventoy_sha256: String,
+    pub fs_name: String,
+    pub support_secure_boot: bool,
+    pub update_only: bool,
+}
+
+impl VentoyInstallRequest {
+    pub fn plan_id(&self) -> String {
+        format!(
+            "ventoy-d{}-{}",
+            self.target_fingerprint.disk_number,
+            if self.update_only { "u" } else { "i" }
+        )
+    }
+
+    pub fn confirmation_phrase(&self) -> String {
+        format!(
+            "{} DISK {}",
+            if self.update_only {
+                "UPDATE VENTOY"
+            } else {
+                "INSTALL VENTOY"
+            },
+            self.target_fingerprint.disk_number
+        )
+    }
+
+    pub fn canonical_json(&self) -> Result<String, PortableOsError> {
+        let normalized = Self {
+            target_fingerprint: self.target_fingerprint.clone(),
+            drive_root: self.drive_root.trim().to_ascii_uppercase(),
+            ventoy_exe_path: self.ventoy_exe_path.trim().to_string(),
+            expected_ventoy_sha256: self.expected_ventoy_sha256.trim().to_ascii_lowercase(),
+            fs_name: self.fs_name.trim().to_ascii_uppercase(),
+            support_secure_boot: self.support_secure_boot,
+            update_only: self.update_only,
+        };
+        serde_json::to_string(&normalized)
+            .map_err(|e| PortableOsError::ParseError(format!("canonical ventoy json: {e}")))
+    }
+}
+
 /// Returns `true` when `disk` contains a real Ventoy `VTOYEFI` boot partition
 /// (either explicitly labeled `VTOYEFI`, or a 2nd+ letterless non-MSR partition sized ~20–128 MiB).
 pub fn has_vtoy_efi_partition(disk: &portableos_models::DiskInfo) -> bool {

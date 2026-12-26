@@ -7,15 +7,17 @@ pub mod backup;
 pub mod clone;
 pub mod diskpart;
 pub mod drivers;
+pub mod migration_clone;
 pub mod multiboot;
 pub mod partition_ops;
 pub mod real_runner;
 
 pub use backup::{
     clone_drive_files_root, collect_backup_tree, create_drive_backup_root, inspect_zip_backup,
-    restore_drive_backup_root, BackupArchiveSummary, BackupCreateReport, BackupFileEntry,
-    BackupManifest, BackupProgress, BackupRestoreReport, FastCloneReport, BACKUP_FORMAT_V1,
-    BACKUP_MANIFEST_NAME,
+    preview_restore_conflicts, restore_drive_backup_root, BackupArchiveSummary, BackupCreateReport,
+    BackupFileEntry, BackupManifest, BackupProgress, BackupRestoreReport, BackupVerification,
+    FastCloneReport, RestoreConflictReport, BACKUP_FORMAT_V1, BACKUP_MANIFEST_NAME,
+    MAX_REPORTED_MISMATCHES,
 };
 use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
 pub use clone::{
@@ -34,7 +36,11 @@ pub use diskpart::{
     generate_gpt_diskpart_script_with_strategy_and_letters, parse_mounted_devices_letters,
     PartitionMediaStrategy,
 };
-use dism_adapter::{build_apply_image_args, DismApplyRequest};
+pub use dism_adapter::{build_apply_image_args, DismApplyRequest};
+pub use migration_clone::{
+    build_disk_clone_preflight, build_os_migration_descriptor, detect_winpe_environment,
+    DiskClonePlan, DiskCloneScope, OsMigrationPlan, WinPeEnvironmentStatus,
+};
 pub use multiboot::{
     add_multiboot_images_root, build_ventoy_cli_args, detect_ventoy_exe_in, has_vtoy_efi_partition,
     init_multiboot_layout_root, match_distro_category, merge_xivig_ventoy_json,
@@ -43,7 +49,8 @@ pub use multiboot::{
     validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
     verify_ventoy_exe_pin, MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo,
     MultibootCopyOutcome, MultibootDriveStatus, MultibootInstalledItem, MultibootProgress,
-    PrepareMultibootReport, VentoyBootloaderStatus, MULTIBOOT_EXTENSIONS, PINNED_VENTOY_EXE_SHA256,
+    PrepareMultibootReport, VentoyBootloaderStatus, VentoyInstallRequest, MULTIBOOT_EXTENSIONS,
+    PINNED_VENTOY_EXE_SHA256,
 };
 pub use partition_ops::{
     build_partition_operation_plan, execute_partition_operation_streaming,

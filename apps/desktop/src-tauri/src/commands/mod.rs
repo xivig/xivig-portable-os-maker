@@ -39,17 +39,17 @@ use windows_engine::execute_partition_operation_streaming;
 use windows_engine::PartitionOperationResult;
 use windows_engine::{
     add_multiboot_images_root, build_clone_migration_plan, build_multi_clone_migration_plan,
-    build_partition_operation_plan, build_ventoy_cli_args, clone_drive_files_root,
+    build_partition_operation_plan, clone_drive_files_root,
     collect_used_drive_letters, create_drive_backup_root, detect_ventoy_exe_in,
     has_vtoy_efi_partition, init_multiboot_layout_root, inspect_zip_backup, multiboot_categories,
-    remove_multiboot_image_root, restore_drive_backup_root, run_multi_clone_migration_dry_run,
-    run_windows_deployment_dry_run, scan_multiboot_root,
+    preview_restore_conflicts, remove_multiboot_image_root, restore_drive_backup_root,
+    run_multi_clone_migration_dry_run, run_windows_deployment_dry_run, scan_multiboot_root,
     validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
     verify_ventoy_exe_pin, ActiveJobCancel, BackupArchiveSummary, BackupCreateReport,
     BackupRestoreReport, CloneMigrationPlan, CloneMode, FastCloneReport, MultiCloneExecutionReport,
     MultiCloneMigrationPlan, MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo,
     MultibootDriveStatus, PartitionAction, PartitionOperationPlan, PrepareMultibootReport,
-    VentoyBootloaderStatus,
+    RestoreConflictReport, VentoyBootloaderStatus, VentoyInstallRequest,
 };
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
@@ -1681,6 +1681,8 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_multiboot_drive(
     app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, ActiveJobCancel>,
+    approvals: tauri::State<'_, ApprovalStore>,
     device_id: String,
     drive_root: String,
     fs_name: String,
@@ -1692,6 +1694,9 @@ pub async fn prepare_multiboot_drive(
             "Ventoy bootloader (`Ventoy2Disk.exe`) was not found. Click 'Locate Ventoy2Disk.exe…' (download official Ventoy from https://www.ventoy.net/en/download.html and extract it) so Xivig can install the real MBR/EFI bootloader (`VTOYEFI`).".to_string(),
         )
     })?;
+    let cancel = cancel_state.inner().clone();
+    let store = approvals.inner().clone();
+    cancel.reset();
 
     tauri::async_runtime::spawn_blocking(move || {
         let emit_mb = |percent: f32, message: String, done: bool, error: Option<String>| {
@@ -1714,196 +1719,135 @@ pub async fn prepare_multiboot_drive(
         };
 
         let storage = WindowsReadOnlyStorageBackend;
-        emit_mb(5.0, "Revalidating target disk identity…".to_string(), false, None);
+        emit_mb(
+            5.0,
+            "Revalidating target disk identity…".to_string(),
+            false,
+            None,
+        );
         let disk = storage.inspect_disk(&device_id)?;
         if !disk.is_selectable_target() {
-            let msg = "Host system, boot, or read-only disk is hard-blocked from multiboot preparation.".to_string();
+            let msg =
+                "Host system, boot, or read-only disk is hard-blocked from multiboot preparation."
+                    .to_string();
             emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
             return Err(PortableOsError::SafetyViolation(msg));
         }
         let live_disks = storage.list_disks()?;
         let exe_path = std::env::current_exe().ok();
-        let root_path =
-            validate_non_system_drive_root_against_disks(&drive_root, &live_disks, exe_path.as_deref())
-                .inspect_err(|e| {
-                    let msg = e.to_string();
-                    emit_mb(0.0, msg.clone(), true, Some(msg));
-                })?;
-        // P0 Finding 1: Bind requested drive root to selected disk's actual live partition.
+        let root_path = validate_non_system_drive_root_against_disks(
+            &drive_root,
+            &live_disks,
+            exe_path.as_deref(),
+        )
+        .inspect_err(|e| {
+            let msg = e.to_string();
+            emit_mb(0.0, msg.clone(), true, Some(msg));
+        })?;
         verify_drive_root_belongs_to_disk(&disk, &root_path)?;
 
-        // P0 Finding 1: Cryptographically verify Ventoy2Disk.exe SHA-256 against official pin
-        // (or explicit sidecar/env override) BEFORE elevating via UAC!
         emit_mb(
             8.0,
             "Verifying Ventoy2Disk.exe SHA-256 integrity pin…".to_string(),
             false,
             None,
         );
-        let ventoy_sha256 = compute_file_sha256(&ventoy_exe.to_string_lossy()).map_err(|e| {
+        let ventoy_sha256 = portableos_core::sha256_file_hex(&ventoy_exe).map_err(|e| {
             let msg = format!("Failed hashing Ventoy2Disk.exe: {e}");
             emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
             PortableOsError::SafetyViolation(msg)
         })?;
-        let trusted_override = std::env::var("XIVIG_TRUSTED_VENTOY_SHA256").ok().or_else(|| {
-            ventoy_exe
-                .parent()
-                .and_then(|d| std::fs::read_to_string(d.join("ventoy-sha256.txt")).ok())
-        });
+        let trusted_override = std::env::var("XIVIG_TRUSTED_VENTOY_SHA256")
+            .ok()
+            .or_else(|| {
+                ventoy_exe
+                    .parent()
+                    .and_then(|d| std::fs::read_to_string(d.join("ventoy-sha256.txt")).ok())
+            });
         verify_ventoy_exe_pin(&ventoy_sha256, trusted_override.as_deref()).inspect_err(|e| {
             let msg = e.to_string();
             emit_mb(0.0, msg.clone(), true, Some(msg));
         })?;
 
-        // Revalidate stable target disk identity IMMEDIATELY before elevated execution.
-        let revalidated_disk =
-            storage
-                .revalidate_identity(&disk.fingerprint)
-                .inspect_err(|e| {
-                    let msg = format!("Target disk identity changed before Ventoy launch: {e}");
-                    emit_mb(0.0, msg.clone(), true, Some(msg));
-                })?;
-        let disk_num = revalidated_disk.fingerprint.disk_number;
-        let args = build_ventoy_cli_args(disk_num, &fs_name, support_secure_boot, update_only)?;
+        let v_req = VentoyInstallRequest {
+            target_fingerprint: disk.fingerprint.clone(),
+            drive_root: root_path.to_string_lossy().to_string(),
+            ventoy_exe_path: ventoy_exe.to_string_lossy().to_string(),
+            expected_ventoy_sha256: ventoy_sha256.clone(),
+            fs_name: fs_name.trim().to_ascii_uppercase(),
+            support_secure_boot,
+            update_only,
+        };
+        let canonical = v_req.canonical_json()?;
+        let phrase = v_req.confirmation_phrase();
+        let issued = store.issue(
+            "ventoy-install",
+            &v_req.plan_id(),
+            &disk.fingerprint,
+            &phrase,
+            &phrase,
+            &canonical,
+            false,
+            true,
+        )?;
+        let (approval, plan_digest) = store.consume(
+            &issued.approval_id,
+            "ventoy-install",
+            &v_req.plan_id(),
+            &disk.fingerprint,
+            &phrase,
+            &canonical,
+        )?;
 
         emit_mb(
-            20.0,
+            15.0,
             format!(
-                "Launching elevated Ventoy2Disk.exe on Disk {disk_num} ({}, Secure Boot {})…",
-                if update_only { "Update /U" } else { "Install /I" },
-                if support_secure_boot { "ON" } else { "OFF /NOSB" }
+                "Launching signed privileged worker for Ventoy on Disk {}…",
+                disk.fingerprint.disk_number
             ),
             false,
             None,
         );
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use std::process::{Command, Stdio};
-            let exe_dir = ventoy_exe
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let esc_exe = ventoy_exe.to_string_lossy().replace('\'', "''");
-            let esc_dir = exe_dir.replace('\'', "''");
-            let arg_list = args
-                .iter()
-                .map(|a| format!("'{}'", a.replace('\'', "''")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let ps_script = format!(
-                "$p = Start-Process -FilePath '{esc_exe}' -WorkingDirectory '{esc_dir}' -ArgumentList @({arg_list}) -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
-            );
-            let ps = PathBuf::from(
-                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
-            )
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-            let out = Command::new(ps)
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .creation_flags(0x0800_0000)
-                .output()
-                .map_err(|e| {
-                    let msg = format!("Failed to launch elevated Ventoy2Disk.exe: {e}");
-                    emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
-                    PortableOsError::StorageReadError(msg)
-                })?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                let msg = format!(
-                    "Ventoy2Disk.exe failed or UAC was declined (exit {}): {}",
-                    out.status.code().unwrap_or(-1),
-                    err.trim()
+        let report_json = run_elevated_worker_cancellable(
+            Some(&app),
+            "ventoy-install",
+            &approval,
+            &plan_digest,
+            WorkerOperationPayload::VentoyInstall {
+                target_fingerprint: disk.fingerprint.clone(),
+                drive_root: v_req.drive_root.clone(),
+                ventoy_exe_path: v_req.ventoy_exe_path.clone(),
+                expected_ventoy_sha256: v_req.expected_ventoy_sha256.clone(),
+                fs_name: v_req.fs_name.clone(),
+                support_secure_boot,
+                update_only,
+            },
+            Some(&cancel),
+            |u| {
+                emit_mb(
+                    u.stage_percent.unwrap_or(50.0).clamp(0.0, 99.0),
+                    u.message,
+                    false,
+                    None,
                 );
-                emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
-                return Err(PortableOsError::StorageReadError(msg));
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            return Err(PortableOsError::InvalidInput(
-                "Ventoy2Disk.exe bootloader installation is only supported on Windows.".to_string(),
-            ));
-        }
+            },
+        )
+        .inspect_err(|e| {
+            let msg = e.to_string();
+            emit_mb(0.0, msg.clone(), true, Some(msg));
+        })?;
 
-        // Wait briefly for Windows VDS to surface the new 32 MB VTOYEFI partition, then VERIFY!
-        emit_mb(
-            70.0,
-            format!("Verifying 32 MB `VTOYEFI` boot partition on Disk {disk_num}…"),
-            false,
-            None,
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1800));
-        let post_disk = storage.inspect_disk(&device_id)?;
-        // P0 Finding 1: Re-verify stable target identity (unique_id, serial, capacity) post-op.
-        if post_disk.fingerprint.unique_id != revalidated_disk.fingerprint.unique_id
-            || post_disk.fingerprint.serial != revalidated_disk.fingerprint.serial
-            || post_disk.fingerprint.capacity_bytes != revalidated_disk.fingerprint.capacity_bytes
-        {
-            let msg = format!(
-                "Target disk identity changed after Ventoy2Disk.exe completed on Disk {disk_num}."
-            );
+        let report: PrepareMultibootReport = serde_json::from_str(&report_json).map_err(|e| {
+            let msg = format!("Failed decoding worker Ventoy report: {e}");
             emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
-            return Err(PortableOsError::DiskIdentityMismatch(msg));
-        }
-        if !has_vtoy_efi_partition(&post_disk) {
-            let msg = format!(
-                "Ventoy2Disk.exe exited cleanly, but Disk {disk_num} still has no 32 MB `VTOYEFI` boot partition ({} partition(s) detected). Check Antivirus/UAC and retry.",
-                post_disk.partitions.len()
-            );
-            emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
-            return Err(PortableOsError::SafetyViolation(msg));
-        }
+            PortableOsError::ParseError(msg)
+        })?;
 
-        // Finding 10 (P1): Never fall back to caller-supplied drive_root after Ventoy runs —
-        // require a verified mounted non-VTOYEFI partition belonging to post_disk.
-        let final_root = post_disk
-            .partitions
-            .iter()
-            .filter(|p| !p.label.to_ascii_uppercase().contains("VTOYEFI"))
-            .find_map(|p| {
-                p.drive_letter
-                    .as_deref()
-                    .and_then(|s| {
-                        let ch = s.trim().chars().next()?.to_ascii_uppercase();
-                        if ch.is_ascii_uppercase() {
-                            Some(PathBuf::from(format!(r"{ch}:\")))
-                        } else {
-                            None
-                        }
-                    })
-            })
-            .ok_or_else(|| {
-                let msg = format!(
-                    "Ventoy bootloader verified on Disk {disk_num}, but no mounted data partition letter was reported yet. Re-plug or refresh Disk Management, then click 'Init XIVIG Folders Only'."
-                );
-                emit_mb(0.0, msg.clone(), true, Some(msg.clone()));
-                PortableOsError::DiskIdentityMismatch(msg)
-            })?;
-
-        emit_mb(
-            88.0,
-            format!("Initializing XIVIG folders & ventoy.json on {}…", final_root.display()),
-            false,
-            None,
-        );
-        let drive_status = init_multiboot_layout_root(&final_root)?;
-        let summary = format!(
-            "Installed & verified Ventoy bootloader (`VTOYEFI`) on Disk {disk_num} ({}) — Secure Boot {}, sha256={}…, XIVIG layout ready.",
-            final_root.display(),
-            if support_secure_boot { "ON" } else { "OFF (/NOSB)" },
-            &ventoy_sha256[..12]
-        );
-        emit_mb(100.0, summary.clone(), true, None);
+        emit_mb(100.0, report.summary.clone(), true, None);
         multiboot_audit_record(
             &format!("vtoy-{}", sample_timestamp_utc().replace(':', "-")),
-            &final_root.to_string_lossy(),
+            &report.drive_root,
             if update_only {
                 "Update Ventoy Bootloader"
             } else {
@@ -1911,20 +1855,9 @@ pub async fn prepare_multiboot_drive(
             },
             "completed",
             false,
-            &summary,
+            &report.summary,
         );
-
-        Ok(PrepareMultibootReport {
-            disk_number: disk_num,
-            drive_root: final_root.to_string_lossy().to_string(),
-            ventoy_exe_used: ventoy_exe.to_string_lossy().to_string(),
-            update_only,
-            secure_boot_enabled: support_secure_boot,
-            filesystem: fs_name.trim().to_ascii_uppercase(),
-            vtoy_efi_verified: true,
-            drive_status,
-            summary,
-        })
+        Ok(report)
     })
     .await
     .map_err(|err| PortableOsError::StorageReadError(format!("ventoy prepare failed: {err}")))?
@@ -2255,6 +2188,21 @@ pub async fn inspect_backup_zip(zip_path: String) -> Result<BackupArchiveSummary
     })
     .await
     .map_err(|err| PortableOsError::StorageReadError(format!("backup inspect failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn preview_backup_restore_conflicts(
+    zip_path: String,
+    dst_drive_root: String,
+) -> Result<RestoreConflictReport, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = validate_live_non_system_root(&dst_drive_root)?;
+        preview_restore_conflicts(std::path::Path::new(zip_path.trim()), &root)
+    })
+    .await
+    .map_err(|err| {
+        PortableOsError::StorageReadError(format!("restore conflict preview failed: {err}"))
+    })?
 }
 
 #[tauri::command]

@@ -60,6 +60,7 @@ pub fn run() {
         commands::pick_backup_open_zip,
         commands::pick_restore_image_or_zip,
         commands::inspect_backup_zip,
+        commands::preview_backup_restore_conflicts,
         commands::create_drive_backup,
         commands::restore_drive_backup,
         commands::fast_clone_drive_files
@@ -109,6 +110,7 @@ pub fn run() {
         commands::pick_backup_open_zip,
         commands::pick_restore_image_or_zip,
         commands::inspect_backup_zip,
+        commands::preview_backup_restore_conflicts,
         commands::create_drive_backup,
         commands::restore_drive_backup,
         commands::fast_clone_drive_files
@@ -156,6 +158,7 @@ pub fn run() {
         commands::pick_backup_open_zip,
         commands::pick_restore_image_or_zip,
         commands::inspect_backup_zip,
+        commands::preview_backup_restore_conflicts,
         commands::create_drive_backup,
         commands::restore_drive_backup,
         commands::fast_clone_drive_files

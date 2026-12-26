@@ -24,6 +24,15 @@ pub enum WorkerOperation {
         scratch_dir: Option<String>,
         typed_confirmation: String,
     },
+    VentoyInstall {
+        target_fingerprint: DiskFingerprint,
+        drive_root: String,
+        ventoy_exe_path: String,
+        expected_ventoy_sha256: String,
+        fs_name: String,
+        support_secure_boot: bool,
+        update_only: bool,
+    },
     #[cfg(feature = "experimental-destructive-tools")]
     CloneMigrate {
         source_fingerprint: DiskFingerprint,
@@ -51,6 +60,7 @@ impl WorkerOperation {
     pub fn kind_name(&self) -> &'static str {
         match self {
             WorkerOperation::WindowsDeploy { .. } => "windows-deploy",
+            WorkerOperation::VentoyInstall { .. } => "ventoy-install",
             #[cfg(feature = "experimental-destructive-tools")]
             WorkerOperation::CloneMigrate { .. } => "clone-migrate",
             #[cfg(feature = "experimental-destructive-tools")]

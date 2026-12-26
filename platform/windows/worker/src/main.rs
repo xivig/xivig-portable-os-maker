@@ -49,10 +49,12 @@ use windows_engine::{
     build_partition_operation_plan, execute_partition_operation_streaming, validate_diskpart_script,
 };
 use windows_engine::{
-    collect_used_drive_letters, execute_windows_deployment_real_streaming,
-    generate_gpt_diskpart_script_for_disk_with_letters,
-    validate_windows_deploy_script_against_plan, ActiveJobCancel, ProgressUpdate,
-    RealWindowsCommandRunner,
+    build_ventoy_cli_args, collect_used_drive_letters, execute_windows_deployment_real_streaming,
+    generate_gpt_diskpart_script_for_disk_with_letters, has_vtoy_efi_partition,
+    init_multiboot_layout_root, validate_non_system_drive_root_against_disks,
+    validate_windows_deploy_script_against_plan, verify_drive_root_belongs_to_disk,
+    verify_ventoy_exe_pin, ActiveJobCancel, PrepareMultibootReport, ProgressUpdate,
+    RealWindowsCommandRunner, VentoyInstallRequest,
 };
 
 #[cfg(all(windows, feature = "worker-native-confirm"))]
@@ -474,6 +476,247 @@ fn run_request(
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
         }
+        WorkerOperation::VentoyInstall {
+            target_fingerprint,
+            drive_root,
+            ventoy_exe_path,
+            expected_ventoy_sha256,
+            fs_name,
+            support_secure_boot,
+            update_only,
+        } => {
+            let _ = validate_safe_input_path(&ventoy_exe_path)?;
+            let ventoy_exe = std::path::PathBuf::from(ventoy_exe_path.trim());
+            let file_name_ok = ventoy_exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("Ventoy2Disk.exe"));
+            if !file_name_ok || !ventoy_exe.is_file() {
+                return Err(PortableOsError::SafetyViolation(
+                    "Worker refused invalid or missing `Ventoy2Disk.exe` path.".to_string(),
+                ));
+            }
+            let disk = storage.revalidate_identity(&target_fingerprint)?;
+            if !disk.is_selectable_target() {
+                return Err(PortableOsError::SafetyViolation(
+                    "Host system, boot, or read-only disk is hard-blocked from multiboot preparation."
+                        .to_string(),
+                ));
+            }
+            let live_disks = storage.list_disks()?;
+            let exe_path = std::env::current_exe().ok();
+            let root_path = validate_non_system_drive_root_against_disks(
+                &drive_root,
+                &live_disks,
+                exe_path.as_deref(),
+            )?;
+            verify_drive_root_belongs_to_disk(&disk, &root_path)?;
+
+            send_signed_progress(
+                pipe,
+                key,
+                request_id,
+                plan_digest,
+                &ProgressUpdate {
+                    stage: "verify-ventoy".to_string(),
+                    program: "security-guard".to_string(),
+                    stage_percent: Some(12.0),
+                    message: "Re-verifying Ventoy2Disk.exe SHA-256 pin inside elevated worker…"
+                        .to_string(),
+                },
+            );
+            let actual_sha = portableos_core::sha256_file_hex(&ventoy_exe)?;
+            if !constant_time_eq(
+                &actual_sha.to_ascii_lowercase(),
+                &expected_ventoy_sha256.trim().to_ascii_lowercase(),
+            ) {
+                return Err(PortableOsError::SafetyViolation(
+                    "Ventoy2Disk.exe changed between UI check and elevated worker execution (TOCTOU blocked)."
+                        .to_string(),
+                ));
+            }
+            let trusted_override =
+                std::env::var("XIVIG_TRUSTED_VENTOY_SHA256")
+                    .ok()
+                    .or_else(|| {
+                        ventoy_exe
+                            .parent()
+                            .and_then(|d| std::fs::read_to_string(d.join("ventoy-sha256.txt")).ok())
+                    });
+            verify_ventoy_exe_pin(&actual_sha, trusted_override.as_deref())?;
+
+            let v_req = VentoyInstallRequest {
+                target_fingerprint: disk.fingerprint.clone(),
+                drive_root: root_path.to_string_lossy().to_string(),
+                ventoy_exe_path: ventoy_exe.to_string_lossy().to_string(),
+                expected_ventoy_sha256: actual_sha.clone(),
+                fs_name: fs_name.clone(),
+                support_secure_boot,
+                update_only,
+            };
+            let canonical = v_req.canonical_json()?;
+            let actual_digest = compute_canonical_plan_digest(
+                "ventoy-install",
+                &v_req.plan_id(),
+                &disk.fingerprint,
+                &v_req.confirmation_phrase(),
+                &canonical,
+            );
+            verify_digest(&req.expected_plan_digest, &actual_digest)?;
+
+            let disk_num = disk.fingerprint.disk_number;
+            let args = build_ventoy_cli_args(disk_num, &fs_name, support_secure_boot, update_only)?;
+            let details = format!(
+                "Xivig OS Studio Privileged Worker\n\n{} Ventoy bootloader on:\n• Disk {disk_num}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n• Filesystem: {}\n• Secure Boot: {}\n• Ventoy SHA-256: {}…\n\nProceed?",
+                if update_only { "UPDATE" } else { "ERASE & INSTALL" },
+                disk.fingerprint.model,
+                disk.fingerprint.serial.as_deref().unwrap_or("N/A"),
+                disk.fingerprint.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                fs_name.trim().to_ascii_uppercase(),
+                if support_secure_boot { "ON" } else { "OFF (/NOSB)" },
+                &actual_sha[..16]
+            );
+            confirm_elevated_destructive_op("Confirm Ventoy Bootloader Operation", &details)?;
+
+            send_signed_progress(
+                pipe,
+                key,
+                request_id,
+                plan_digest,
+                &ProgressUpdate {
+                    stage: "ventoy-install".to_string(),
+                    program: "Ventoy2Disk.exe".to_string(),
+                    stage_percent: Some(30.0),
+                    message: format!("Running verified Ventoy2Disk.exe on Disk {disk_num}…"),
+                },
+            );
+
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let mut cmd = std::process::Command::new(&ventoy_exe);
+                if let Some(parent) = ventoy_exe.parent() {
+                    cmd.current_dir(parent);
+                }
+                let out = cmd
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .map_err(|e| {
+                        PortableOsError::StorageReadError(format!(
+                            "Failed executing Ventoy2Disk.exe inside worker: {e}"
+                        ))
+                    })?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    return Err(PortableOsError::StorageReadError(format!(
+                        "Ventoy2Disk.exe failed (exit {}): {}",
+                        out.status.code().unwrap_or(-1),
+                        err.trim()
+                    )));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = args;
+                return Err(PortableOsError::InvalidInput(
+                    "Ventoy2Disk.exe installation is only supported on Windows.".to_string(),
+                ));
+            }
+
+            send_signed_progress(
+                pipe,
+                key,
+                request_id,
+                plan_digest,
+                &ProgressUpdate {
+                    stage: "verify-vtoyefi".to_string(),
+                    program: "storage-verifier".to_string(),
+                    stage_percent: Some(72.0),
+                    message: format!("Verifying `VTOYEFI` boot partition on Disk {disk_num}…"),
+                },
+            );
+
+            let mut verified_post_disk = None;
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if let Ok(pd) = storage.inspect_disk(&disk.fingerprint.device_id) {
+                    if pd.fingerprint.unique_id != disk.fingerprint.unique_id
+                        || pd.fingerprint.serial != disk.fingerprint.serial
+                        || pd.fingerprint.capacity_bytes != disk.fingerprint.capacity_bytes
+                    {
+                        return Err(PortableOsError::DiskIdentityMismatch(format!(
+                            "Target disk identity drifted after Ventoy2Disk.exe on Disk {disk_num}."
+                        )));
+                    }
+                    if has_vtoy_efi_partition(&pd) {
+                        verified_post_disk = Some(pd);
+                        break;
+                    }
+                }
+            }
+            let post_disk = verified_post_disk.ok_or_else(|| {
+                PortableOsError::SafetyViolation(format!(
+                    "Ventoy2Disk.exe exited cleanly, but Disk {disk_num} still has no verified 32 MB `VTOYEFI` boot partition."
+                ))
+            })?;
+
+            let final_root = post_disk
+                .partitions
+                .iter()
+                .filter(|p| !p.label.to_ascii_uppercase().contains("VTOYEFI"))
+                .find_map(|p| {
+                    p.drive_letter.as_deref().and_then(|s| {
+                        let ch = s.trim().chars().next()?.to_ascii_uppercase();
+                        if ch.is_ascii_uppercase() {
+                            Some(std::path::PathBuf::from(format!(r"{ch}:\")))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .ok_or_else(|| {
+                    PortableOsError::DiskIdentityMismatch(format!(
+                        "Ventoy bootloader verified on Disk {disk_num}, but no mounted data partition letter was reported yet. Re-plug or refresh Disk Management, then click 'Init XIVIG Folders Only'."
+                    ))
+                })?;
+
+            send_signed_progress(
+                pipe,
+                key,
+                request_id,
+                plan_digest,
+                &ProgressUpdate {
+                    stage: "init-layout".to_string(),
+                    program: "multiboot-engine".to_string(),
+                    stage_percent: Some(90.0),
+                    message: format!("Initializing XIVIG layout on {}…", final_root.display()),
+                },
+            );
+            let drive_status = init_multiboot_layout_root(&final_root)?;
+            let summary = format!(
+                "Installed & verified Ventoy bootloader (`VTOYEFI`) via privileged worker on Disk {disk_num} ({}) — Secure Boot {}, sha256={}…, XIVIG layout ready.",
+                final_root.display(),
+                if support_secure_boot { "ON" } else { "OFF (/NOSB)" },
+                &actual_sha[..12]
+            );
+            let report = PrepareMultibootReport {
+                disk_number: disk_num,
+                drive_root: final_root.to_string_lossy().to_string(),
+                ventoy_exe_used: ventoy_exe.to_string_lossy().to_string(),
+                update_only,
+                secure_boot_enabled: support_secure_boot,
+                filesystem: fs_name.trim().to_ascii_uppercase(),
+                vtoy_efi_verified: true,
+                drive_status,
+                summary,
+            };
+            serde_json::to_string(&report)
+                .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
+        }
         #[cfg(feature = "experimental-destructive-tools")]
         WorkerOperation::CloneMigrate {
             source_fingerprint,
@@ -646,14 +889,25 @@ fn run_request(
                 Some(cancel),
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
             )?;
-            if let Ok(post_disk) = storage.revalidate_identity(&disk.fingerprint) {
-                let (ok, note) = windows_engine::verify_partition_operation_result(
-                    &post_disk,
-                    &action,
-                    pre_part_count,
-                );
-                report.verified = ok;
-                report.verification_note = note;
+            match storage.revalidate_identity(&disk.fingerprint) {
+                Ok(post_disk) => {
+                    let (ok, note) = windows_engine::verify_partition_operation_result(
+                        &post_disk,
+                        &action,
+                        pre_part_count,
+                    );
+                    report.verified = ok;
+                    report.verification_note = note;
+                }
+                Err(err) => {
+                    report.verified = false;
+                    report.verification_note = format!(
+                        "Post-operation identity revalidation failed (RecoveryRequired): {err}"
+                    );
+                    return Err(PortableOsError::DiskIdentityMismatch(
+                        report.verification_note,
+                    ));
+                }
             }
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))

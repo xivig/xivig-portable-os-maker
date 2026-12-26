@@ -22,6 +22,52 @@ pub enum DeploymentStage {
     VerifiedComplete,
 }
 
+/// End-to-end operation state machine required across Workstream F destructive jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OperationLifecycleState {
+    Draft,
+    Inspecting,
+    Planned,
+    AwaitingApproval,
+    Approved,
+    Revalidating,
+    Executing,
+    Verifying,
+    Completed,
+    RecoveryRequired,
+}
+
+impl OperationLifecycleState {
+    /// Returns `true` only for legal forward transitions (or interruption/mismatch to `RecoveryRequired`).
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use OperationLifecycleState::*;
+        matches!(
+            (self, next),
+            (Draft, Inspecting)
+                | (Inspecting, Planned)
+                | (Planned, AwaitingApproval)
+                | (AwaitingApproval, Approved)
+                | (Approved, Revalidating)
+                | (Revalidating, Executing)
+                | (Executing, Verifying)
+                | (Verifying, Completed)
+                | (Executing, RecoveryRequired)
+                | (Verifying, RecoveryRequired)
+        )
+    }
+
+    /// Cancellation is safe only before writes begin; during `Executing`/`Verifying` callers must
+    /// stop only at a safe checkpoint and record `RecoveryRequired` if state may be modified.
+    pub fn can_cancel_safely(self) -> bool {
+        use OperationLifecycleState::*;
+        matches!(
+            self,
+            Draft | Inspecting | Planned | AwaitingApproval | Approved | Revalidating
+        )
+    }
+}
+
 /// Safe recommended action when resuming after an interrupted deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -240,5 +286,31 @@ mod tests {
             RecoveryAction::RepairBootloaderOnly
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lifecycle_state_machine_enforces_transitions_and_safe_cancel() {
+        use OperationLifecycleState::*;
+        assert!(Draft.can_transition_to(Inspecting));
+        assert!(Inspecting.can_transition_to(Planned));
+        assert!(Planned.can_transition_to(AwaitingApproval));
+        assert!(AwaitingApproval.can_transition_to(Approved));
+        assert!(Approved.can_transition_to(Revalidating));
+        assert!(Revalidating.can_transition_to(Executing));
+        assert!(Executing.can_transition_to(Verifying));
+        assert!(Verifying.can_transition_to(Completed));
+        assert!(Executing.can_transition_to(RecoveryRequired));
+        assert!(Verifying.can_transition_to(RecoveryRequired));
+
+        // Illegal skips (e.g. Executing -> Completed without Verifying!) MUST fail.
+        assert!(!Executing.can_transition_to(Completed));
+        assert!(!Draft.can_transition_to(Executing));
+        assert!(!Approved.can_transition_to(Executing));
+        assert!(!RecoveryRequired.can_transition_to(Completed));
+
+        assert!(Draft.can_cancel_safely());
+        assert!(Revalidating.can_cancel_safely());
+        assert!(!Executing.can_cancel_safely());
+        assert!(!Verifying.can_cancel_safely());
     }
 }
