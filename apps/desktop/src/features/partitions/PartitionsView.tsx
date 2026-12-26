@@ -447,8 +447,8 @@ export function PartitionsView() {
 
       {/* Disk Selector & Visual Partition Map */}
       <div className="xv-panel d-flex flex-column gap-3">
-        <div className="row g-3 align-items-end">
-          <div className="col-lg-8">
+        <div className="d-flex flex-wrap align-items-end gap-3">
+          <div style={{ flex: "1 1 320px", minWidth: 0 }}>
             <label htmlFor="part-disk-select" className="xv-section-label mb-2 d-block">
               Target Physical Disk (System Disks Hard-Blocked)
             </label>
@@ -481,10 +481,10 @@ export function PartitionsView() {
           </div>
 
           {selectedDisk && (
-            <div className="col-lg-4">
+            <div style={{ flex: "0 0 auto" }}>
               <div className="xv-section-label mb-2">Disk Summary</div>
-              <div className="xv-info-field">
-                <span className="fw-semibold small font-monospace">
+              <div className="xv-info-field px-3" style={{ gap: "0.75rem" }}>
+                <span className="fw-semibold small font-monospace text-nowrap">
                   {formatBytesGiB(selectedDisk.fingerprint.capacityBytes)} (
                   {(selectedDisk.fingerprint.capacityBytes / 1e9).toFixed(1)} GB)
                 </span>
