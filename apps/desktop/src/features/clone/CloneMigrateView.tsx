@@ -337,10 +337,11 @@ export function CloneMigrateView() {
                   setReport(null);
                 }}
               >
-                <div className="fw-semibold mb-1">OS Migration (Recommended)</div>
+                <div className="fw-semibold mb-1">OS Migration (File-Level · Recommended)</div>
                 <div className="small xv-text-secondary">
-                  Migrate Windows OS onto one or more internal/external SSDs or HDDs
-                  with isolated EFI/MSR/Recovery layout and fresh boot entries.
+                  Migrates a Windows OS volume via GPT layout + Robocopy + BCDBoot
+                  with isolated EFI/MSR/Recovery partitions. Not a raw sector clone;
+                  use WinPE for consistent live-OS snapshots.
                 </div>
               </button>
             </div>
@@ -355,9 +356,9 @@ export function CloneMigrateView() {
                   setReport(null);
                 }}
               >
-                <div className="fw-semibold mb-1">Multi-Disk Clone</div>
+                <div className="fw-semibold mb-1">Multi-Target Used-Space Migration</div>
                 <div className="small xv-text-secondary">
-                  Fan out a full used-space OS clone across multiple connected disks
+                  Fans out a file-level used-space OS migration across multiple connected disks
                   with isolated failure recovery per target.
                 </div>
               </button>

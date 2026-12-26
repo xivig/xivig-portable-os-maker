@@ -1525,4 +1525,143 @@ mod tests {
         let _ = fs::remove_dir_all(&dst_zip_dir);
         let _ = fs::remove_dir_all(&restore_dir);
     }
+
+    /// Minimal pure-Rust stored (method 0) ZIP builder strictly for adversarial security tests.
+    fn write_test_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let nb = name.as_bytes();
+            let crc = crc32(data);
+            let sz = data.len() as u32;
+            let offset = out.len() as u32;
+
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method: store
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&0u16.to_le_bytes()); // method
+            cd.extend_from_slice(&0u16.to_le_bytes()); // time
+            cd.extend_from_slice(&0u16.to_le_bytes()); // date
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&sz.to_le_bytes());
+            cd.extend_from_slice(&sz.to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk
+            cd.extend_from_slice(&0u16.to_le_bytes()); // int attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // ext attrs
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+        // End of central directory
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn rejects_adversarial_traversal_duplicate_corrupt_and_mismatched_archives() {
+        let dir = temp_dir("adv");
+        let dst = temp_dir("adv-dst");
+
+        // 1. Path traversal entry rejected before extraction.
+        let evil_zip = dir.join("evil-traversal.zip");
+        write_test_stored_zip(&evil_zip, &[("../escaped.txt", b"pwned")]);
+        assert!(restore_drive_backup_root(&evil_zip, &dst, true, false, |_| {}).is_err());
+        assert!(!dst.parent().unwrap().join("escaped.txt").exists());
+
+        // 2. Duplicate normalized paths (case-insensitive on Windows).
+        let dup_zip = dir.join("dup.zip");
+        write_test_stored_zip(
+            &dup_zip,
+            &[("XIVIG/file.txt", b"one"), ("xivig/FILE.TXT", b"two")],
+        );
+        assert!(inspect_zip_backup(&dup_zip).is_err());
+
+        // 3. Corrupted payload fails SHA-256 verification inside staging without committing.
+        let corrupt_zip = dir.join("corrupt.zip");
+        let mut files = BTreeMap::new();
+        files.insert(
+            "XIVIG/data.bin".to_string(),
+            BackupFileEntry {
+                size: 5,
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_string(),
+            },
+        );
+        let manifest = BackupManifest {
+            format: BACKUP_FORMAT_V1.to_string(),
+            label: "XIVIG".to_string(),
+            fs: "EXFAT".to_string(),
+            has_ventoy: false,
+            has_xivig: true,
+            file_count: 1,
+            total_bytes: 5,
+            files,
+        };
+        let m_bytes = serde_json::to_vec(&manifest).unwrap();
+        write_test_stored_zip(
+            &corrupt_zip,
+            &[
+                (BACKUP_MANIFEST_NAME, &m_bytes),
+                ("XIVIG/data.bin", b"HELLO"),
+            ],
+        );
+        assert!(restore_drive_backup_root(&corrupt_zip, &dst, true, false, |_| {}).is_err());
+        assert!(!dst.join("XIVIG").join("data.bin").exists());
+
+        // 4. Extra unlisted archive file vs manifest rejected.
+        let extra_zip = dir.join("extra.zip");
+        write_test_stored_zip(
+            &extra_zip,
+            &[
+                (BACKUP_MANIFEST_NAME, &m_bytes),
+                ("XIVIG/data.bin", b"HELLO"),
+                ("XIVIG/sneaky.bin", b"EXTRA"),
+            ],
+        );
+        assert!(inspect_zip_backup(&extra_zip).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dst);
+    }
 }

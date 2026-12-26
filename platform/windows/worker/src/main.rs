@@ -636,7 +636,8 @@ fn run_request(
             );
             confirm_elevated_destructive_op("Confirm Real Partition Operation", &details)?;
 
-            let report = execute_partition_operation_streaming(
+            let pre_part_count = disk.partitions.len();
+            let mut report = execute_partition_operation_streaming(
                 &storage,
                 &plan,
                 false,
@@ -645,6 +646,15 @@ fn run_request(
                 Some(cancel),
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
             )?;
+            if let Ok(post_disk) = storage.revalidate_identity(&disk.fingerprint) {
+                let (ok, note) = windows_engine::verify_partition_operation_result(
+                    &post_disk,
+                    &action,
+                    pre_part_count,
+                );
+                report.verified = ok;
+                report.verification_note = note;
+            }
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
         }
