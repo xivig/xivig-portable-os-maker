@@ -15,5 +15,5 @@ pnpm typecheck
 pnpm test
 pnpm build
 cargo fmt --all -- --check
-cargo test --workspace --exclude xivig-portableos-desktop
+cargo test --workspace --exclude xivig-os-studio-desktop
 ```

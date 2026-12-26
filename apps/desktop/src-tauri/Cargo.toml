@@ -1,11 +1,11 @@
 [package]
-name = "xivig-portableos-desktop"
+name = "xivig-os-studio-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lib]
-name = "xivig_portableos_desktop_lib"
+name = "xivig_os_studio_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [lints]

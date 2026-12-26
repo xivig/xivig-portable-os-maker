@@ -46,7 +46,7 @@
       }
     },
     "resources": {
-      "../../../target/release/portableos-worker.exe": "portableos-worker.exe"
+      "../../../target/release/xivig-os-worker.exe": "xivig-os-worker.exe"
     }
   }
 }

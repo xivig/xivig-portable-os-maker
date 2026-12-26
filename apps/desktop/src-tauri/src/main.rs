@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    xivig_portableos_desktop_lib::run();
+    xivig_os_studio_desktop_lib::run();
 }

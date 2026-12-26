@@ -1,8 +1,8 @@
 # Read-only post-install smoke test for Xivig OS Studio (run after NSIS or MSI install in a clean VM)
 # Verifies:
-# 1. Desktop executable & portableos-worker.exe exist at the expected install/resource location.
+# 1. Desktop executable & xivig-os-worker.exe exist at the expected install/resource location.
 # 2. Both pass Authenticode & optional pinned publisher thumbprint verification.
-# 3. Direct unauthenticated launch of portableos-worker.exe is REJECTED (non-zero exit code).
+# 3. Direct unauthenticated launch of xivig-os-worker.exe is REJECTED (non-zero exit code).
 param(
     [string]$InstallDir = "$env:LOCALAPPDATA\Xivig OS Studio",
     [string]$ExpectedThumbprint = "",
@@ -11,19 +11,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$desktop = Join-Path $InstallDir "xivig-portableos-desktop.exe"
-$workerRoot = Join-Path $InstallDir "portableos-worker.exe"
-$workerRes = Join-Path $InstallDir "resources\portableos-worker.exe"
+$desktop = Join-Path $InstallDir "xivig-os-studio-desktop.exe"
+$workerRoot = Join-Path $InstallDir "xivig-os-worker.exe"
+$workerRes = Join-Path $InstallDir "resources\xivig-os-worker.exe"
 $worker = if (Test-Path -LiteralPath $workerRoot) {
     $workerRoot
 } elseif (Test-Path -LiteralPath $workerRes) {
     $workerRes
 } else {
-    throw "FAIL: portableos-worker.exe not found in `$InstallDir` or `$InstallDir\resources`."
+    throw "FAIL: xivig-os-worker.exe not found in `$InstallDir` or `$InstallDir\resources`."
 }
 
 if (-not (Test-Path -LiteralPath $desktop)) {
-    throw "FAIL: xivig-portableos-desktop.exe not found at `$desktop`."
+    throw "FAIL: xivig-os-studio-desktop.exe not found at `$desktop`."
 }
 
 Write-Output "OK  Desktop: $desktop"
@@ -48,7 +48,7 @@ if (-not $AllowUnsignedDevBuild) {
 # Confirm worker refuses direct unauthenticated invocation (zero disk writes).
 $p = Start-Process -FilePath $worker -ArgumentList @("--request-id", "bad", "--key-pipe", "wrong") -NoNewWindow -Wait -PassThru
 if ($p.ExitCode -eq 0) {
-    throw "FAIL: portableos-worker.exe accepted an invalid direct invocation!"
+    throw "FAIL: xivig-os-worker.exe accepted an invalid direct invocation!"
 }
 Write-Output "OK  Worker rejected direct unauthenticated invocation (exit $($p.ExitCode))."
 Write-Output "Installed-worker smoke test PASSED."

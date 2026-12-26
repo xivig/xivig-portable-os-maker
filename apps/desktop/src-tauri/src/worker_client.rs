@@ -1,4 +1,4 @@
-//! Hardened zero-file IPC client launcher for `portableos-worker.exe`.
+//! Hardened zero-file IPC client launcher for `xivig-os-worker.exe`.
 //!
 //! Security guarantees (zero `unsafe` Rust):
 //! - Authenticode signature verification before UAC elevation:
@@ -197,7 +197,7 @@ pub fn inspect_worker_diagnostics(app: &tauri::AppHandle) -> WorkerDiagnostics {
 
 /// Single worker-location contract (`HIGH-03` & `CRITICAL-01`):
 /// 1. Check Tauri's managed resource directory (`BaseDirectory::Resource` / `app.path().resource_dir()`)
-///    where NSIS and MSI install `portableos-worker.exe`.
+///    where NSIS and MSI install `xivig-os-worker.exe`.
 /// 2. Fall back to the directory containing the running executable (for portable/dev builds in `target/release/`).
 pub fn locate_worker_binary(app: Option<&tauri::AppHandle>) -> Result<PathBuf, PortableOsError> {
     let mut searched = Vec::new();
@@ -205,7 +205,7 @@ pub fn locate_worker_binary(app: Option<&tauri::AppHandle>) -> Result<PathBuf, P
     if let Some(handle) = app {
         use tauri::Manager;
         if let Ok(res_dir) = handle.path().resource_dir() {
-            let candidate = res_dir.join("portableos-worker.exe");
+            let candidate = res_dir.join("xivig-os-worker.exe");
             if candidate.is_file() {
                 return Ok(candidate);
             }
@@ -219,14 +219,14 @@ pub fn locate_worker_binary(app: Option<&tauri::AppHandle>) -> Result<PathBuf, P
     let dir = exe.parent().ok_or_else(|| {
         PortableOsError::StorageReadError("cannot resolve executable directory".to_string())
     })?;
-    let sibling = dir.join("portableos-worker.exe");
+    let sibling = dir.join("xivig-os-worker.exe");
     if sibling.is_file() {
         return Ok(sibling);
     }
     searched.push(sibling.display().to_string());
 
     Err(PortableOsError::SafetyViolation(format!(
-        "Privileged worker `portableos-worker.exe` not found in expected paths: {}",
+        "Privileged worker `xivig-os-worker.exe` not found in expected paths: {}",
         searched.join(", ")
     )))
 }
@@ -273,24 +273,24 @@ fn check_worker_signature_policy(
         "NotSigned" => {
             if must_be_signed {
                 Err(PortableOsError::SafetyViolation(
-                    "Refusing to elevate unsigned portableos-worker.exe (signed worker required)"
+                    "Refusing to elevate unsigned xivig-os-worker.exe (signed worker required)"
                         .to_string(),
                 ))
             } else {
                 tracing::warn!(
-                    "portableos-worker.exe is unsigned (dev build; pin XIVIG_WORKER_CERT_THUMBPRINT + --features require-signed-worker for production)"
+                    "xivig-os-worker.exe is unsigned (dev build; pin XIVIG_WORKER_CERT_THUMBPRINT + --features require-signed-worker for production)"
                 );
                 Ok(())
             }
         }
         other => Err(PortableOsError::SafetyViolation(format!(
-            "Refusing to elevate portableos-worker.exe with invalid signature status: `{other}`"
+            "Refusing to elevate xivig-os-worker.exe with invalid signature status: `{other}`"
         ))),
     }
 }
 
 /// Checks the Authenticode signature status (and pinned publisher certificate thumbprint via
-/// `XIVIG_WORKER_CERT_THUMBPRINT`) of `portableos-worker.exe` before UAC elevation.
+/// `XIVIG_WORKER_CERT_THUMBPRINT`) of `xivig-os-worker.exe` before UAC elevation.
 #[cfg(windows)]
 fn verify_worker_authenticode_status(path: &Path) -> Result<(), PortableOsError> {
     let escaped = path.to_string_lossy().replace('\'', "''");
@@ -321,7 +321,7 @@ fn verify_worker_authenticode_status(_path: &Path) -> Result<(), PortableOsError
     Ok(())
 }
 
-/// Runs a single approved, full-request HMAC-authenticated operation inside `portableos-worker.exe`.
+/// Runs a single approved, full-request HMAC-authenticated operation inside `xivig-os-worker.exe`.
 ///
 /// Key, request JSON, progress events, and final completion result ALL travel strictly in memory
 /// over a single-instance, Admin/SYSTEM-only bidirectional Named Pipe verified against the

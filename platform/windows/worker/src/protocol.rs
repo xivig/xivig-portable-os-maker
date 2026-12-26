@@ -6,7 +6,7 @@ use windows_engine::CloneMode;
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::PartitionAction;
 
-/// Strictly minimal, untrusted intent payloads accepted by `portableos-worker.exe`.
+/// Strictly minimal, untrusted intent payloads accepted by `xivig-os-worker.exe`.
 ///
 /// Strict 1.0 scope: `CloneMigrate` and `PartitionOp` are compiled out unless
 /// `--features experimental-destructive-tools` is explicitly enabled.
@@ -92,7 +92,7 @@ pub struct WorkerJobResult {
     pub result_mac_hex: String,
 }
 
-/// Framed message sent from `portableos-worker.exe` back to the launcher over the
+/// Framed message sent from `xivig-os-worker.exe` back to the launcher over the
 /// Admin/SYSTEM-only bidirectional Named Pipe — zero progress or result files on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "kebab-case")]

@@ -441,7 +441,7 @@ export function PartitionsView() {
         >
           <strong>Least-Privilege Mode:</strong> The UI stays unelevated. Real writes
           issue a single-use approval token and elevate only{" "}
-          <code>portableos-worker.exe</code>.
+          <code>xivig-os-worker.exe</code>.
         </div>
       )}
 

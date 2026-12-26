@@ -1,8 +1,8 @@
 ﻿# Reproducible clean release build & single-sign contract for Xivig OS Studio
 # Explicit 10-step contract (every binary signed EXACTLY ONCE — zero double-signing, zero patching):
 # 0. Validate production signing inputs & clean stale bundle/installer outputs
-# 1. Build `portableos-worker.exe` -> sign ONCE & verify
-# 2. Build `xivig-portableos-desktop.exe` (`tauri build --no-bundle`) -> sign ONCE & verify
+# 1. Build `xivig-os-worker.exe` -> sign ONCE & verify
+# 2. Build `xivig-os-studio-desktop.exe` (`tauri build --no-bundle`) -> sign ONCE & verify
 # 3. Copy signed desktop exe to `Xivig-OS-Studio-<version>.exe` -> record exact final SHA-256 hashes
 # 4. Package with `tauri bundle --bundles nsis,msi --no-binary-patching --no-sign`
 # 5. Extract MSI (via msiexec /a) AND NSIS (via 7z.exe, mandatory in production)
@@ -32,8 +32,8 @@ if ([string]::IsNullOrWhiteSpace($productName) -or [string]::IsNullOrWhiteSpace(
 }
 $portableExeName = ($productName -replace '\s+', '-') + "-$appVersion.exe"
 $portableExe = "target\release\$portableExeName"
-$desktopExe = "target\release\xivig-portableos-desktop.exe"
-$workerExe = "target\release\portableos-worker.exe"
+$desktopExe = "target\release\xivig-os-studio-desktop.exe"
+$workerExe = "target\release\xivig-os-worker.exe"
 $nsisInstaller = "target\release\bundle\nsis\${productName}_${appVersion}_x64-setup.exe"
 $msiInstaller = "target\release\bundle\msi\${productName}_${appVersion}_x64_en-US.msi"
 Write-Output "[0/7] Release target: $productName v$appVersion ($($tauriConf.identifier))"
@@ -193,13 +193,13 @@ function Invoke-CodeSign {
     Assert-ValidSignature -TargetPath $TargetPath
 }
 
-Write-Output "[1/7] Building & signing portableos-worker.exe ONCE (features: $(if ($workerFeatures.Count -gt 0) { $workerFeatures -join ',' } else { 'default' }))..."
-$workerCargoArgs = "cargo build --release -p portableos-worker --offline"
+Write-Output "[1/7] Building & signing xivig-os-worker.exe ONCE (features: $(if ($workerFeatures.Count -gt 0) { $workerFeatures -join ',' } else { 'default' }))..."
+$workerCargoArgs = "cargo build --release -p xivig-os-worker --offline"
 if ($workerFeatures.Count -gt 0) {
     $workerCargoArgs += " --features " + ($workerFeatures -join ",")
 }
 cmd.exe /c "call ""$vsDevCmd"" -arch=x64 -no_logo && $workerCargoArgs"
-if ($LASTEXITCODE -ne 0) { throw "portableos-worker release build failed" }
+if ($LASTEXITCODE -ne 0) { throw "xivig-os-worker release build failed" }
 if (-not (Test-Path $workerExe)) { throw "RELEASE BLOCKED: Missing $workerExe after build" }
 Invoke-CodeSign -TargetPath $workerExe
 $expectedWorkerHash = (Get-FileHash -LiteralPath $workerExe -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -241,11 +241,11 @@ Invoke-CodeSign -TargetPath $msiInstaller
 Write-Output "[5/7] Verifying MSI extracted payload (exact worker + desktop SHA-256 & signatures)..."
 $wixManifest = "target\release\wix\x64\main.wxs"
 $nsisManifest = "target\release\nsis\x64\installer.nsi"
-if (-not (Test-Path $wixManifest) -or -not (Select-String -Path $wixManifest -Pattern 'Name="portableos-worker\.exe"' -Quiet)) {
-    throw "RELEASE BLOCKED: portableos-worker.exe destination missing from WiX MSI manifest ($wixManifest)."
+if (-not (Test-Path $wixManifest) -or -not (Select-String -Path $wixManifest -Pattern 'Name="xivig-os-worker\.exe"' -Quiet)) {
+    throw "RELEASE BLOCKED: xivig-os-worker.exe destination missing from WiX MSI manifest ($wixManifest)."
 }
-if (-not (Test-Path $nsisManifest) -or -not (Select-String -Path $nsisManifest -Pattern 'File /a "/oname=portableos-worker\.exe"' -Quiet)) {
-    throw "RELEASE BLOCKED: portableos-worker.exe root destination missing from NSIS installer manifest ($nsisManifest)."
+if (-not (Test-Path $nsisManifest) -or -not (Select-String -Path $nsisManifest -Pattern 'File /a "/oname=xivig-os-worker\.exe"' -Quiet)) {
+    throw "RELEASE BLOCKED: xivig-os-worker.exe root destination missing from NSIS installer manifest ($nsisManifest)."
 }
 
 $extractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("xivig-msi-verify-" + [guid]::NewGuid().ToString("N"))
@@ -258,8 +258,8 @@ try {
     if ($p.ExitCode -ne 0) {
         throw "RELEASE BLOCKED: msiexec payload extraction failed (exit $($p.ExitCode))."
     }
-    $msiWorkers = @(Get-ChildItem -Path $extractDir -Recurse -Filter "portableos-worker.exe")
-    $msiDesktops = @(Get-ChildItem -Path $extractDir -Recurse -Filter "xivig-portableos-desktop.exe")
+    $msiWorkers = @(Get-ChildItem -Path $extractDir -Recurse -Filter "xivig-os-worker.exe")
+    $msiDesktops = @(Get-ChildItem -Path $extractDir -Recurse -Filter "xivig-os-studio-desktop.exe")
     if ($msiWorkers.Count -ne 1 -or $msiDesktops.Count -ne 1) {
         throw "RELEASE BLOCKED: Extracted MSI must contain exactly 1 worker (found $($msiWorkers.Count)) and 1 desktop (found $($msiDesktops.Count))."
     }
@@ -297,8 +297,8 @@ if ($sevenZip) {
         if ($LASTEXITCODE -ne 0) {
             throw "RELEASE BLOCKED: 7z extraction of NSIS installer failed (exit $LASTEXITCODE)."
         }
-        $nsisWorkers = @(Get-ChildItem -Path $nsisExtractDir -Recurse -Filter "portableos-worker.exe")
-        $nsisDesktops = @(Get-ChildItem -Path $nsisExtractDir -Recurse -Filter "xivig-portableos-desktop.exe")
+        $nsisWorkers = @(Get-ChildItem -Path $nsisExtractDir -Recurse -Filter "xivig-os-worker.exe")
+        $nsisDesktops = @(Get-ChildItem -Path $nsisExtractDir -Recurse -Filter "xivig-os-studio-desktop.exe")
         if ($nsisWorkers.Count -ne 1 -or $nsisDesktops.Count -ne 1) {
             throw "RELEASE BLOCKED: Extracted NSIS must contain exactly 1 worker (found $($nsisWorkers.Count)) and 1 desktop (found $($nsisDesktops.Count))."
         }

@@ -476,7 +476,7 @@ export function DeployView() {
         >
           <strong>Least-Privilege Mode:</strong> The UI runs unelevated. Clicking{" "}
           <strong>Execute</strong> issues a one-time backend approval token and prompts
-          UAC only for the scoped <code>portableos-worker.exe</code> helper.
+          UAC only for the scoped <code>xivig-os-worker.exe</code> helper.
         </div>
       )}
 

@@ -561,7 +561,7 @@ pub async fn run_windows_real(
         let _ = &cancel;
 
         // CRITICAL-02: Every real disk write executes STRICTLY through the scoped
-        // privileged worker binary (`portableos-worker.exe`) — never directly in-process.
+        // privileged worker binary (`xivig-os-worker.exe`) — never directly in-process.
         let result = run_elevated_worker_cancellable(
             Some(&app),
             "win-deploy",

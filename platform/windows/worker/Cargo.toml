@@ -1,5 +1,5 @@
 [package]
-name = "portableos-worker"
+name = "xivig-os-worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,7 +14,7 @@ experimental-destructive-tools = ["partition-utility-real"]
 worker-native-confirm = []
 
 [[bin]]
-name = "portableos-worker"
+name = "xivig-os-worker"
 path = "src/main.rs"
 
 [build-dependencies]

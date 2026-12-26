@@ -10,7 +10,7 @@ A Windows and Linux operating system deployment, multi-disk cloning/migration, a
 - **Concurrent Multi-Disk Clone & OS Migration:** Plan and dry-run 1-to-many cloning/migration across internal (SATA/NVMe) and external (USB HDD/SSD) disks with strictly disjoint drive-letter allocation, serialized `diskpart.exe` partitioning, and bounded concurrent `robocopy.exe` + `bcdboot.exe /p` execution (`1..=4`, default `2`). *(Real execution stays gated behind `--features experimental-destructive-tools`.)*
 - **Partition Utility (Real Mode):** Create, format, resize (shrink/extend), delete, convert (GPT/MBR), assign/remove drive letters, or clean non-system disks (including removable USB flash/SD media) through the signed privileged worker with upfront `FAT32 > 32 GiB` and non-empty GPT/MBR conversion checks plus USB `no volume selected` recovery.
 - **Hot-Plug Disk Detection:** Automatic 4-second visible-window polling and window-focus refresh (paused cleanly during real writes).
-- **Least-Privilege Security Architecture:** The UI always runs unelevated. Destructive operations execute exclusively inside `portableos-worker.exe` (windowless, icon-embedded) over single-instance Admin/SYSTEM-only Named Pipes with ephemeral 256-bit CSPRNG HMAC-SHA256 authentication, client-PID verification, single-use `ApprovalStore` tokens, canonical full-plan digests, typed DiskPart validation, and HMAC-authenticated cancellation.
+- **Least-Privilege Security Architecture:** The UI always runs unelevated. Destructive operations execute exclusively inside `xivig-os-worker.exe` (windowless, icon-embedded) over single-instance Admin/SYSTEM-only Named Pipes with ephemeral 256-bit CSPRNG HMAC-SHA256 authentication, client-PID verification, single-use `ApprovalStore` tokens, canonical full-plan digests, typed DiskPart validation, and HMAC-authenticated cancellation.
 - **Tamper-Evident Audit & Recovery:** SHA-256 hash-chained local history (`%LOCALAPPDATA%\XivigOSStudio\jobs.jsonl`), durable stage checkpoints (`checkpoints.jsonl`), and actionable interruption diagnoses.
 
 ## Monorepo Architecture
@@ -56,8 +56,8 @@ For local unsigned development builds only:
 
 | Artifact | Path | Notes |
 | --- | --- | --- |
-| Portable Executable | `target/release/Xivig-OS-Studio-1.1.0.exe` | Signed copy of `xivig-portableos-desktop.exe` |
-| Privileged Worker | `target/release/portableos-worker.exe` | Bundled resource, embedded `icon.ico` |
+| Portable Executable | `target/release/Xivig-OS-Studio-1.1.0.exe` | Signed copy of `xivig-os-studio-desktop.exe` |
+| Privileged Worker | `target/release/xivig-os-worker.exe` | Bundled resource, embedded `icon.ico` |
 | NSIS Installer | `target/release/bundle/nsis/Xivig OS Studio_1.1.0_x64-setup.exe` | Custom `installerIcon` / `uninstallerIcon` |
 | MSI Installer | `target/release/bundle/msi/Xivig OS Studio_1.1.0_x64_en-US.msi` | Shortcut & ARP icon embedded (Windows shows standard `.msi` icon in Explorer) |
 | Checksums & Manifest | `target/release/bundle/SHA256SUMS.txt`, `release-manifest.json` | Verified by `scripts/verify-release-checksums.ps1` |
@@ -66,9 +66,9 @@ For local unsigned development builds only:
 
 | Feature | Default | Description |
 | --- | --- | --- |
-| `partition-utility-real` | **On** | Enables real-mode standalone Partition Utility via `portableos-worker.exe`. |
+| `partition-utility-real` | **On** | Enables real-mode standalone Partition Utility via `xivig-os-worker.exe`. |
 | `experimental-destructive-tools` | Off | Enables real-mode single- and multi-disk Clone & Migrate execution. |
-| `require-signed-worker` | Off (On in release script) | Fails closed if `portableos-worker.exe` is unsigned or publisher thumbprint mismatches. |
+| `require-signed-worker` | Off (On in release script) | Fails closed if `xivig-os-worker.exe` is unsigned or publisher thumbprint mismatches. |
 | `worker-native-confirm` | Off | Re-enables extra PowerShell `MessageBox::Show` confirmation inside the worker. |
 | `demo-fixtures` | Off | Includes simulated image fixtures (blocked from real destructive execution). |
 

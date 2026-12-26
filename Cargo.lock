@@ -2356,23 +2356,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "portableos-worker"
-version = "1.1.0"
-dependencies = [
- "portableos-core",
- "portableos-errors",
- "portableos-models",
- "portableos-planner",
- "portableos-security",
- "portableos-storage",
- "portableos-win-storage",
- "serde",
- "serde_json",
- "tauri-winres",
- "windows-engine",
-]
-
-[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4251,7 +4234,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "xivig-portableos-desktop"
+name = "xivig-os-studio-desktop"
 version = "1.1.0"
 dependencies = [
  "linux-engine",
@@ -4272,6 +4255,23 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tracing",
+ "windows-engine",
+]
+
+[[package]]
+name = "xivig-os-worker"
+version = "1.1.0"
+dependencies = [
+ "portableos-core",
+ "portableos-errors",
+ "portableos-models",
+ "portableos-planner",
+ "portableos-security",
+ "portableos-storage",
+ "portableos-win-storage",
+ "serde",
+ "serde_json",
+ "tauri-winres",
  "windows-engine",
 ]
 

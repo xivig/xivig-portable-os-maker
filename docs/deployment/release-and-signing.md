@@ -4,7 +4,7 @@
 - Frontend bundle built via Vite 6 production mode (`apps/desktop/dist`).
 - Rust shell compiled in `--release` profile via Tauri 2 + MSVC `14.52.37025`.
 - Produces both:
-  - **Portable executable:** `target/release/xivig-portableos-desktop.exe`
+  - **Portable executable:** `target/release/xivig-os-studio-desktop.exe`
   - **Windows NSIS installer:** `target/release/bundle/nsis/Xivig PortableOS_1.0.0_x64-setup.exe`
   - **Windows MSI installer:** `target/release/bundle/msi/Xivig PortableOS_1.0.0_x64_en-US.msi`
 

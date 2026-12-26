@@ -86,7 +86,7 @@ fn ensure_elevated() -> Result<(), PortableOsError> {
     let t = sample_system_telemetry()?;
     if !t.is_elevated {
         return Err(PortableOsError::SafetyViolation(
-            "portableos-worker.exe must run elevated (refusing direct unelevated invocation)"
+            "xivig-os-worker.exe must run elevated (refusing direct unelevated invocation)"
                 .to_string(),
         ));
     }
@@ -705,7 +705,7 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 5 || args[1] != "--request-id" || args[3] != "--key-pipe" {
-        eprintln!("Usage: portableos-worker.exe --request-id <alnum-id> --key-pipe xivig-key-<id>");
+        eprintln!("Usage: xivig-os-worker.exe --request-id <alnum-id> --key-pipe xivig-key-<id>");
         std::process::exit(2);
     }
 

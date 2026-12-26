@@ -9,7 +9,7 @@ fn main() {
             res.set("FileDescription", "Xivig OS Studio Privileged Worker");
             res.set("ProductName", "Xivig OS Studio");
             if let Err(err) = res.compile() {
-                println!("cargo:warning=Could not embed icon into portableos-worker.exe: {err}");
+                println!("cargo:warning=Could not embed icon into xivig-os-worker.exe: {err}");
             }
         }
     }

@@ -318,7 +318,7 @@ export function CloneMigrateView() {
         >
           <strong>Least-Privilege Mode:</strong> The UI stays unelevated. Real
           multi-disk execution issues a single-use batch approval bound to every
-          target fingerprint and elevates only <code>portableos-worker.exe</code>.
+          target fingerprint and elevates only <code>xivig-os-worker.exe</code>.
         </div>
       )}
 

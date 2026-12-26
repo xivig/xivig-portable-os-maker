@@ -27,7 +27,7 @@ Scope for branch **`feat/multi-disk-clone-migrate`** (based on RC 0.1):
 - [ ] Clean git commit created so `scripts/build-release.ps1` records `gitCommit` and `gitWorkingTreeClean: true`.
 - [ ] `scripts/build-release.ps1` passes `[0/7]`–`[7/7]` including **mandatory** MSI (`msiexec /a`) and NSIS (`7z.exe`) exact single-payload hash & signature verification.
 - [ ] `scripts/verify-release-checksums.ps1 -ExpectedThumbprint <40-hex>` passes for all 5 artifacts.
-- [ ] Install **MSI** on a clean Windows VM → confirm `get_worker_diagnostics` resolves `portableos-worker.exe`, signature/publisher pin accepted, direct unelevated launch exits `5`, and authenticated Named-Pipe IPC succeeds on UAC Accept (and cleanly aborts on UAC Reject).
+- [ ] Install **MSI** on a clean Windows VM → confirm `get_worker_diagnostics` resolves `xivig-os-worker.exe`, signature/publisher pin accepted, direct unelevated launch exits `5`, and authenticated Named-Pipe IPC succeeds on UAC Accept (and cleanly aborts on UAC Reject).
 - [ ] Repeat the installed smoke test for **NSIS** on a clean Windows VM.
 - [ ] Run elevated `scripts/test-vhdx-safe.ps1 -VerifyGptLayout` and confirm 4-partition GPT layout (`100 MiB` FAT32 ESP, `16 MiB` MSR, NTFS OS, NTFS WinRE with recovery GUID/attributes).
 - [ ] Exercise interruption/recovery scenarios (worker termination during DISM, target disconnect, insufficient disk space, BCDBoot failure) and confirm `RecoveryRequired` + last confirmed stage + live disk check in the Recovery view.
