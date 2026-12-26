@@ -305,7 +305,7 @@ export function DashboardView() {
                 ? "Querying physical disks via read-only Windows Storage CIM…"
                 : tauriAvailable
                   ? "No disks returned yet. Click Refresh Live Data or check elevated permissions."
-                  : "Launch Xivig PortableOS desktop (.exe) to inspect real connected storage devices."}
+                  : "Launch Xivig OS Studio desktop (.exe) to inspect real connected storage devices."}
             </div>
           </div>
         ) : (
@@ -422,7 +422,7 @@ export function DashboardView() {
               <p className="small xv-text-secondary mb-3">
                 {telemetry
                   ? `Last live sample: ${telemetry.sampledAtUtc}`
-                  : "Audit records persist to %LOCALAPPDATA%\\XivigPortableOS\\jobs.jsonl."}
+                  : "Audit records persist to %LOCALAPPDATA%\\XivigOSStudio\\jobs.jsonl."}
               </p>
             </div>
             <div className="d-flex gap-2">

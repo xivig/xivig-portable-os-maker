@@ -180,7 +180,7 @@ pub fn generate_gpt_diskpart_script_with_strategy_and_letters(
 
     let mut lines = vec![
         format!(
-            "REM Xivig PortableOS Generated GPT Script (plan: {}, mode: {})",
+            "REM Xivig OS Studio Generated GPT Script (plan: {}, mode: {})",
             plan.plan_id,
             if is_removable_flash {
                 "removable-flash-safe"

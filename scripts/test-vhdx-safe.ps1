@@ -1,4 +1,4 @@
-﻿# Safe Disposable VHDX Storage Test Harness for Xivig PortableOS
+﻿# Safe Disposable VHDX Storage Test Harness for Xivig OS Studio
 # Creates a temporary 64 GB dynamic VHDX in %TEMP%, attaches it, verifies Windows CIM
 # enumeration (confirming GPT/MBR, non-system, and FixedGpt classification), optionally
 # validates a full 100 MiB ESP + 16 MiB MSR + NTFS OS + 1024 MiB WinRE GPT layout on the
@@ -42,7 +42,7 @@ $scriptOwned = $false
 Write-Output "[1/4] Creating disposable ${SizeGB} GB dynamic VHDX: $vhdxPath"
 
 $diskpartCreate = @"
-REM Xivig PortableOS disposable VHDX test
+REM Xivig OS Studio disposable VHDX test
 create vdisk file="$vhdxPath" maximum=$($SizeGB * 1024) type=expandable
 select vdisk file="$vhdxPath"
 attach vdisk
@@ -79,7 +79,7 @@ try {
         }
         Write-Output "[3/4] Testing GPT layout (100 MiB ESP + 16 MiB MSR + OS + 1024 MiB WinRE) on VHDX Disk $($liveCheck.Number)..."
         $gptTest = @"
-REM Xivig PortableOS disposable VHDX GPT layout test
+REM Xivig OS Studio disposable VHDX GPT layout test
 select disk $($liveCheck.Number)
 clean
 convert gpt

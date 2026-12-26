@@ -257,7 +257,7 @@ pub fn is_flash_model_signature(model: &str) -> bool {
 pub fn check_v1_target_media_policy(disk: &DiskInfo) -> Result<(), PortableOsError> {
     if disk.is_removable {
         return Err(PortableOsError::SafetyViolation(format!(
-            "Disk {} ({}) is marked removable/ambiguous and is excluded from Xivig PortableOS 1.0 (use a verified internal or external HDD/SSD).",
+            "Disk {} ({}) is marked removable/ambiguous and is excluded from Xivig OS Studio OS deployment (use a verified internal or external HDD/SSD).",
             disk.fingerprint.disk_number, disk.fingerprint.model
         )));
     }

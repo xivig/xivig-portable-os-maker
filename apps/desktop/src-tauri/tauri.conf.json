@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Xivig PortableOS",
+  "productName": "Xivig OS Studio",
   "version": "1.1.0",
-  "identifier": "com.xivig.portableos",
+  "identifier": "com.xivig.osstudio",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Xivig PortableOS",
+        "title": "Xivig OS Studio",
         "width": 1240,
         "height": 800,
         "minWidth": 960,
@@ -28,14 +28,23 @@
     "active": true,
     "targets": ["nsis", "msi"],
     "publisher": "Xivig",
-    "shortDescription": "Conventional Windows and native Linux deployment utility",
-    "longDescription": "Xivig PortableOS inspects storage devices safely, plans GPT/UEFI deployments, and manages conventional Windows and native Linux installations in read-only-first architecture.",
+    "shortDescription": "Conventional OS deployment, disk cloning, migration, and partition utility",
+    "longDescription": "Xivig OS Studio inspects storage devices safely, plans GPT/UEFI deployments, clones and migrates OS disks, and manages partitions with a least-privilege architecture.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
+      },
+      "wix": {
+        "language": ["en-US"]
+      }
+    },
     "resources": {
       "../../../target/release/portableos-worker.exe": "portableos-worker.exe"
     }

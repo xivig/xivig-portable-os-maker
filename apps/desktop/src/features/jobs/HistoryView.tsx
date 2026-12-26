@@ -21,7 +21,7 @@ export function HistoryView() {
           <div className="xv-eyebrow">Audit Trail</div>
           <h1 className="xv-page-title">Deployment History</h1>
           <p className="small xv-text-secondary mb-0 mt-1">
-            Live records loaded from <code>%LOCALAPPDATA%\XivigPortableOS\jobs.jsonl</code>.
+            Live records loaded from <code>%LOCALAPPDATA%\XivigOSStudio\jobs.jsonl</code>.
           </p>
         </div>
         <div className="d-flex align-items-center gap-2">

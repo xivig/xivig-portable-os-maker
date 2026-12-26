@@ -82,7 +82,7 @@ const ADDITIONAL_NAV: { id: NavSection; label: string }[] = [
   { id: "history", label: "Deployment History" },
   { id: "recovery", label: "Recovery" },
   { id: "settings", label: "Settings" },
-  { id: "about", label: "About Xivig PortableOS" },
+  { id: "about", label: "About Xivig OS Studio" },
 ];
 
 export function Sidebar() {
@@ -94,15 +94,15 @@ export function Sidebar() {
         <div className="xv-brand-logo-wrap">
           <img
             src="/app-icon.png"
-            alt="Xivig PortableOS"
+            alt="Xivig OS Studio"
             className="xv-brand-logo"
           />
         </div>
         <div className="min-w-0">
           <div className="xv-brand-title">Xivig</div>
           <div className="xv-brand-sub">
-            <span>PortableOS</span>
-            <span className="xv-version-pill">v1.0</span>
+            <span>OS Studio</span>
+            <span className="xv-version-pill">v1.1</span>
           </div>
         </div>
       </div>

@@ -1,10 +1,10 @@
-# Read-only post-install smoke test for Xivig PortableOS (run after NSIS or MSI install in a clean VM)
+# Read-only post-install smoke test for Xivig OS Studio (run after NSIS or MSI install in a clean VM)
 # Verifies:
 # 1. Desktop executable & portableos-worker.exe exist at the expected install/resource location.
 # 2. Both pass Authenticode & optional pinned publisher thumbprint verification.
 # 3. Direct unauthenticated launch of portableos-worker.exe is REJECTED (non-zero exit code).
 param(
-    [string]$InstallDir = "$env:LOCALAPPDATA\Xivig PortableOS",
+    [string]$InstallDir = "$env:LOCALAPPDATA\Xivig OS Studio",
     [string]$ExpectedThumbprint = "",
     [switch]$AllowUnsignedDevBuild
 )

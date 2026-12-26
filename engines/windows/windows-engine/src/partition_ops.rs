@@ -171,7 +171,7 @@ pub fn build_partition_operation_plan(
     let is_removable = disk.is_removable;
     let mut warnings = Vec::new();
     let mut lines = vec![
-        format!("REM Xivig PortableOS Partition Utility (Disk {disk_num})"),
+        format!("REM Xivig OS Studio Partition Utility (Disk {disk_num})"),
         format!(
             "REM Verified Target: {} | serial={} | unique_id={}",
             disk.fingerprint.model,
@@ -516,7 +516,7 @@ fn build_format_followup_script(
         return None;
     }
     let mut lines = vec![
-        format!("REM Xivig PortableOS Partition Utility Follow-up (Disk {disk_number})"),
+        format!("REM Xivig OS Studio Partition Utility Follow-up (Disk {disk_number})"),
         format!("select disk {disk_number}"),
         format!("select partition {new_partition_number}"),
     ];

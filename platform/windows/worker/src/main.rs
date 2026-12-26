@@ -194,7 +194,7 @@ fn load_trusted_checksums() -> Vec<String> {
         return Vec::new();
     };
     let path = std::path::PathBuf::from(base)
-        .join("XivigPortableOS")
+        .join("XivigOSStudio")
         .join("trusted-checksums.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -447,7 +447,7 @@ fn run_request(
                 }
             };
             let details = format!(
-                "Xivig PortableOS Privileged Worker\n\nERASE ALL DATA on:\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n• Source: {}\n• SHA-256: {sha_status_line}\n• Edition: {}\n• Temp Drive Letters: ESP={esp_l}:, OS={os_l}:, WinRE={winre_l}:\n\nProceed with real disk write?",
+                "Xivig OS Studio Privileged Worker\n\nERASE ALL DATA on:\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n• Source: {}\n• SHA-256: {sha_status_line}\n• Edition: {}\n• Temp Drive Letters: ESP={esp_l}:, OS={os_l}:, WinRE={winre_l}:\n\nProceed with real disk write?",
                 disk.fingerprint.disk_number,
                 disk.fingerprint.model,
                 disk.fingerprint.serial.as_deref().unwrap_or("N/A"),
@@ -497,7 +497,7 @@ fn run_request(
             validate_diskpart_script(&plan.diskpart_script, Some(target.fingerprint.disk_number))?;
 
             let details = format!(
-                "Xivig PortableOS Privileged Worker\n\nERASE ALL DATA on target:\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n• Operation: {:?}\n\nProceed with real clone/migration?",
+                "Xivig OS Studio Privileged Worker\n\nERASE ALL DATA on target:\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n• Operation: {:?}\n\nProceed with real clone/migration?",
                 target.fingerprint.disk_number,
                 target.fingerprint.model,
                 target.fingerprint.serial.as_deref().unwrap_or("N/A"),
@@ -572,7 +572,7 @@ fn run_request(
                 ));
             }
             let details = format!(
-                "Xivig PortableOS Privileged Worker\n\nERASE ALL DATA on {} target disk(s):\n{}\n\nOperation: {:?} (max concurrency: {})\nProceed with multi-disk real clone/migration?",
+                "Xivig OS Studio Privileged Worker\n\nERASE ALL DATA on {} target disk(s):\n{}\n\nOperation: {:?} (max concurrency: {})\nProceed with multi-disk real clone/migration?",
                 plan.targets.len(),
                 target_lines.join("\n"),
                 mode,
@@ -627,7 +627,7 @@ fn run_request(
             validate_diskpart_script(&plan.diskpart_script, Some(disk.fingerprint.disk_number))?;
 
             let details = format!(
-                "Xivig PortableOS Privileged Worker\n\n{}\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n\nProceed with real partition change?",
+                "Xivig OS Studio Privileged Worker\n\n{}\n• Disk {}: {}\n• Serial: {}\n• Capacity: {:.2} GiB\n\nProceed with real partition change?",
                 plan.summary,
                 disk.fingerprint.disk_number,
                 disk.fingerprint.model,

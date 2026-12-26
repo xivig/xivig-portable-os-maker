@@ -9,7 +9,7 @@ export function AboutView({ appInfo }: AboutViewProps) {
     <div className="d-flex flex-column gap-4">
       <div>
         <div className="xv-eyebrow">Platform</div>
-        <h1 className="xv-page-title">About Xivig PortableOS</h1>
+        <h1 className="xv-page-title">About Xivig OS Studio</h1>
       </div>
 
       <div className="xv-hero-card d-flex flex-column gap-3">
@@ -17,13 +17,13 @@ export function AboutView({ appInfo }: AboutViewProps) {
           <div className="xv-brand-logo-wrap xv-brand-logo-wrap--lg">
             <img
               src="/app-icon.png"
-              alt="Xivig PortableOS"
+              alt="Xivig OS Studio"
               className="xv-brand-logo"
             />
           </div>
           <div>
             <div className="fw-bold fs-4 lh-1">
-              Xivig PortableOS{" "}
+              Xivig OS Studio{" "}
               <span className="xv-version-pill align-middle">
                 v{appInfo?.version ?? "1.1.0"}
               </span>

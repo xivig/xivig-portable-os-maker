@@ -52,7 +52,7 @@ const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
     subtitle: "Theme preferences & enforced safety guardrails",
   },
   about: {
-    title: "About Xivig PortableOS",
+    title: "About Xivig OS Studio",
     subtitle: "Platform architecture, engine stack & release scope",
   },
 };

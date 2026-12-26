@@ -62,21 +62,21 @@ fn audit_log_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("XivigPortableOS").join("jobs.jsonl")
+    base.join("XivigOSStudio").join("jobs.jsonl")
 }
 
 fn checkpoints_log_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("XivigPortableOS").join("checkpoints.jsonl")
+    base.join("XivigOSStudio").join("checkpoints.jsonl")
 }
 
 fn image_catalog_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("XivigPortableOS").join("images.json")
+    base.join("XivigOSStudio").join("images.json")
 }
 
 fn load_local_image_catalog() -> Vec<ImageMetadata> {
@@ -139,7 +139,7 @@ fn fast_scratch_dir() -> Option<String> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("XivigPortableOS").join("scratch");
+    let dir = base.join("XivigOSStudio").join("scratch");
     if std::fs::create_dir_all(&dir).is_ok() {
         Some(dir.to_string_lossy().to_string())
     } else {
@@ -812,7 +812,7 @@ pub async fn run_clone_migration(
             {
                 let _ = (&store, &source, &target, &typed_confirmation, &approval_id);
                 return Err(PortableOsError::SafetyViolation(
-                    "Real Clone & Migrate execution is disabled in Xivig PortableOS 1.0 (strict 1.0 scope). Rebuild with `--features experimental-destructive-tools` to enable."
+                    "Real Clone & Migrate execution is disabled in standard Xivig OS Studio builds. Rebuild with `--features experimental-destructive-tools` to enable."
                         .to_string(),
                 ));
             }

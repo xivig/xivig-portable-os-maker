@@ -129,7 +129,7 @@ fn mounted_manifest_path() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("XivigPortableOS").join("mounted-isos.json")
+    base.join("XivigOSStudio").join("mounted-isos.json")
 }
 
 fn read_mounted_manifest() -> Vec<String> {

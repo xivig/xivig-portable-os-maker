@@ -10,7 +10,7 @@ pub fn run() {
     portableos_win_storage::cleanup_abandoned_iso_mounts();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        "Starting Xivig PortableOS desktop shell (unelevated UI + scoped worker)"
+        "Starting Xivig OS Studio desktop shell (unelevated UI + scoped worker)"
     );
 
     let builder = tauri::Builder::default()
@@ -115,5 +115,5 @@ pub fn run() {
 
     builder
         .run(tauri::generate_context!())
-        .expect("failed to run Xivig PortableOS application");
+        .expect("failed to run Xivig OS Studio application");
 }

@@ -977,7 +977,7 @@ impl RealWindowsCommandRunner {
                     "ProgramData/LOCALAPPDATA is unavailable".to_string(),
                 )
             })?;
-        let dir = base.join("XivigPortableOS").join("scripts");
+        let dir = base.join("XivigOSStudio").join("scripts");
         ensure_admin_only_dir(&dir)?;
 
         let entropy = csprng_hex::<16>()?;

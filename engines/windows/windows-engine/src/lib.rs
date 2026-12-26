@@ -413,7 +413,7 @@ pub fn build_cleanup_temp_letters_script(
     }
 
     let mut lines = vec![
-        format!("REM Xivig PortableOS Cleanup Temporary Letters (Disk {disk_num})"),
+        format!("REM Xivig OS Studio Cleanup Temporary Letters (Disk {disk_num})"),
         format!("select disk {disk_num}"),
     ];
     for (idx, letter) in targets {

@@ -276,7 +276,7 @@ pub fn build_clone_migration_plan_with_letters(
     let total_mb = (target.fingerprint.capacity_bytes / MIB).max(4096);
     let mut diskpart_lines = vec![
         format!(
-            "REM Xivig PortableOS {mode_slug} GPT Script (plan: {plan_id}, mode: {})",
+            "REM Xivig OS Studio {mode_slug} GPT Script (plan: {plan_id}, mode: {})",
             if is_removable_flash {
                 "removable-flash-safe"
             } else {

@@ -48,7 +48,7 @@ pub struct AppInfo {
 impl AppInfo {
     pub fn current(backend_mode: BackendMode, tauri_available: bool) -> Self {
         Self {
-            name: "Xivig PortableOS".to_string(),
+            name: "Xivig OS Studio".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             backend_mode,
             platform: std::env::consts::OS.to_string(),
@@ -64,7 +64,7 @@ mod tests {
     #[test]
     fn app_info_uses_requested_backend_mode() {
         let info = AppInfo::current(BackendMode::Mock, true);
-        assert_eq!(info.name, "Xivig PortableOS");
+        assert_eq!(info.name, "Xivig OS Studio");
         assert_eq!(info.backend_mode, BackendMode::Mock);
         assert!(info.tauri_available);
     }

@@ -4,7 +4,7 @@ import App from "./App";
 import { SIMULATED_DISKS, SIMULATED_IMAGES } from "../lib/ipc";
 import { useAppStore } from "../stores/appStore";
 
-describe("Xivig PortableOS live telemetry & planner shell", () => {
+describe("Xivig OS Studio live telemetry & planner shell", () => {
   beforeEach(() => {
     useAppStore.setState({
       activeSection: "dashboard",

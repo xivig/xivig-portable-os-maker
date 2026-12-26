@@ -6,8 +6,8 @@ fn main() {
         if icon.is_file() {
             let mut res = tauri_winres::WindowsResource::new();
             res.set_icon(&icon.to_string_lossy());
-            res.set("FileDescription", "Xivig PortableOS Privileged Worker");
-            res.set("ProductName", "Xivig PortableOS");
+            res.set("FileDescription", "Xivig OS Studio Privileged Worker");
+            res.set("ProductName", "Xivig OS Studio");
             if let Err(err) = res.compile() {
                 println!("cargo:warning=Could not embed icon into portableos-worker.exe: {err}");
             }
