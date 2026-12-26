@@ -108,15 +108,19 @@ export function MultibootView() {
     return out;
   }, [disks]);
 
-  const categoryEntries = useMemo(
-    () =>
-      Object.entries(CATALOG.categories).map(([id, meta]) => ({
-        id,
-        label: meta.label,
-        color: meta.color,
-      })),
-    []
-  );
+  const categoryEntries = useMemo(() => {
+    const list = Object.entries(CATALOG.categories).map(([id, meta]) => ({
+      id,
+      label: meta.label,
+      color: meta.color,
+    }));
+    const tinyIdx = list.findIndex((c) => c.id === "Tiny-Distros");
+    if (tinyIdx > 0) {
+      const [tiny] = list.splice(tinyIdx, 1);
+      list.unshift(tiny!);
+    }
+    return list;
+  }, []);
 
   const [selectedRoot, setSelectedRoot] = useState<string>("");
   const [status, setStatus] = useState<MultibootDriveStatus | null>(null);
@@ -766,15 +770,8 @@ export function MultibootView() {
         />
       </div>
 
-      {/* Color-coded Category Filter Pills */}
+      {/* Color-coded Category Filter Pills (Tiny first, All Distros last) */}
       <div className="d-flex flex-wrap gap-2">
-        <button
-          type="button"
-          className={`xv-mb-cat-pill ${activeCat === "ALL" ? "xv-mb-cat-pill--active" : ""}`}
-          onClick={() => setActiveCat("ALL")}
-        >
-          All Distros
-        </button>
         {categoryEntries.map((cat) => {
           const isActive = activeCat === cat.id;
           return (
@@ -792,6 +789,13 @@ export function MultibootView() {
             </button>
           );
         })}
+        <button
+          type="button"
+          className={`xv-mb-cat-pill ${activeCat === "ALL" ? "xv-mb-cat-pill--active" : ""}`}
+          onClick={() => setActiveCat("ALL")}
+        >
+          All Distros
+        </button>
       </div>
 
       {/* Scrollable Distribution Table */}
