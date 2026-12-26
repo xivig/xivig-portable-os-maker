@@ -627,6 +627,119 @@ export function MultibootView() {
     }
   };
 
+  const handleDisableSecureBoot = async () => {
+    const drive = selectedDriveInfo;
+    if (!drive) return;
+    if (!isTauriRuntime()) {
+      await showErrorAlert(
+        "Desktop Runtime Required",
+        "Removing Secure Boot support requires the Xivig OS Studio desktop app."
+      );
+      return;
+    }
+
+    const liveVentoy = await checkVentoyStatus(drive.deviceId).catch(() => null);
+    if (!liveVentoy?.ventoyExePath) {
+      const pick = await Swal.fire({
+        icon: "info",
+        title: "Locate Ventoy2Disk.exe",
+        html: `<div class="xv-swal-subtitle">Select the official Ventoy 1.1.19 <code>Ventoy2Disk.exe</code> so Xivig can update the <code>VTOYEFI</code> boot partition.</div>`,
+        showCancelButton: true,
+        confirmButtonText: "Locate Ventoy2Disk.exe…",
+        cancelButtonText: "Cancel",
+        buttonsStyling: false,
+        customClass: {
+          popup: "xv-swal-popup",
+          title: "xv-swal-title",
+          htmlContainer: "xv-swal-body",
+          confirmButton: "xv-swal-confirm xv-swal-confirm--success",
+          cancelButton: "xv-swal-cancel",
+          actions: "xv-swal-actions",
+        },
+      });
+      if (pick.isConfirmed) {
+        await handleLocateVentoy();
+      }
+      return;
+    }
+
+    if (!liveVentoy.hasVtoyEfiPartition) {
+      await showErrorAlert(
+        "No Ventoy Bootloader Detected",
+        `Disk ${drive.diskNumber} (${drive.root.slice(0, 2)}) has no 32 MB \`VTOYEFI\` partition to update.`
+      );
+      return;
+    }
+
+    const label = `Disk ${drive.diskNumber} (${drive.root.slice(0, 2)}) · ${drive.label}`;
+    playWarningSound();
+    const confirm = await Swal.fire({
+      icon: "question",
+      title: `Remove Secure Boot on ${label}?`,
+      html: `
+        <div class="xv-swal-subtitle text-start">
+          Runs a non-destructive <strong>Ventoy Update (<code>/U /NOSB</code>)</strong> through the verified privileged worker:
+          <ul class="mt-2 mb-2 ps-3 small">
+            <li>Replaces the Secure Boot shim on the 32 MB <code>VTOYEFI</code> partition with the non-Secure-Boot bootloader.</li>
+            <li><strong>Keeps all ISOs, <code>XIVIG/</code> folders, and <code>ventoy.json</code> intact.</strong></li>
+            <li>Requires disabling Secure Boot in the target PC's UEFI/BIOS when booting this USB.</li>
+          </ul>
+        </div>
+      `,
+      showCancelButton: true,
+      reverseButtons: true,
+      confirmButtonText: "Remove Secure Boot (UAC)",
+      cancelButtonText: "Cancel",
+      buttonsStyling: false,
+      customClass: {
+        popup: "xv-swal-popup",
+        title: "xv-swal-title",
+        htmlContainer: "xv-swal-body",
+        confirmButton: "xv-swal-confirm xv-swal-confirm--success",
+        cancelButton: "xv-swal-cancel",
+        actions: "xv-swal-actions",
+      },
+    });
+    if (!confirm.isConfirmed) return;
+
+    setBusy(true);
+    setErrorMsg(null);
+    setActivityState("RUNNING");
+    setActivityPercent(6);
+    setActivityText(`Removing Secure Boot (/U /NOSB) on Disk ${drive.diskNumber}…`);
+    pushLog(`[QUEUED] disable_secure_boot Disk ${drive.diskNumber} (${drive.root}) mode=update /NOSB`);
+    try {
+      const report = await prepareMultibootDrive({
+        deviceId: drive.deviceId,
+        driveRoot: drive.root,
+        fsName: "EXFAT",
+        supportSecureBoot: false,
+        updateOnly: true,
+      });
+      setStatus(report.driveStatus);
+      setVentoyStatus(await checkVentoyStatus(drive.deviceId).catch(() => null));
+      setActivityState("DONE");
+      setActivityPercent(100);
+      setActivityText(`Secure Boot removed (/NOSB) on Disk ${drive.diskNumber} — ISOs preserved.`);
+      pushLog(`[VERIFIED] ${report.summary}`);
+      void refreshDisks();
+      void refreshAuditData();
+      await showDeploySuccessAlert(
+        "Secure Boot Support Removed",
+        `Updated \`VTOYEFI\` on Disk ${drive.diskNumber} with \`/NOSB\` (Secure Boot OFF). All ISOs and XIVIG folders were preserved.`
+      );
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setErrorMsg(msg);
+      setActivityState("ERROR");
+      setActivityText(msg);
+      pushLog(`[FAILED] disable_secure_boot: ${msg}`);
+      await showErrorAlert("Failed to Remove Secure Boot", msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const selectedDriveInfo = mountedDrives.find((d) => d.root === selectedRoot) ?? null;
   const hasBootloader = Boolean(ventoyStatus?.hasVtoyEfiPartition);
   const needsSetup = !status?.hasXivigDir || !hasBootloader;
@@ -1065,6 +1178,17 @@ export function MultibootView() {
             >
               Init XIVIG Folders Only
             </button>
+            {ventoyStatus?.hasVtoyEfiPartition && (
+              <button
+                type="button"
+                className="xv-dt-btn-outline"
+                onClick={() => void handleDisableSecureBoot()}
+                disabled={busy || !selectedDriveInfo || !isTauriRuntime()}
+                title="Non-destructively updates VTOYEFI with /NOSB (keeps all ISOs intact)"
+              >
+                Remove Secure Boot (/NOSB)
+              </button>
+            )}
             <button
               type="button"
               className="xv-dt-btn-soft"
