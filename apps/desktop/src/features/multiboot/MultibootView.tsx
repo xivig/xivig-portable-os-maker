@@ -119,10 +119,15 @@ export function MultibootView() {
       label: meta.label,
       color: meta.color,
     }));
+    const winIdx = list.findIndex((c) => c.id === "Windows-Installers");
+    if (winIdx > 0) {
+      const [win] = list.splice(winIdx, 1);
+      list.unshift(win!);
+    }
     const tinyIdx = list.findIndex((c) => c.id === "Tiny-Distros");
-    if (tinyIdx > 0) {
+    if (tinyIdx > 1) {
       const [tiny] = list.splice(tinyIdx, 1);
-      list.unshift(tiny!);
+      list.splice(1, 0, tiny!);
     }
     return list;
   }, []);
@@ -145,7 +150,7 @@ export function MultibootView() {
 
   // Distribution browser state (matches screenshot)
   const [searchQuery, setSearchQuery] = useState("");
-  const [activeCat, setActiveCat] = useState<string>("ALL");
+  const [activeCat, setActiveCat] = useState<string>("Windows-Installers");
   const [selectedDistro, setSelectedDistro] = useState<CatalogDistro | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
@@ -827,7 +832,7 @@ export function MultibootView() {
         />
       </div>
 
-      {/* Color-coded Category Filter Pills (Tiny first, All Distros last) */}
+      {/* Color-coded Category Filter Pills (Windows first, All Distros last) */}
       <div className="d-flex flex-wrap gap-2">
         {categoryEntries.map((cat) => {
           const isActive = activeCat === cat.id;
@@ -1284,7 +1289,7 @@ export function MultibootView() {
         )}
       </div>
 
-      {/* Shared Real-Time Sticky Activity & Progress Bar */}
+      {/* Real-Time Activity & Progress Bar */}
       <ActivityProgressBar
         state={activityState}
         text={activityText}

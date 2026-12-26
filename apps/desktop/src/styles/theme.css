@@ -1520,14 +1520,14 @@ pre,
 }
 
 .xv-dt-footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 15;
+  position: relative;
+  z-index: 2;
+  margin-top: 0.25rem;
   background: var(--xv-surface-card);
   border: 1px solid var(--xv-border-subtle);
-  border-radius: 10px;
-  padding: 0.55rem 0.85rem;
-  box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.08);
+  border-radius: 12px;
+  padding: 0.65rem 0.9rem;
+  box-shadow: var(--xv-shadow-card);
 }
 
 /* ==================== Multiboot Distribution Browser ==================== */
