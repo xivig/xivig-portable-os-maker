@@ -328,7 +328,35 @@ if ($sevenZip) {
     Write-Warning "7z.exe not installed: NSIS payload verified by manifest only (dev build; mandatory in production)."
 }
 
-Write-Output "[7/7] Writing verified SHA256SUMS.txt and release-manifest.json..."
+Write-Output "[7/7] Writing portable ZIP, verified SHA256SUMS.txt, and release-manifest.json..."
+$portableDir = "target\release\bundle\portable"
+$portableZipName = ($productName -replace '\s+', '-') + "-$appVersion-portable.zip"
+$portableZip = Join-Path $portableDir $portableZipName
+$portableStage = Join-Path ([System.IO.Path]::GetTempPath()) ("xivig-portable-stage-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
+New-Item -ItemType Directory -Path $portableStage -Force | Out-Null
+$portableZipSha256 = ""
+try {
+    Copy-Item -LiteralPath $portableExe -Destination (Join-Path $portableStage $portableExeName) -Force
+    Copy-Item -LiteralPath $workerExe -Destination (Join-Path $portableStage "xivig-os-worker.exe") -Force
+    @"
+$productName $appVersion (Portable Bundle)
+
+Keep BOTH executables in the SAME folder:
+  - $portableExeName
+  - xivig-os-worker.exe
+
+Copying only $portableExeName without xivig-os-worker.exe will disable real disk writes.
+"@ | Set-Content -LiteralPath (Join-Path $portableStage "PORTABLE-README.txt") -Encoding UTF8
+    if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
+    Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $portableZip -CompressionLevel Optimal
+    $portableZipSha256 = (Get-FileHash -LiteralPath $portableZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$portableZipSha256  $portableZipName" | Set-Content -LiteralPath "$portableZip.sha256" -Encoding UTF8
+    Write-Output "Created portable bundle: $portableZip"
+} finally {
+    if (Test-Path $portableStage) { Remove-Item -Recurse -Force $portableStage -ErrorAction SilentlyContinue }
+}
+
 $files = @($portableExe, $desktopExe, $workerExe, $nsisInstaller, $msiInstaller)
 $artifacts = @()
 $lines = foreach ($f in $files) {
@@ -380,6 +408,8 @@ $manifest = [ordered]@{
     nsisExtractionVerified   = $nsisExtractionVerified
     nsisWorkerRelativeDir    = $nsisEmbeddedWorkerDir
     nsisEmbeddedDesktopSha256 = $nsisEmbeddedDesktopSha256
+    portableZip              = $portableZip
+    portableZipSha256        = $portableZipSha256
     artifacts                = $artifacts
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content "target\release\bundle\release-manifest.json" -Encoding UTF8

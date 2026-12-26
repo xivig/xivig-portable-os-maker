@@ -195,38 +195,69 @@ pub fn inspect_worker_diagnostics(app: &tauri::AppHandle) -> WorkerDiagnostics {
     }
 }
 
+/// Strips Windows verbatim prefix (`\\?\`) so PowerShell `Get-AuthenticodeSignature` /
+/// `Start-Process` and error diagnostics receive standard clean paths.
+fn normalize_win_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+/// Builds deduplicated, safe co-located/bundled candidate paths for `xivig-os-worker.exe`
+/// (never searching arbitrary parent directories, `%TEMP%`, or `%PATH%`).
+fn worker_search_candidates(resource_dir: Option<&Path>, exe_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        let norm = normalize_win_path(p);
+        let key = norm.to_string_lossy().to_ascii_lowercase();
+        if !out
+            .iter()
+            .any(|existing: &PathBuf| existing.to_string_lossy().to_ascii_lowercase() == key)
+        {
+            out.push(norm);
+        }
+    };
+
+    if let Some(res_dir) = resource_dir {
+        push_unique(res_dir.join("xivig-os-worker.exe"));
+        push_unique(res_dir.join("resources").join("xivig-os-worker.exe"));
+    }
+    push_unique(exe_dir.join("xivig-os-worker.exe"));
+    push_unique(exe_dir.join("resources").join("xivig-os-worker.exe"));
+    out
+}
+
 /// Single worker-location contract (`HIGH-03` & `CRITICAL-01`):
 /// 1. Check Tauri's managed resource directory (`BaseDirectory::Resource` / `app.path().resource_dir()`)
-///    where NSIS and MSI install `xivig-os-worker.exe`.
-/// 2. Fall back to the directory containing the running executable (for portable/dev builds in `target/release/`).
+///    where NSIS and MSI install `xivig-os-worker.exe` (both flat and `resources\` layouts).
+/// 2. Fall back to the directory containing the running executable (and its `resources\` subfolder)
+///    for portable builds — no hardcoded developer paths.
 pub fn locate_worker_binary(app: Option<&tauri::AppHandle>) -> Result<PathBuf, PortableOsError> {
-    let mut searched = Vec::new();
-
-    if let Some(handle) = app {
+    let res_dir = app.and_then(|handle| {
         use tauri::Manager;
-        if let Ok(res_dir) = handle.path().resource_dir() {
-            let candidate = res_dir.join("xivig-os-worker.exe");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-            searched.push(candidate.display().to_string());
-        }
-    }
+        handle.path().resource_dir().ok()
+    });
 
     let exe = std::env::current_exe().map_err(|e| {
         PortableOsError::StorageReadError(format!("cannot resolve executable path: {e}"))
     })?;
-    let dir = exe.parent().ok_or_else(|| {
+    let exe_dir = exe.parent().ok_or_else(|| {
         PortableOsError::StorageReadError("cannot resolve executable directory".to_string())
     })?;
-    let sibling = dir.join("xivig-os-worker.exe");
-    if sibling.is_file() {
-        return Ok(sibling);
-    }
-    searched.push(sibling.display().to_string());
 
+    let candidates = worker_search_candidates(res_dir.as_deref(), exe_dir);
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+
+    let searched: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
     Err(PortableOsError::SafetyViolation(format!(
-        "Privileged worker `xivig-os-worker.exe` not found in expected paths: {}",
+        "Privileged worker `xivig-os-worker.exe` was not found alongside this executable. Keep `xivig-os-worker.exe` in the same folder (or in a `resources\\` subfolder), use the portable ZIP, or install via the Setup/MSI installer. Checked: {}",
         searched.join(", ")
     )))
 }
@@ -712,5 +743,19 @@ mod tests {
         assert!(check_worker_signature_policy("NotTrusted", pin, None, false).is_err());
         // Dev build without flag or pin allows NotSigned with warning
         assert!(check_worker_signature_policy("NotSigned", "", None, false).is_ok());
+    }
+
+    #[test]
+    fn normalizes_verbatim_prefix_and_deduplicates_worker_candidates() {
+        let res_dir = PathBuf::from(r"\\?\E:\Apps\Xivig OS Studio");
+        let exe_dir = PathBuf::from(r"E:\Apps\Xivig OS Studio");
+        let candidates = worker_search_candidates(Some(&res_dir), &exe_dir);
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from(r"E:\Apps\Xivig OS Studio\xivig-os-worker.exe"),
+                PathBuf::from(r"E:\Apps\Xivig OS Studio\resources\xivig-os-worker.exe"),
+            ]
+        );
     }
 }
