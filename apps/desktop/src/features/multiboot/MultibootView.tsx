@@ -66,6 +66,9 @@ interface MountedDriveOption {
   model: string;
   filesystem: string;
   sizeBytes: number;
+  usedBytes: number;
+  busLabel: string;
+  isReadOnly: boolean;
 }
 
 interface QueuedImage {
@@ -101,14 +104,19 @@ export function MultibootView() {
         if (!p.driveLetter) continue;
         const root = normalizeRoot(p.driveLetter);
         if (/^[ABC]:\\$/.test(root)) continue;
+        const busKind = d.isRemovable ? "Removable" : "Fixed";
+        const busLoc = d.isExternal || d.fingerprint.busType === "usb" ? "External" : "Internal";
         out.push({
           root,
-          label: p.label || "Data Volume",
+          label: p.label || root.slice(0, 2),
           diskNumber: d.fingerprint.diskNumber,
           deviceId: d.fingerprint.deviceId,
           model: d.fingerprint.model,
           filesystem: p.filesystem,
           sizeBytes: p.sizeBytes,
+          usedBytes: p.usedBytes ?? 0,
+          busLabel: `${busKind} / ${busLoc}`,
+          isReadOnly: d.isReadOnly,
         });
       }
     }
@@ -765,9 +773,9 @@ export function MultibootView() {
         <div className="xv-segmented" role="tablist" aria-label="Multiboot sections">
           {(
             [
+              ["bootloader", "Bootloader & Layout"],
               ["distros", "Choose a Distribution"],
               ["browse", `Queue & Add ISOs (${queue.length})`],
-              ["bootloader", "Bootloader & Layout"],
               ["installed", `Installed ISOs (${status?.installedCount ?? 0})`],
             ] as const
           ).map(([id, label]) => (
@@ -784,6 +792,78 @@ export function MultibootView() {
           ))}
         </div>
       </div>
+
+      {/* Drive Details Spec Card (Bootloader & Layout tab) */}
+      {multibootSubTab === "bootloader" && selectedDriveInfo && (() => {
+        const usedGb = selectedDriveInfo.usedBytes / 1024 ** 3;
+        const totalGb = selectedDriveInfo.sizeBytes / 1024 ** 3;
+        const usedPct =
+          selectedDriveInfo.sizeBytes > 0
+            ? Math.min(100, Math.max(0, (selectedDriveInfo.usedBytes / selectedDriveInfo.sizeBytes) * 100))
+            : 0;
+        const preparedStatus =
+          hasBootloader && status?.hasXivigDir
+            ? { label: "Prepared (Ventoy + XIVIG)", tone: "var(--xv-success-bright)" }
+            : hasBootloader
+              ? { label: "Bootloader ready (VTOYEFI)", tone: "var(--xv-accent-bright)" }
+              : { label: "Not prepared", tone: "var(--xv-text-primary)" };
+        return (
+          <div className="xv-drive-spec-card">
+            <div className="xv-drive-spec-row">
+              <span className="xv-drive-spec-key">Model</span>
+              <span className="xv-drive-spec-val">{selectedDriveInfo.model}</span>
+            </div>
+            <div className="xv-drive-spec-row">
+              <span className="xv-drive-spec-key">Bus</span>
+              <span className="xv-drive-spec-val">{selectedDriveInfo.busLabel}</span>
+            </div>
+            <div className="xv-drive-spec-row">
+              <span className="xv-drive-spec-key">Label</span>
+              <span className="xv-drive-spec-val">
+                {selectedDriveInfo.label} ({selectedDriveInfo.root.slice(0, 2)})
+              </span>
+            </div>
+            <div className="xv-drive-spec-row">
+              <span className="xv-drive-spec-key">Filesystem</span>
+              <span className="xv-drive-spec-val fw-bold" style={{ color: "var(--xv-success-bright)" }}>
+                {selectedDriveInfo.filesystem}
+              </span>
+            </div>
+            <div className="xv-drive-spec-row">
+              <span className="xv-drive-spec-key">Size</span>
+              <span className="xv-drive-spec-val font-monospace">
+                {usedGb.toFixed(1)} / {totalGb.toFixed(1)} GB
+              </span>
+            </div>
+            <div className="xv-drive-spec-row">
+              <span className="xv-drive-spec-key">Protection</span>
+              <span
+                className="xv-drive-spec-val fw-bold"
+                style={{
+                  color: selectedDriveInfo.isReadOnly ? "var(--xv-danger)" : "var(--xv-success-bright)",
+                }}
+              >
+                {selectedDriveInfo.isReadOnly ? "Read-Only" : "Writable (guarded)"}
+              </span>
+            </div>
+            <div className="xv-drive-spec-row">
+              <span className="xv-drive-spec-key">Status</span>
+              <span className="xv-drive-spec-val fw-bold" style={{ color: preparedStatus.tone }}>
+                {preparedStatus.label}
+              </span>
+            </div>
+            <div className="xv-meter mt-2" style={{ height: 8 }}>
+              <div
+                className="xv-meter-fill"
+                style={{
+                  width: `${usedPct}%`,
+                  background: "var(--xv-accent)",
+                }}
+              />
+            </div>
+          </div>
+        );
+      })()}
 
       {/* GET STARTED onboarding card (when drive isn't prepared yet or on Bootloader tab) */}
       {needsSetup && multibootSubTab === "bootloader" && (
