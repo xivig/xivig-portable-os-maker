@@ -1582,7 +1582,7 @@ fn find_ventoy_exe(app: &tauri::AppHandle) -> Option<PathBuf> {
     use tauri::Manager;
     let mut candidates = Vec::new();
     if let Ok(saved) = std::fs::read_to_string(ventoy_saved_path_file()) {
-        let trimmed = saved.trim();
+        let trimmed = saved.trim_start_matches('\u{feff}').trim();
         if !trimmed.is_empty() {
             candidates.push(PathBuf::from(trimmed));
         }
@@ -1592,6 +1592,9 @@ fn find_ventoy_exe(app: &tauri::AppHandle) -> Option<PathBuf> {
             candidates.push(dir.join("ventoy").join("Ventoy2Disk.exe"));
             candidates.push(dir.join("resources").join("ventoy").join("Ventoy2Disk.exe"));
             candidates.push(dir.join("Ventoy2Disk.exe"));
+            for anc in dir.ancestors().skip(1).take(4) {
+                candidates.push(anc.join("resources").join("ventoy").join("Ventoy2Disk.exe"));
+            }
         }
     }
     if let Ok(res_dir) = app.path().resource_dir() {

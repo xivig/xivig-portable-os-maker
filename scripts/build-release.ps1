@@ -361,6 +361,16 @@ $portableZipSha256 = ""
 try {
     Copy-Item -LiteralPath $portableExe -Destination (Join-Path $portableStage $portableExeName) -Force
     Copy-Item -LiteralPath $workerExe -Destination (Join-Path $portableStage "xivig-os-worker.exe") -Force
+    if (Test-Path -LiteralPath "resources\ventoy\Ventoy2Disk.exe") {
+        $vStage = Join-Path $portableStage "ventoy"
+        New-Item -ItemType Directory -Path $vStage -Force | Out-Null
+        Copy-Item -Recurse -Force "resources\ventoy\*" $vStage
+        Get-ChildItem -Path $vStage -Filter "ventoy-*.zip" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        $relV = Join-Path (Split-Path $portableExe -Parent) "ventoy"
+        New-Item -ItemType Directory -Path $relV -Force | Out-Null
+        Copy-Item -Recurse -Force "resources\ventoy\*" $relV -ErrorAction SilentlyContinue
+        Get-ChildItem -Path $relV -Filter "ventoy-*.zip" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    }
     @"
 $productName $appVersion (Portable Bundle)
 
