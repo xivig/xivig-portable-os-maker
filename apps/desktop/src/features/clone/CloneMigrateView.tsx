@@ -1135,7 +1135,13 @@ export function CloneMigrateView() {
               <span className="xv-tele-chip">{rawReport.planId}</span>
             </div>
             <div className="d-flex flex-wrap align-items-center gap-2">
-              <span className="xv-dt-pill xv-dt-pill--safe">
+              <span
+                className={`xv-dt-pill ${
+                  rawReport.status === "recovery-required"
+                    ? "xv-dt-pill--danger"
+                    : "xv-dt-pill--safe"
+                }`}
+              >
                 {formatOutcomeStatus(rawReport.status)}
               </span>
               <span

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export interface WindowsOobeFormState {
   bypassOnlineAccount: boolean;
@@ -57,6 +57,18 @@ export function WindowsOobeOptionsCard({
   mode,
 }: Props) {
   const [showPassword, setShowPassword] = useState(false);
+  const latestRef = useRef({ value, onChange });
+  latestRef.current = { value, onChange };
+
+  // Clear password from React state if the user navigates away or closes the view.
+  useEffect(() => {
+    return () => {
+      const cur = latestRef.current;
+      if (cur.value.localAccountPassword) {
+        cur.onChange({ ...cur.value, localAccountPassword: "" });
+      }
+    };
+  }, []);
 
   const handleGeneratePassword = () => {
     const alphabet =

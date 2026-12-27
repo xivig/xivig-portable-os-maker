@@ -324,6 +324,7 @@ export interface DiskSectorGeometry {
 
 export interface RawDiskClonePlan {
   planId: string;
+  planDigest?: string | null;
   sourceFingerprint: DiskFingerprint;
   targetFingerprint: DiskFingerprint;
   sourcePartitionStyle: PartitionStyle;

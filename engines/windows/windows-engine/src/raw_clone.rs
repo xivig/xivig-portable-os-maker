@@ -158,6 +158,10 @@ pub struct GptRelocationSummary {
 #[serde(rename_all = "camelCase")]
 pub struct RawDiskClonePlan {
     pub plan_id: String,
+    /// Full 64-hex SHA-256 digest covering source/target identities, protection flags,
+    /// capacities, partition style, sector geometries, verification flags, and environment.
+    #[serde(default)]
+    pub plan_digest: Option<String>,
     pub source_fingerprint: DiskFingerprint,
     pub target_fingerprint: DiskFingerprint,
     pub source_partition_style: PartitionStyle,
@@ -386,11 +390,13 @@ pub fn build_raw_disk_clone_plan(
         );
     }
 
-    // P1-4: Derive a content-addressed immutable plan ID so two plans on the same disk numbers
-    // with different identities, capacities, sector geometry, or verification flags cannot collide.
+    // P1-4: Derive a full 64-hex SHA-256 digest covering source/target identities, protection
+    // & external flags, capacities, partition style, sector geometry, verification flags,
+    // environment, and confirmation phrase. Keep a short 8-hex suffix in `plan_id` for display.
+    let confirmation_phrase = format!("RAW CLONE DISK {}", target.fingerprint.disk_number);
     let mut id_hasher = Sha256::new();
     let id_material = format!(
-        "xv-raw-plan-v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{:?}|{}|{}",
+        "xv-raw-plan-v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}",
         source.fingerprint.disk_number,
         source.fingerprint.device_id,
         source.fingerprint.unique_id,
@@ -402,11 +408,16 @@ pub fn build_raw_disk_clone_plan(
         target.fingerprint.serial.as_deref().unwrap_or(""),
         source.partition_style,
         target.fingerprint.capacity_bytes,
+        target.is_system_disk,
+        target.is_boot_disk,
+        target.is_read_only,
+        target.is_external,
         requires_gpt_relocation,
         source_sector_geometry,
         target_sector_geometry,
         verify_readback,
         env.is_winpe,
+        confirmation_phrase,
     );
     id_hasher.update(id_material.as_bytes());
     let plan_hash_hex = hex_digest(&id_hasher.finalize());
@@ -416,7 +427,6 @@ pub fn build_raw_disk_clone_plan(
         target.fingerprint.disk_number,
         &plan_hash_hex[..8]
     );
-    let confirmation_phrase = format!("RAW CLONE DISK {}", target.fingerprint.disk_number);
     let cleanup_diskpart_script =
         build_target_clean_diskpart_script(target.fingerprint.disk_number, &plan_id);
     validate_diskpart_script(
@@ -426,6 +436,7 @@ pub fn build_raw_disk_clone_plan(
 
     Ok(RawDiskClonePlan {
         plan_id,
+        plan_digest: Some(plan_hash_hex),
         source_fingerprint: source.fingerprint.clone(),
         target_fingerprint: target.fingerprint.clone(),
         source_partition_style: source.partition_style,
@@ -1431,7 +1442,7 @@ where
 
     let verification_passed = copy_verified && layout_verified;
     let status = if verification_passed {
-        "completed-verified"
+        "content-verified"
     } else {
         "recovery-required"
     };
@@ -1916,10 +1927,12 @@ mod tests {
         let plan_b = build_raw_disk_clone_plan(&src, &dst_b, offline_env(), true).unwrap();
 
         assert!(plan_a.plan_id.starts_with("raw-clone-d0-to-d1-"));
+        assert_eq!(plan_a.plan_digest.as_deref().map(str::len), Some(64));
         assert_ne!(
             plan_a.plan_id, plan_b.plan_id,
             "same disk numbers with different identity/capacity must produce distinct plan IDs"
         );
+        assert_ne!(plan_a.plan_digest, plan_b.plan_digest);
 
         // Simulate a stale/tampered plan missing approved sector geometry.
         plan_a.source_sector_geometry = None;
