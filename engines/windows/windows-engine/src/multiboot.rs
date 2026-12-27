@@ -811,9 +811,161 @@ pub fn merge_xivig_ventoy_json(existing_raw: &str) -> Result<String, PortableOsE
     ensure_kv(control, "VTOY_DEFAULT_MENU_MODE", "1");
     ensure_kv(control, "VTOY_DEFAULT_SEARCH_ROOT", "/XIVIG");
 
+    // Set XIVIG boot menu theme (including background.png) only when user hasn't set a custom one.
+    let theme_val = obj
+        .entry("theme")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if let Some(theme_obj) = theme_val.as_object_mut() {
+        if !theme_obj.contains_key("file") {
+            theme_obj.insert(
+                "file".to_string(),
+                serde_json::Value::String("/ventoy/theme/XIVIG/theme.txt".to_string()),
+            );
+        }
+        if !theme_obj.contains_key("ventoy_color") {
+            theme_obj.insert(
+                "ventoy_color".to_string(),
+                serde_json::Value::String("#38bdf8".to_string()),
+            );
+        }
+    }
+
     serde_json::to_string_pretty(&doc)
         .map(|s| format!("{s}\n"))
         .map_err(|e| PortableOsError::ParseError(format!("ventoy.json encode: {e}")))
+}
+
+/// Embedded XIVIG Ventoy GRUB boot theme assets written to `<USB>:\ventoy\theme\XIVIG\`
+/// so standalone portable builds always install the branded multiboot background menu.
+const EMBEDDED_XIVIG_THEME_FILES: &[(&str, &[u8])] = &[
+    (
+        "theme.txt",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/theme.txt"),
+    ),
+    (
+        "background.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/background.png"),
+    ),
+    (
+        "selected_item_c.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/selected_item_c.png"),
+    ),
+    (
+        "menu_bkg_c.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/menu_bkg_c.png"),
+    ),
+    (
+        "menu_bkg_n.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/menu_bkg_n.png"),
+    ),
+    (
+        "menu_bkg_s.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/menu_bkg_s.png"),
+    ),
+    (
+        "menu_bkg_e.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/menu_bkg_e.png"),
+    ),
+    (
+        "menu_bkg_w.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/menu_bkg_w.png"),
+    ),
+    (
+        "menu_bkg_ne.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/menu_bkg_ne.png"),
+    ),
+    (
+        "menu_bkg_nw.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/menu_bkg_nw.png"),
+    ),
+    (
+        "menu_bkg_se.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/menu_bkg_se.png"),
+    ),
+    (
+        "menu_bkg_sw.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/menu_bkg_sw.png"),
+    ),
+    (
+        "sb_frame_c.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/sb_frame_c.png"),
+    ),
+    (
+        "sb_frame_n.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/sb_frame_n.png"),
+    ),
+    (
+        "sb_frame_s.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/sb_frame_s.png"),
+    ),
+    (
+        "sb_thumb_c.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/sb_thumb_c.png"),
+    ),
+    (
+        "sb_thumb_n.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/sb_thumb_n.png"),
+    ),
+    (
+        "sb_thumb_s.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/sb_thumb_s.png"),
+    ),
+    (
+        "term_bkg_c.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/term_bkg_c.png"),
+    ),
+    (
+        "term_bkg_n.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/term_bkg_n.png"),
+    ),
+    (
+        "term_bkg_s.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/term_bkg_s.png"),
+    ),
+    (
+        "term_bkg_e.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/term_bkg_e.png"),
+    ),
+    (
+        "term_bkg_w.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/term_bkg_w.png"),
+    ),
+    (
+        "term_bkg_ne.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/term_bkg_ne.png"),
+    ),
+    (
+        "term_bkg_nw.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/term_bkg_nw.png"),
+    ),
+    (
+        "term_bkg_se.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/term_bkg_se.png"),
+    ),
+    (
+        "term_bkg_sw.png",
+        include_bytes!("../../../../resources/ventoy-theme/theme/XIVIG/term_bkg_sw.png"),
+    ),
+];
+
+fn install_xivig_theme_assets(ventoy_dir: &Path) -> Result<(), PortableOsError> {
+    let theme_dir = ventoy_dir.join("theme").join("XIVIG");
+    fs::create_dir_all(&theme_dir).map_err(|e| {
+        PortableOsError::StorageReadError(format!(
+            "Failed creating XIVIG theme directory `{}`: {e}",
+            theme_dir.display()
+        ))
+    })?;
+    for (name, bytes) in EMBEDDED_XIVIG_THEME_FILES {
+        let dest = theme_dir.join(name);
+        fs::write(&dest, bytes).map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed writing XIVIG theme asset `{name}` to `{}`: {e}",
+                dest.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// Creates the XIVIG/Ventoy multiboot directory layout and creates or safely validates/merges
@@ -842,6 +994,7 @@ pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, P
     fs::create_dir_all(&ventoy_dir).map_err(|e| {
         PortableOsError::StorageReadError(format!("Failed to create ventoy directory: {e}"))
     })?;
+    install_xivig_theme_assets(&ventoy_dir)?;
     let vjson_path = ventoy_dir.join("ventoy.json");
     if vjson_path.is_file() {
         let existing = fs::read_to_string(&vjson_path).map_err(|e| {
@@ -858,7 +1011,8 @@ pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, P
                 { "VTOY_DEFAULT_SEARCH_ROOT": "/XIVIG" }
             ],
             "theme": {
-                "ventoy_color": "#000"
+                "file": "/ventoy/theme/XIVIG/theme.txt",
+                "ventoy_color": "#38bdf8"
             },
             "persistence": []
         });
@@ -1418,6 +1572,10 @@ mod tests {
         let status = init_multiboot_layout_root(&root).unwrap();
         assert!(status.has_xivig_dir);
         assert!(status.has_ventoy_json);
+        assert!(root.join("ventoy/theme/XIVIG/background.png").is_file());
+        assert!(root.join("ventoy/theme/XIVIG/theme.txt").is_file());
+        let vjson_text = fs::read_to_string(root.join("ventoy/ventoy.json")).unwrap();
+        assert!(vjson_text.contains("/ventoy/theme/XIVIG/theme.txt"));
 
         let report = add_multiboot_images_root(
             &root,
