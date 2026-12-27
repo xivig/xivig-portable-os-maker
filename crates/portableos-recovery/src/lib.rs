@@ -109,6 +109,54 @@ pub fn record_operation_checkpoint(
         })
 }
 
+/// Structured post-operation verification evidence (P1 Finding 10) linking the approved
+/// plan digest to a SHA-256 digest of the refreshed live post-operation disk inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationVerificationRecord {
+    pub operation_id: String,
+    pub target_fingerprint: DiskFingerprint,
+    pub expected_plan_digest: String,
+    pub actual_inventory_digest: String,
+    pub verified: bool,
+    pub mismatches: Vec<String>,
+    pub timestamp_utc: String,
+}
+
+/// Appends and fsyncs a structured post-operation `OperationVerificationRecord` (JSONL).
+pub fn record_verification_record(
+    path: &Path,
+    record: &OperationVerificationRecord,
+) -> Result<(), PortableOsError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "failed to create verification dir `{}`: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let mut line = serde_json::to_string(record).map_err(|e| {
+        PortableOsError::ParseError(format!("serialize verification record failed: {e}"))
+    })?;
+    line.push('\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "failed to open verification log `{}`: {e}",
+                path.display()
+            ))
+        })?;
+    file.write_all(line.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| {
+            PortableOsError::StorageReadError(format!("failed to flush verification record: {e}"))
+        })
+}
+
 /// Last durable stage reached before a deployment finished or was interrupted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -440,6 +488,47 @@ mod tests {
         };
         record_operation_checkpoint(&path, &rec).expect("op checkpoint flushed");
         assert!(path.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verification_record_persists_and_checkpoint_fails_closed_on_invalid_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "xivig-ver-rec-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fp = sample_checkpoint(DeploymentStage::IdentityRevalidated).target_fingerprint;
+        let ok_path = dir.join("ver.jsonl");
+        let rec = OperationVerificationRecord {
+            operation_id: "op-1".to_string(),
+            target_fingerprint: fp.clone(),
+            expected_plan_digest: "aaa".to_string(),
+            actual_inventory_digest: "bbb".to_string(),
+            verified: true,
+            mismatches: Vec::new(),
+            timestamp_utc: "2026-12-27T00:00:00Z".to_string(),
+        };
+        record_verification_record(&ok_path, &rec).unwrap();
+        assert!(ok_path.is_file());
+
+        // Passing an existing directory as the log file path MUST return Err (fail closed).
+        let fail_cp = OperationCheckpoint {
+            operation_id: "op-fail".to_string(),
+            operation_type: "ventoy-install".to_string(),
+            source_fingerprint: None,
+            target_fingerprint: fp,
+            stage: OperationCheckpointKind::VentoyVerified,
+            disk_may_be_modified: false,
+            error_summary: None,
+            recovery_hint: "none".to_string(),
+            timestamp_utc: "2026-12-27T00:00:00Z".to_string(),
+        };
+        assert!(record_operation_checkpoint(&dir, &fail_cp).is_err());
+        assert!(record_verification_record(&dir, &rec).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

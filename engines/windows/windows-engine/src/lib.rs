@@ -15,11 +15,13 @@ pub mod real_runner;
 pub use backup::{
     clone_drive_files_root, collect_backup_tree, create_drive_backup_root,
     inspect_restore_transaction, inspect_zip_backup, preview_restore_conflicts,
-    recover_restore_transaction, restore_drive_backup_root, scan_incomplete_restore_transactions,
-    BackupArchiveSummary, BackupCreateReport, BackupFileEntry, BackupManifest, BackupProgress,
-    BackupRestoreReport, BackupVerification, FastCloneReport, RestoreConflictReport,
-    RestoreJournalRecord, RestoreTxSummary, RestoreVerificationStatus, BACKUP_FORMAT_V1,
-    BACKUP_MANIFEST_NAME, MAX_REPORTED_MISMATCHES,
+    read_restore_tx_metadata, recover_restore_transaction, restore_drive_backup_root,
+    restore_drive_backup_root_with_binding, scan_incomplete_restore_transactions,
+    verify_restore_tx_disk_binding, BackupArchiveSummary, BackupCreateReport, BackupFileEntry,
+    BackupManifest, BackupProgress, BackupRestoreReport, BackupVerification, FastCloneReport,
+    RestoreConflictReport, RestoreJournalRecord, RestoreTxMetadata, RestoreTxSummary,
+    RestoreVerificationStatus, BACKUP_FORMAT_V1, BACKUP_MANIFEST_NAME, MAX_REPORTED_MISMATCHES,
+    RESTORE_TX_META_FILE,
 };
 use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
 pub use clone::{

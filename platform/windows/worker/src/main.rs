@@ -22,7 +22,8 @@ use portableos_core::{constant_time_eq, hmac_sha256_hex, sha256_str};
 use portableos_errors::PortableOsError;
 use portableos_planner::build_deployment_plan;
 use portableos_recovery::{
-    record_operation_checkpoint, OperationCheckpoint, OperationCheckpointKind,
+    record_operation_checkpoint, record_verification_record, OperationCheckpoint,
+    OperationCheckpointKind, OperationVerificationRecord,
 };
 use portableos_security::{
     canonical_deployment_plan_json, compute_canonical_plan_digest, compute_progress_mac_hex,
@@ -202,6 +203,39 @@ fn worker_persist_checkpoint(
         timestamp_utc: now_unix_secs().to_string(),
     };
     record_operation_checkpoint(&worker_checkpoints_log_path(), &cp)
+}
+
+fn worker_verifications_log_path() -> std::path::PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("XivigOSStudio")
+        .join("worker-verification-records.jsonl")
+}
+
+/// Persists a structured post-operation verification record containing a SHA-256 digest of the
+/// refreshed live disk partition inventory (P1 Finding 10). Fails closed on persistence error.
+fn worker_persist_verification_record(
+    operation_id: &str,
+    disk: &portableos_models::DiskInfo,
+    expected_plan_digest: &str,
+    verified: bool,
+    mismatches: Vec<String>,
+) -> Result<(), PortableOsError> {
+    let inv_json = serde_json::to_string(&disk.partitions)
+        .map_err(|e| PortableOsError::ParseError(format!("serialize inventory digest: {e}")))?;
+    let actual_inventory_digest = sha256_str(&inv_json);
+    let rec = OperationVerificationRecord {
+        operation_id: operation_id.to_string(),
+        target_fingerprint: disk.fingerprint.clone(),
+        expected_plan_digest: expected_plan_digest.to_string(),
+        actual_inventory_digest,
+        verified,
+        mismatches,
+        timestamp_utc: now_unix_secs().to_string(),
+    };
+    record_verification_record(&worker_verifications_log_path(), &rec)
 }
 
 fn build_signed_result(
@@ -815,7 +849,20 @@ fn run_request(
                 },
             );
             let drive_status = init_multiboot_layout_root(&final_root)?;
-            let _ = worker_persist_checkpoint(
+            // P1 Findings 9 & 10: Mandatory completion checkpoint + inventory verification record!
+            worker_persist_verification_record(
+                request_id,
+                &post_disk,
+                plan_digest,
+                true,
+                Vec::new(),
+            )
+            .map_err(|e| {
+                PortableOsError::StorageReadError(format!(
+                    "Ventoy succeeded on Disk {disk_num}, but mandatory verification record persistence failed: {e}"
+                ))
+            })?;
+            worker_persist_checkpoint(
                 request_id,
                 "ventoy-install",
                 None,
@@ -823,7 +870,12 @@ fn run_request(
                 OperationCheckpointKind::VentoyVerified,
                 "Ventoy VTOYEFI and target identity verified post-op.",
                 None,
-            );
+            )
+            .map_err(|e| {
+                PortableOsError::StorageReadError(format!(
+                    "Ventoy succeeded on Disk {disk_num}, but mandatory final checkpoint persistence failed: {e}"
+                ))
+            })?;
             let summary = format!(
                 "Installed & verified Ventoy bootloader (`VTOYEFI`) via privileged worker on Disk {disk_num} ({}) — Secure Boot {}, sha256={}…, XIVIG layout ready.",
                 final_root.display(),
@@ -930,7 +982,7 @@ fn run_request(
                     Some(err.to_string()),
                 );
             })?;
-            let _ = worker_persist_checkpoint(
+            worker_persist_checkpoint(
                 request_id,
                 "os-migration",
                 Some(&source.fingerprint),
@@ -938,7 +990,12 @@ fn run_request(
                 OperationCheckpointKind::MigrationVerified,
                 "OS migration completed inside worker.",
                 None,
-            );
+            )
+            .map_err(|e| {
+                PortableOsError::StorageReadError(format!(
+                    "OS migration finished, but mandatory final checkpoint persistence failed: {e}"
+                ))
+            })?;
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
         }
@@ -1102,7 +1159,23 @@ fn run_request(
                     );
                     report.verified = ok;
                     report.verification_note = note;
-                    let _ = worker_persist_checkpoint(
+                    worker_persist_verification_record(
+                        request_id,
+                        &post_disk,
+                        plan_digest,
+                        ok,
+                        if ok {
+                            Vec::new()
+                        } else {
+                            vec![report.verification_note.clone()]
+                        },
+                    )
+                    .map_err(|e| {
+                        PortableOsError::StorageReadError(format!(
+                            "Partition operation finished, but mandatory verification record persistence failed: {e}"
+                        ))
+                    })?;
+                    worker_persist_checkpoint(
                         request_id,
                         "partition-op",
                         None,
@@ -1122,7 +1195,12 @@ fn run_request(
                         } else {
                             Some(report.verification_note.clone())
                         },
-                    );
+                    )
+                    .map_err(|e| {
+                        PortableOsError::StorageReadError(format!(
+                            "Partition operation finished, but mandatory final checkpoint persistence failed: {e}"
+                        ))
+                    })?;
                 }
                 Err(err) => {
                     report.verified = false;

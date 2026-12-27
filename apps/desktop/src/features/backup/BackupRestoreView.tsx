@@ -117,15 +117,26 @@ export function BackupRestoreView() {
 
   // Startup incomplete restore transaction recovery
   const [incompleteTxs, setIncompleteTxs] = useState<IncompleteRestoreTx[]>([]);
+  const [recoveryScanState, setRecoveryScanState] = useState<
+    "idle" | "scanning" | "clean" | "pending" | "error"
+  >("idle");
+  const [recoveryScanError, setRecoveryScanError] = useState<string | null>(null);
   const [recoveringTx, setRecoveringTx] = useState<string | null>(null);
 
   const refreshIncompleteTxs = async () => {
     if (!isTauriRuntime()) return;
+    setRecoveryScanState("scanning");
+    setRecoveryScanError(null);
     try {
       const list = await scanIncompleteRestoreTxs();
       setIncompleteTxs(list);
-    } catch {
-      // Non-fatal: drive scan errors surface in disk banner
+      setRecoveryScanState(list.length > 0 ? "pending" : "clean");
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setIncompleteTxs([]);
+      setRecoveryScanError(msg);
+      setRecoveryScanState("error");
+      pushLog(`[RECOVERY-SCAN-FAILED] ${msg}`);
     }
   };
 
@@ -823,6 +834,34 @@ export function BackupRestoreView() {
           </div>
         </div>
       </div>
+
+      {/* Incomplete Restore WAL Recovery Scan Error (never silently hide scan failures) */}
+      {recoveryScanState === "error" && (
+        <div
+          className="xv-card p-2 px-3 d-flex flex-wrap align-items-center justify-content-between gap-2"
+          style={{
+            borderColor: "rgba(239, 68, 68, 0.5)",
+            background: "rgba(239, 68, 68, 0.08)",
+          }}
+        >
+          <div className="min-w-0">
+            <div className="small fw-bold text-danger">
+              RECOVERY SCAN FAILED — Cannot confirm drives are free of interrupted restores
+            </div>
+            <div className="small xv-text-secondary">
+              {recoveryScanError ?? "Unknown scan error."}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-outline-danger text-nowrap"
+            onClick={() => void refreshIncompleteTxs()}
+            disabled={Boolean(recoveringTx)}
+          >
+            Retry Scan
+          </button>
+        </div>
+      )}
 
       {/* Incomplete Restore WAL Recovery Alert (discovered automatically on mount) */}
       {incompleteTxs.length > 0 && (

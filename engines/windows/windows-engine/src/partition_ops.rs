@@ -582,10 +582,46 @@ pub struct ExpectedPartitionState {
     pub drive_letter: Option<char>,
 }
 
-/// Computes a proportional alignment tolerance: `min(64 MiB, max(8 MiB, 2% of target_bytes))`.
+/// Computes a strict alignment tolerance:
+/// - Small operations (`< 256 MiB`): `min(4 MiB, max(1 MiB, 2% of target_bytes))`
+/// - Larger operations (`>= 256 MiB`): `min(64 MiB, max(4 MiB, 1% of target_bytes))`
 fn proportional_size_tolerance(target_bytes: u64) -> u64 {
-    let two_pct = target_bytes / 50;
-    two_pct.clamp(8 * MIB, 64 * MIB)
+    if target_bytes < 256 * MIB {
+        (target_bytes / 50).clamp(MIB, 4 * MIB)
+    } else {
+        (target_bytes / 100).clamp(4 * MIB, 64 * MIB)
+    }
+}
+
+/// Checks whether a created partition's observed `role` / `partition_guid` matches `kind`.
+fn created_partition_matches_kind(
+    created: &portableos_models::PartitionInfo,
+    kind: &PartitionCreateKind,
+) -> bool {
+    let guid_upper = created
+        .partition_guid
+        .as_deref()
+        .map(|g| g.trim().trim_matches(['{', '}']).to_ascii_uppercase());
+    match kind {
+        PartitionCreateKind::Efi => {
+            created.role == portableos_models::PartitionRole::Efi
+                || guid_upper.as_deref() == Some("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+        }
+        PartitionCreateKind::Msr => {
+            created.role == portableos_models::PartitionRole::Msr
+                || guid_upper.as_deref() == Some("E3C9E316-0B5C-4DB8-817D-F92DF00215AE")
+        }
+        PartitionCreateKind::Recovery => {
+            created.role == portableos_models::PartitionRole::Recovery
+                || guid_upper.as_deref() == Some("DE94BBA4-06D1-4D40-A16A-BFD50179D6AC")
+        }
+        PartitionCreateKind::Primary => {
+            matches!(
+                created.role,
+                portableos_models::PartitionRole::Data | portableos_models::PartitionRole::Os
+            ) || guid_upper.as_deref() == Some("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
+        }
+    }
 }
 
 fn assert_unrelated_partitions_unchanged(
@@ -676,15 +712,26 @@ pub fn verify_partition_operation_against_pre(
                 return (false, msg);
             }
             let created = new_parts[0];
+            // P1 Finding 5: Verify actual partition role / GPT type GUID against requested kind!
+            if !created_partition_matches_kind(created, kind) {
+                return (
+                    false,
+                    format!(
+                        "Post-op mismatch: new Partition {:?} role={:?} guid={:?} does not match requested kind {:?}.",
+                        created.index, created.role, created.partition_guid, kind
+                    ),
+                );
+            }
+            // P1 Finding 6: Derive expected size from free extent when size_mb is None —
+            // never copy observed size_bytes as its own expected value!
+            let used_pre: u64 = pre_disk.partitions.iter().map(|p| p.size_bytes).sum();
+            let free_pre = pre_disk.fingerprint.capacity_bytes.saturating_sub(used_pre);
+            let derived_size_bytes = size_mb.map(|m| m.saturating_mul(MIB)).unwrap_or(free_pre);
             let expected = ExpectedPartitionState {
                 disk_fingerprint: pre_disk.fingerprint.clone(),
                 partition_number: created.index,
-                offset_bytes: Some(created.offset_bytes),
-                size_bytes: Some(
-                    size_mb
-                        .map(|m| m.saturating_mul(MIB))
-                        .unwrap_or(created.size_bytes),
-                ),
+                offset_bytes: None,
+                size_bytes: Some(derived_size_bytes),
                 partition_type: Some(format!("{kind:?}")),
                 filesystem: filesystem.map(|fs_req| match fs_req {
                     PartitionFs::Ntfs => portableos_models::FilesystemType::Ntfs,
@@ -765,6 +812,16 @@ pub fn verify_partition_operation_against_pre(
                         ),
                     );
                 }
+            } else if free_pre > 0 && created.size_bytes > free_pre.saturating_add(4 * MIB) {
+                return (
+                    false,
+                    format!(
+                        "Post-op mismatch: new Partition {:?} size {} MiB exceeded pre-op free extent {} MiB.",
+                        created.index,
+                        created.size_bytes / MIB,
+                        free_pre / MIB
+                    ),
+                );
             }
             (
                 true,
@@ -1874,5 +1931,50 @@ mod tests {
             },
         );
         assert!(!ok_shift);
+
+        // Small resize tolerance MUST reject an 8 MiB error on a 16 MiB shrink (tol is 1 MiB)!
+        let mut sloppy_small_shrink = pre.clone();
+        sloppy_small_shrink.partitions[0].size_bytes -= 8 * MIB;
+        let (ok_small_slop, _) = verify_partition_operation_against_pre(
+            &pre,
+            &sloppy_small_shrink,
+            &PartitionAction::ResizePartition {
+                partition_number: 1,
+                shrink_mb: Some(16),
+                extend: false,
+            },
+        );
+        assert!(!ok_small_slop);
+
+        // CreatePartition MUST reject mismatched partition role/GPT type!
+        let mut post_wrong_role = pre.clone();
+        post_wrong_role
+            .partitions
+            .push(portableos_models::PartitionInfo {
+                id: "p2".to_string(),
+                index: Some(2),
+                label: "BADTYPE".to_string(),
+                filesystem: portableos_models::FilesystemType::Fat32,
+                role: portableos_models::PartitionRole::Data,
+                offset_bytes: 11_000 * MIB,
+                size_bytes: 256 * MIB,
+                used_bytes: 0,
+                drive_letter: None,
+                partition_guid: None,
+                is_boot: false,
+                is_system: false,
+            });
+        let (ok_role, _) = verify_partition_operation_against_pre(
+            &pre,
+            &post_wrong_role,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Efi,
+                size_mb: Some(256),
+                filesystem: Some(PartitionFs::Fat32),
+                label: None,
+                drive_letter: None,
+            },
+        );
+        assert!(!ok_role);
     }
 }

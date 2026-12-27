@@ -991,12 +991,134 @@ pub struct RestoreJournalRecord {
     pub detail: Option<String>,
 }
 
+/// Durable transaction metadata written & fsynced to `tx-meta.json` BEFORE any file moves.
+/// Binds every restore WAL to a specific physical disk/volume and preserves pre-restore
+/// original SHA-256 hashes (Findings 1, 2 & 4).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreTxMetadata {
+    pub operation_id: String,
+    pub target_root: String,
+    pub disk_unique_id: String,
+    pub disk_serial: Option<String>,
+    pub disk_capacity_bytes: u64,
+    pub partition_guid: Option<String>,
+    pub archive_sha256: Option<String>,
+    pub expected_files: Vec<String>,
+    #[serde(default)]
+    pub original_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub replacement_hashes: BTreeMap<String, String>,
+    pub created_utc: String,
+}
+
+pub const RESTORE_TX_META_FILE: &str = "tx-meta.json";
+
+/// Reads `tx-meta.json` from `tx_dir` if present (validating it is not a symlink/reparse point).
+pub fn read_restore_tx_metadata(
+    tx_dir: &Path,
+) -> Result<Option<RestoreTxMetadata>, PortableOsError> {
+    let meta_path = tx_dir.join(RESTORE_TX_META_FILE);
+    match fs::symlink_metadata(&meta_path) {
+        Ok(m) => {
+            if is_reparse_or_symlink(&m) || !m.is_file() {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: `{}` is not a regular file (reparse/symlink rejected).",
+                    meta_path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(PortableOsError::StorageReadError(format!(
+                "Failed inspecting `{}`: {e}",
+                meta_path.display()
+            )));
+        }
+    }
+    let raw = fs::read_to_string(&meta_path).map_err(|e| {
+        PortableOsError::StorageReadError(format!("Failed reading `{}`: {e}", meta_path.display()))
+    })?;
+    let parsed: RestoreTxMetadata = serde_json::from_str(&raw).map_err(|e| {
+        PortableOsError::ParseError(format!(
+            "RecoveryRequired: corrupt `{}`: {e}",
+            meta_path.display()
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+fn write_restore_tx_metadata(
+    tx_dir: &Path,
+    meta: &RestoreTxMetadata,
+) -> Result<(), PortableOsError> {
+    use std::io::Write as _;
+    let path = tx_dir.join(RESTORE_TX_META_FILE);
+    let bytes = serde_json::to_vec_pretty(meta)
+        .map_err(|e| PortableOsError::ParseError(format!("serialize tx-meta: {e}")))?;
+    let mut f = fs::File::create(&path).map_err(|e| {
+        PortableOsError::StorageReadError(format!("Failed creating `{}`: {e}", path.display()))
+    })?;
+    f.write_all(&bytes).and_then(|_| f.sync_all()).map_err(|e| {
+        PortableOsError::StorageReadError(format!("Failed flushing `{}`: {e}", path.display()))
+    })
+}
+
+/// Validates that `tx_dir` is a direct child real directory (never a symlink/junction) under `dst_root`.
+fn validate_tx_dir_non_reparse(dst_root: &Path, tx_dir: &Path) -> Result<(), PortableOsError> {
+    let tx_name = tx_dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        PortableOsError::SafetyViolation("Invalid restore transaction directory name.".to_string())
+    })?;
+    if !tx_name.starts_with(".xivig-restore-tx-")
+        || tx_name.contains(['/', '\\'])
+        || tx_name.contains("..")
+    {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Rejected invalid restore transaction directory name `{tx_name}`."
+        )));
+    }
+    if tx_dir.parent() != Some(dst_root) {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: transaction dir `{}` is not a direct child of `{}`.",
+            tx_dir.display(),
+            dst_root.display()
+        )));
+    }
+    let meta = fs::symlink_metadata(tx_dir).map_err(|e| {
+        PortableOsError::StorageReadError(format!(
+            "Failed inspecting restore transaction dir `{}`: {e}",
+            tx_dir.display()
+        ))
+    })?;
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: refusing symlink/junction/reparse restore tx dir `{}`.",
+            tx_dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Scans `dst_root` for incomplete `.xivig-restore-tx-*` directories left by a crash/interruption.
+/// Uses `symlink_metadata()` and hard-rejects junctions/symlinks (P0 Finding 11).
 pub fn scan_incomplete_restore_transactions(
     dst_root: &Path,
 ) -> Result<Vec<PathBuf>, PortableOsError> {
-    if !dst_root.is_dir() {
-        return Ok(Vec::new());
+    let root_meta = match fs::symlink_metadata(dst_root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(PortableOsError::StorageReadError(format!(
+                "Failed inspecting `{}` for restore transactions: {e}",
+                dst_root.display()
+            )));
+        }
+    };
+    if is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Refusing to scan symlink/junction/reparse destination root `{}`.",
+            dst_root.display()
+        )));
     }
     let mut found = Vec::new();
     let entries = fs::read_dir(dst_root).map_err(|e| {
@@ -1013,8 +1135,24 @@ pub fn scan_incomplete_restore_transactions(
             ))
         })?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(".xivig-restore-tx-") && entry.path().is_dir() {
-            found.push(entry.path());
+        if !name.starts_with(".xivig-restore-tx-") {
+            continue;
+        }
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p).map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed inspecting restore tx entry `{}`: {e}",
+                p.display()
+            ))
+        })?;
+        if is_reparse_or_symlink(&meta) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: refusing symlink/junction restore tx entry `{}`.",
+                p.display()
+            )));
+        }
+        if meta.is_dir() {
+            found.push(p);
         }
     }
     found.sort();
@@ -1046,13 +1184,40 @@ pub struct RestoreTxSummary {
     pub status_summary: String,
 }
 
+/// Strict per-file state-machine transition validator (P0 Finding 3).
+fn is_valid_wal_transition(had_existing: bool, prev: Option<&str>, next: &str) -> bool {
+    match (had_existing, prev, next) {
+        // Every file MUST start with `intent`.
+        (_, None, "intent") => true,
+        // Existing file transitions:
+        (true, Some("intent"), "preserved" | "rollback-intent" | "rollback-complete") => true,
+        (true, Some("preserved"), "committed" | "rollback-intent") => true,
+        (true, Some("committed"), "rollback-intent") => true,
+        (
+            true,
+            Some("rollback-intent"),
+            "replacement-removed" | "original-restored" | "rollback-complete",
+        ) => true,
+        (true, Some("replacement-removed"), "original-restored") => true,
+        (true, Some("original-restored"), "rollback-complete") => true,
+        // New file transitions:
+        (false, Some("intent"), "committed" | "rollback-intent" | "rollback-complete") => true,
+        (false, Some("committed"), "rollback-intent") => true,
+        (false, Some("rollback-intent"), "replacement-removed" | "rollback-complete") => true,
+        (false, Some("replacement-removed"), "rollback-complete") => true,
+        _ => false,
+    }
+}
+
 /// Validates strict monotonic sequence numbers, allowlisted state names, consistent
-/// `had_existing` flags, non-empty paths on file records, and final `tx-complete` ordering
-/// before ANY recovery action touches disk.
+/// `had_existing` flags, strict per-file transition order (P0 Finding 3), and proves EVERY
+/// file reached `committed` with zero rollback states before accepting `tx-complete` (P0 Finding 1).
 fn validate_wal_records(records: &[RestoreJournalRecord]) -> Result<bool, PortableOsError> {
     let mut prev_seq = 0u64;
     let mut seen_complete_at: Option<usize> = None;
     let mut had_existing_by_path: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut last_state_by_path: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut any_rollback = false;
     for (idx, rec) in records.iter().enumerate() {
         if !VALID_WAL_STATES.contains(&rec.state.as_str()) {
             return Err(PortableOsError::SafetyViolation(format!(
@@ -1075,6 +1240,19 @@ fn validate_wal_records(records: &[RestoreJournalRecord]) -> Result<bool, Portab
                     "RecoveryRequired: tx-complete record must have empty rel_path at line {}",
                     idx + 1
                 )));
+            }
+            if any_rollback {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: tx-complete rejected because rollback records exist (line {})",
+                    idx + 1
+                )));
+            }
+            for (rel, st) in &last_state_by_path {
+                if *st != "committed" {
+                    return Err(PortableOsError::SafetyViolation(format!(
+                        "RecoveryRequired: tx-complete rejected because `{rel}` ended in `{st}` (expected `committed`)"
+                    )));
+                }
             }
             seen_complete_at = Some(idx);
         } else {
@@ -1104,15 +1282,27 @@ fn validate_wal_records(records: &[RestoreJournalRecord]) -> Result<bool, Portab
             } else {
                 had_existing_by_path.insert(rec.rel_path.as_str(), rec.had_existing);
             }
-            if !rec.had_existing && matches!(rec.state.as_str(), "preserved" | "original-restored")
-            {
+            let prev_state = last_state_by_path.get(rec.rel_path.as_str()).copied();
+            if !is_valid_wal_transition(rec.had_existing, prev_state, rec.state.as_str()) {
                 return Err(PortableOsError::SafetyViolation(format!(
-                    "RecoveryRequired: impossible WAL state `{}` for new file `{}` at line {}",
-                    rec.state,
+                    "RecoveryRequired: illegal WAL transition for `{}` (had_existing={}): {:?} -> `{}` at line {}",
                     rec.rel_path,
+                    rec.had_existing,
+                    prev_state,
+                    rec.state,
                     idx + 1
                 )));
             }
+            if matches!(
+                rec.state.as_str(),
+                "rollback-intent"
+                    | "replacement-removed"
+                    | "original-restored"
+                    | "rollback-complete"
+            ) {
+                any_rollback = true;
+            }
+            last_state_by_path.insert(rec.rel_path.as_str(), rec.state.as_str());
         }
     }
     Ok(seen_complete_at.is_some())
@@ -1202,8 +1392,31 @@ pub fn recover_restore_transaction(
     dst_root: &Path,
     tx_dir: &Path,
 ) -> Result<usize, PortableOsError> {
+    // P0 Finding 11: Reject symlinks/junctions & non-direct-child tx dirs immediately!
+    validate_tx_dir_non_reparse(dst_root, tx_dir)?;
     let journal_path = tx_dir.join("journal.jsonl");
+    let jm = fs::symlink_metadata(&journal_path).map_err(|e| {
+        PortableOsError::StorageReadError(format!(
+            "RecoveryRequired: cannot inspect restore WAL `{}`: {e}",
+            journal_path.display()
+        ))
+    })?;
+    if is_reparse_or_symlink(&jm) || !jm.is_file() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: restore WAL `{}` is not a regular file.",
+            journal_path.display()
+        )));
+    }
     let tx_backup_dir = tx_dir.join("backup");
+    if let Ok(bm) = fs::symlink_metadata(&tx_backup_dir) {
+        if is_reparse_or_symlink(&bm) || !bm.is_dir() {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: restore backup dir `{}` is not a regular directory.",
+                tx_backup_dir.display()
+            )));
+        }
+    }
+    let tx_meta = read_restore_tx_metadata(tx_dir)?;
     let content = fs::read_to_string(&journal_path).map_err(|e| {
         PortableOsError::StorageReadError(format!(
             "RecoveryRequired: cannot read restore WAL `{}`: {e}",
@@ -1227,6 +1440,51 @@ pub fn recover_restore_transaction(
     }
     let tx_completed = validate_wal_records(&records)?;
     if tx_completed {
+        // P0 Finding 1: Do NOT blindly delete tx_dir just because tx-complete exists!
+        // Verify every committed file exists at dst_root (and matches replacement hash if stored),
+        // and verify expected_files (when present in tx-meta.json) matches the committed set.
+        let committed_set: Vec<&str> = records
+            .iter()
+            .filter(|r| r.state == "committed")
+            .map(|r| r.rel_path.as_str())
+            .collect();
+        if let Some(ref meta) = tx_meta {
+            for exp in &meta.expected_files {
+                if !committed_set.contains(&exp.as_str()) {
+                    return Err(PortableOsError::SafetyViolation(format!(
+                        "RecoveryRequired: tx-complete missing expected file `{exp}` from tx-meta.json; retaining `{}`.",
+                        tx_dir.display()
+                    )));
+                }
+            }
+        }
+        for rel in &committed_set {
+            let dst = validate_contained_destination(dst_root, rel)?;
+            let dm = fs::symlink_metadata(&dst).map_err(|e| {
+                PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: tx-complete file `{rel}` missing on disk ({e}); retaining `{}`.",
+                    tx_dir.display()
+                ))
+            })?;
+            if is_reparse_or_symlink(&dm) || !dm.is_file() {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: tx-complete file `{rel}` is not a regular file; retaining `{}`.",
+                    tx_dir.display()
+                )));
+            }
+            if let Some(expected_hash) = tx_meta
+                .as_ref()
+                .and_then(|m| m.replacement_hashes.get(*rel))
+            {
+                let actual = compute_sha256_hex(&dst)?;
+                if !actual.eq_ignore_ascii_case(expected_hash) {
+                    return Err(PortableOsError::SafetyViolation(format!(
+                        "RecoveryRequired: tx-complete file `{rel}` hash mismatch; retaining `{}`.",
+                        tx_dir.display()
+                    )));
+                }
+            }
+        }
         fs::remove_dir_all(tx_dir).map_err(|e| {
             PortableOsError::StorageReadError(format!(
                 "Failed cleaning already-completed restore tx dir `{}`: {e}",
@@ -1298,6 +1556,38 @@ pub fn recover_restore_transaction(
             // Reconcile actual filesystem state with WAL!
             if bak_exists && !dst_exists {
                 // Covers crash right after rename(orig, bak) BEFORE `preserved` flushed (P0 Finding 1)!
+                if !st.preserved {
+                    next_seq += 1;
+                    if let Err(e) = append_wal_record(
+                        &journal_path,
+                        &RestoreJournalRecord {
+                            seq: next_seq,
+                            rel_path: rel.clone(),
+                            had_existing: true,
+                            state: "preserved".to_string(),
+                            detail: Some("reconciled backup/ presence".to_string()),
+                        },
+                    ) {
+                        errors.push(format!("{rel} (wal preserved): {e}"));
+                        continue;
+                    }
+                }
+                if !st.rollback_intent {
+                    next_seq += 1;
+                    if let Err(e) = append_wal_record(
+                        &journal_path,
+                        &RestoreJournalRecord {
+                            seq: next_seq,
+                            rel_path: rel.clone(),
+                            had_existing: true,
+                            state: "rollback-intent".to_string(),
+                            detail: Some("reconciling backup/".to_string()),
+                        },
+                    ) {
+                        errors.push(format!("{rel} (wal rollback-intent): {e}"));
+                        continue;
+                    }
+                }
                 if let Some(parent) = dst.parent() {
                     if let Err(e) = fs::create_dir_all(parent) {
                         errors.push(format!("{rel} (mkdir parent): {e}"));
@@ -1433,7 +1723,87 @@ pub fn recover_restore_transaction(
                     continue;
                 }
             } else {
-                // preserved=true, !original_restored, !bak_exists, dst_exists: backup vanished unexpectedly!
+                // P1 Finding 2: preserved=true, !original_restored, !bak_exists, dst_exists.
+                // Reconcile via pre-transaction original_sha256 in tx-meta.json!
+                let orig_hash = tx_meta.as_ref().and_then(|m| m.original_hashes.get(rel));
+                if let Some(expected_orig) = orig_hash {
+                    match compute_sha256_hex(&dst) {
+                        Ok(actual) if actual.eq_ignore_ascii_case(expected_orig) => {
+                            if !st.rollback_intent {
+                                next_seq += 1;
+                                if let Err(e) = append_wal_record(
+                                    &journal_path,
+                                    &RestoreJournalRecord {
+                                        seq: next_seq,
+                                        rel_path: rel.clone(),
+                                        had_existing: true,
+                                        state: "rollback-intent".to_string(),
+                                        detail: Some("reconciling restored original".to_string()),
+                                    },
+                                ) {
+                                    errors.push(format!("{rel} (wal rollback-intent): {e}"));
+                                    continue;
+                                }
+                            }
+                            if st.committed && !st.replacement_removed {
+                                next_seq += 1;
+                                if let Err(e) = append_wal_record(
+                                    &journal_path,
+                                    &RestoreJournalRecord {
+                                        seq: next_seq,
+                                        rel_path: rel.clone(),
+                                        had_existing: true,
+                                        state: "replacement-removed".to_string(),
+                                        detail: Some("verified original hash at dst".to_string()),
+                                    },
+                                ) {
+                                    errors.push(format!("{rel} (wal replacement-removed): {e}"));
+                                    continue;
+                                }
+                            }
+                            next_seq += 1;
+                            if let Err(e) = append_wal_record(
+                                &journal_path,
+                                &RestoreJournalRecord {
+                                    seq: next_seq,
+                                    rel_path: rel.clone(),
+                                    had_existing: true,
+                                    state: "original-restored".to_string(),
+                                    detail: Some("verified by original_sha256".to_string()),
+                                },
+                            ) {
+                                errors.push(format!("{rel} (wal original-restored): {e}"));
+                                continue;
+                            }
+                            next_seq += 1;
+                            if let Err(e) = append_wal_record(
+                                &journal_path,
+                                &RestoreJournalRecord {
+                                    seq: next_seq,
+                                    rel_path: rel.clone(),
+                                    had_existing: true,
+                                    state: "rollback-complete".to_string(),
+                                    detail: None,
+                                },
+                            ) {
+                                errors.push(format!("{rel} (wal rollback-complete): {e}"));
+                                continue;
+                            }
+                            recovered_count += 1;
+                            continue;
+                        }
+                        Ok(_) => {
+                            errors.push(format!(
+                                "{rel} (RecoveryRequired: dst SHA-256 does not match pre-restore original hash)"
+                            ));
+                            continue;
+                        }
+                        Err(e) => {
+                            errors.push(format!("{rel} (hash check failed): {e}"));
+                            continue;
+                        }
+                    }
+                }
                 errors.push(format!(
                     "{rel} (contradictory state: original was preserved, backup missing, and original-restored not recorded)"
                 ));
@@ -1537,6 +1907,25 @@ fn append_wal_record(
         })
 }
 
+/// Verifies a transaction's persisted `tx-meta.json` matches the live destination disk identity.
+pub fn verify_restore_tx_disk_binding(
+    meta: &RestoreTxMetadata,
+    live_unique_id: &str,
+    live_serial: Option<&str>,
+    live_capacity_bytes: u64,
+) -> Result<(), PortableOsError> {
+    if meta.disk_unique_id != live_unique_id
+        || meta.disk_serial.as_deref() != live_serial
+        || meta.disk_capacity_bytes != live_capacity_bytes
+    {
+        return Err(PortableOsError::DiskIdentityMismatch(format!(
+            "RecoveryRequired: restore transaction `{}` is bound to disk `{}` (serial={:?}, cap={}), not live disk `{live_unique_id}` (serial={live_serial:?}, cap={live_capacity_bytes}).",
+            meta.operation_id, meta.disk_unique_id, meta.disk_serial, meta.disk_capacity_bytes
+        )));
+    }
+    Ok(())
+}
+
 /// Safely restores a `.zip` backup archive into `dst_root` after validating every entry
 /// against path traversal / reserved names and optionally verifying every SHA-256 hash.
 pub fn restore_drive_backup_root<F>(
@@ -1544,6 +1933,22 @@ pub fn restore_drive_backup_root<F>(
     dst_root: &Path,
     verify: bool,
     dry_run: bool,
+    on_progress: F,
+) -> Result<BackupRestoreReport, PortableOsError>
+where
+    F: FnMut(BackupProgress),
+{
+    restore_drive_backup_root_with_binding(zip_path, dst_root, verify, dry_run, None, on_progress)
+}
+
+/// Same as `restore_drive_backup_root`, binding the transaction journal (`tx-meta.json`) to an
+/// explicit physical disk/volume fingerprint and operation ID (P1 Finding 4).
+pub fn restore_drive_backup_root_with_binding<F>(
+    zip_path: &Path,
+    dst_root: &Path,
+    verify: bool,
+    dry_run: bool,
+    tx_binding: Option<&RestoreTxMetadata>,
     mut on_progress: F,
 ) -> Result<BackupRestoreReport, PortableOsError>
 where
@@ -1745,6 +2150,36 @@ where
             ))
         })?;
         let (_, staged_files) = collect_backup_tree(&stage_dir)?;
+        // P1 Findings 1, 2 & 4: Compute pre-restore original & replacement hashes and persist
+        // durable `tx-meta.json` BEFORE moving a single file!
+        let mut orig_hashes = BTreeMap::new();
+        let mut repl_hashes = BTreeMap::new();
+        let mut expected_files = Vec::with_capacity(staged_files.len());
+        for (rel, _) in &staged_files {
+            expected_files.push(rel.clone());
+            let src_p = validate_contained_destination(&stage_dir, rel)?;
+            let dst_p = validate_contained_destination(dst_root, rel)?;
+            if dst_p.is_file() {
+                orig_hashes.insert(rel.clone(), compute_sha256_hex(&dst_p)?);
+            }
+            repl_hashes.insert(rel.clone(), compute_sha256_hex(&src_p)?);
+        }
+        let mut meta = tx_binding.cloned().unwrap_or_else(|| RestoreTxMetadata {
+            operation_id: format!(
+                "rst-local-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            ),
+            target_root: dst_root.to_string_lossy().to_string(),
+            ..RestoreTxMetadata::default()
+        });
+        meta.expected_files = expected_files;
+        meta.original_hashes = orig_hashes;
+        meta.replacement_hashes = repl_hashes;
+        write_restore_tx_metadata(&tx_dir, &meta)?;
+
         for (rel, _) in staged_files {
             let src = validate_contained_destination(&stage_dir, &rel)?;
             let dst = validate_contained_destination(dst_root, &rel)?;
@@ -3024,6 +3459,191 @@ mod tests {
         assert_eq!(fs::read(dc.join("XIVIG/a.txt")).unwrap(), b"MAYBE-NEW");
 
         for p in [d1, d2, d3, d4, d5, d6, d7, d8, dc] {
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+
+    #[test]
+    fn rev5_wal_transition_order_tx_complete_hash_reconcile_and_binding_tests() {
+        // 1. tx-complete with incomplete `intent`-only file MUST fail closed & keep backup/!
+        let d_inc = temp_dir("rev5-inc");
+        let t_inc = d_inc.join(".xivig-restore-tx-inc");
+        fs::create_dir_all(t_inc.join("backup/XIVIG")).unwrap();
+        fs::write(t_inc.join("backup/XIVIG/important.dat"), b"PRESERVED").unwrap();
+        append_wal_record(
+            &t_inc.join("journal.jsonl"),
+            &RestoreJournalRecord {
+                seq: 1,
+                rel_path: "XIVIG/important.dat".to_string(),
+                had_existing: true,
+                state: "intent".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        append_wal_record(
+            &t_inc.join("journal.jsonl"),
+            &RestoreJournalRecord {
+                seq: 2,
+                rel_path: String::new(),
+                had_existing: false,
+                state: "tx-complete".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        assert!(recover_restore_transaction(&d_inc, &t_inc).is_err());
+        assert!(t_inc.join("backup/XIVIG/important.dat").is_file());
+
+        // 2. Illegal transition ordering: intent -> rollback-complete -> committed MUST fail!
+        let d_ord = temp_dir("rev5-ord");
+        let t_ord = d_ord.join(".xivig-restore-tx-ord");
+        fs::create_dir_all(&t_ord).unwrap();
+        for (seq, st) in [(1, "intent"), (2, "rollback-complete"), (3, "committed")] {
+            append_wal_record(
+                &t_ord.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: "XIVIG/a.txt".to_string(),
+                    had_existing: true,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert!(recover_restore_transaction(&d_ord, &t_ord).is_err());
+        assert!(t_ord.exists());
+
+        // 3. Illegal transition ordering: intent -> original-restored (without preserved/rollback-intent)!
+        let t_ord2 = d_ord.join(".xivig-restore-tx-ord2");
+        fs::create_dir_all(&t_ord2).unwrap();
+        for (seq, st) in [(1, "intent"), (2, "original-restored")] {
+            append_wal_record(
+                &t_ord2.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: "XIVIG/a.txt".to_string(),
+                    had_existing: true,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert!(recover_restore_transaction(&d_ord, &t_ord2).is_err());
+        assert!(t_ord2.exists());
+
+        // 4. Crash after restoring original, before `original-restored` record:
+        //    - Matching original_sha256 in tx-meta.json -> auto-recovers cleanly!
+        let d_ok = temp_dir("rev5-orig-ok");
+        let t_ok = d_ok.join(".xivig-restore-tx-ok");
+        fs::create_dir_all(d_ok.join("XIVIG")).unwrap();
+        fs::create_dir_all(t_ok.join("backup")).unwrap();
+        let orig_path = d_ok.join("XIVIG/a.txt");
+        fs::write(&orig_path, b"GENUINE-ORIGINAL").unwrap();
+        let orig_sha = compute_sha256_hex(&orig_path).unwrap();
+        let mut orig_hashes = BTreeMap::new();
+        orig_hashes.insert("XIVIG/a.txt".to_string(), orig_sha);
+        write_restore_tx_metadata(
+            &t_ok,
+            &RestoreTxMetadata {
+                operation_id: "rst-ok".to_string(),
+                target_root: d_ok.to_string_lossy().to_string(),
+                disk_unique_id: "UID-1".to_string(),
+                disk_serial: Some("SER-1".to_string()),
+                disk_capacity_bytes: 1000,
+                partition_guid: None,
+                archive_sha256: None,
+                expected_files: vec!["XIVIG/a.txt".to_string()],
+                original_hashes: orig_hashes.clone(),
+                replacement_hashes: BTreeMap::new(),
+                created_utc: "2026-12-27T00:00:00Z".to_string(),
+            },
+        )
+        .unwrap();
+        for (seq, st) in [
+            (1, "intent"),
+            (2, "preserved"),
+            (3, "committed"),
+            (4, "rollback-intent"),
+            (5, "replacement-removed"),
+        ] {
+            append_wal_record(
+                &t_ok.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: "XIVIG/a.txt".to_string(),
+                    had_existing: true,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(recover_restore_transaction(&d_ok, &t_ok).unwrap(), 1);
+        assert!(!t_ok.exists());
+        assert_eq!(fs::read(&orig_path).unwrap(), b"GENUINE-ORIGINAL");
+
+        //    - Mismatched dst hash when backup is missing -> MUST fail closed & keep tx dir!
+        let d_bad = temp_dir("rev5-orig-bad");
+        let t_bad = d_bad.join(".xivig-restore-tx-bad");
+        fs::create_dir_all(d_bad.join("XIVIG")).unwrap();
+        fs::create_dir_all(t_bad.join("backup")).unwrap();
+        fs::write(d_bad.join("XIVIG/a.txt"), b"TAMPERED-CONTENT").unwrap();
+        write_restore_tx_metadata(
+            &t_bad,
+            &RestoreTxMetadata {
+                operation_id: "rst-bad".to_string(),
+                target_root: d_bad.to_string_lossy().to_string(),
+                disk_unique_id: "UID-1".to_string(),
+                disk_serial: Some("SER-1".to_string()),
+                disk_capacity_bytes: 1000,
+                original_hashes: orig_hashes,
+                ..RestoreTxMetadata::default()
+            },
+        )
+        .unwrap();
+        for (seq, st) in [
+            (1, "intent"),
+            (2, "preserved"),
+            (3, "committed"),
+            (4, "rollback-intent"),
+            (5, "replacement-removed"),
+        ] {
+            append_wal_record(
+                &t_bad.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: "XIVIG/a.txt".to_string(),
+                    had_existing: true,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert!(recover_restore_transaction(&d_bad, &t_bad).is_err());
+        assert!(t_bad.exists());
+
+        // 5. Volume identity mismatch MUST fail closed!
+        let meta = RestoreTxMetadata {
+            operation_id: "rst-bind".to_string(),
+            disk_unique_id: "UID-A".to_string(),
+            disk_serial: Some("SER-A".to_string()),
+            disk_capacity_bytes: 1024,
+            ..RestoreTxMetadata::default()
+        };
+        assert!(verify_restore_tx_disk_binding(&meta, "UID-A", Some("SER-A"), 1024).is_ok());
+        assert!(verify_restore_tx_disk_binding(&meta, "UID-B", Some("SER-A"), 1024).is_err());
+        assert!(verify_restore_tx_disk_binding(&meta, "UID-A", Some("SER-B"), 1024).is_err());
+
+        // 6. Non-direct-child tx_dir MUST be rejected!
+        let nested = d_bad.join("sub").join(".xivig-restore-tx-nested");
+        fs::create_dir_all(&nested).unwrap();
+        assert!(recover_restore_transaction(&d_bad, &nested).is_err());
+
+        for p in [d_inc, d_ord, d_ok, d_bad] {
             let _ = fs::remove_dir_all(&p);
         }
     }

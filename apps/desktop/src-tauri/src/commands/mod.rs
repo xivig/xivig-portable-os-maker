@@ -44,15 +44,17 @@ use windows_engine::{
     collect_used_drive_letters, create_drive_backup_root, detect_ventoy_exe_in,
     detect_winpe_environment, has_vtoy_efi_partition, init_multiboot_layout_root,
     inspect_restore_transaction, inspect_zip_backup, multiboot_categories,
-    preview_restore_conflicts, recover_restore_transaction, remove_multiboot_image_root,
-    restore_drive_backup_root, run_multi_clone_migration_dry_run, run_windows_deployment_dry_run,
+    preview_restore_conflicts, read_restore_tx_metadata, recover_restore_transaction,
+    remove_multiboot_image_root, restore_drive_backup_root_with_binding,
+    run_multi_clone_migration_dry_run, run_windows_deployment_dry_run,
     scan_incomplete_restore_transactions, scan_multiboot_root,
     validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
-    verify_ventoy_exe_pin, ActiveJobCancel, BackupArchiveSummary, BackupCreateReport,
-    BackupRestoreReport, CloneMigrationPlan, CloneMode, FastCloneReport, MultiCloneExecutionReport,
-    MultiCloneMigrationPlan, MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo,
-    MultibootDriveStatus, PartitionAction, PartitionOperationPlan, PrepareMultibootReport,
-    RestoreConflictReport, VentoyBootloaderStatus, VentoyInstallRequest,
+    verify_restore_tx_disk_binding, verify_ventoy_exe_pin, ActiveJobCancel, BackupArchiveSummary,
+    BackupCreateReport, BackupRestoreReport, CloneMigrationPlan, CloneMode, FastCloneReport,
+    MultiCloneExecutionReport, MultiCloneMigrationPlan, MultibootAddReport, MultibootAddRequest,
+    MultibootCategoryInfo, MultibootDriveStatus, PartitionAction, PartitionOperationPlan,
+    PrepareMultibootReport, RestoreConflictReport, RestoreTxMetadata, VentoyBootloaderStatus,
+    VentoyInstallRequest,
 };
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
@@ -2526,11 +2528,28 @@ pub async fn recover_restore_tx(
         let disks = WindowsReadOnlyStorageBackend.list_disks()?;
         let target_disk = resolve_unambiguous_disk_for_root(&disks, &root)?;
         let tx_dir = root.join(&tx_dir_name);
-        if !tx_dir.is_dir() {
-            return Err(PortableOsError::InvalidInput(format!(
-                "Restore transaction directory not found: `{}`.",
+        let tx_meta_fs = std::fs::symlink_metadata(&tx_dir).map_err(|e| {
+            PortableOsError::InvalidInput(format!(
+                "Restore transaction directory not found or unreadable: `{}` ({e}).",
+                tx_dir.display()
+            ))
+        })?;
+        if portableos_security::is_reparse_or_symlink(&tx_meta_fs) || !tx_meta_fs.is_dir() {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: refusing symlink/junction/reparse restore tx dir `{}`.",
                 tx_dir.display()
             )));
+        }
+        // P1 Finding 4: Verify durable disk/volume identity binding in tx-meta.json!
+        if let Some(meta) = read_restore_tx_metadata(&tx_dir)? {
+            if !meta.disk_unique_id.is_empty() {
+                verify_restore_tx_disk_binding(
+                    &meta,
+                    &target_disk.fingerprint.unique_id,
+                    target_disk.fingerprint.serial.as_deref(),
+                    target_disk.fingerprint.capacity_bytes,
+                )?;
+            }
         }
         let op_id = format!("rst-rec-{}", sample_timestamp_utc().replace(':', "-"));
         persist_operation_checkpoint_required(
@@ -2622,11 +2641,29 @@ pub async fn restore_drive_backup(
         } else {
             None
         };
-        let result = restore_drive_backup_root(
+        let tx_binding = target_fp.as_ref().map(|fp| {
+            let archive_sha =
+                portableos_core::sha256_file_hex(std::path::Path::new(zip_path.trim())).ok();
+            RestoreTxMetadata {
+                operation_id: op_id.clone(),
+                target_root: root.to_string_lossy().to_string(),
+                disk_unique_id: fp.unique_id.clone(),
+                disk_serial: fp.serial.clone(),
+                disk_capacity_bytes: fp.capacity_bytes,
+                partition_guid: None,
+                archive_sha256: archive_sha,
+                expected_files: Vec::new(),
+                original_hashes: std::collections::BTreeMap::new(),
+                replacement_hashes: std::collections::BTreeMap::new(),
+                created_utc: sample_timestamp_utc(),
+            }
+        });
+        let result = restore_drive_backup_root_with_binding(
             std::path::Path::new(zip_path.trim()),
             &root,
             verify,
             dry_run,
+            tx_binding.as_ref(),
             |p| {
                 let _ = app.emit(
                     BACKUP_PROGRESS_EVENT,
