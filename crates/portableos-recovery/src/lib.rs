@@ -14,6 +14,9 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OperationCheckpointKind {
+    OperationApproved,
+    PreWriteCheckpoint,
+    ExecutionStarted,
     BackupScanning,
     BackupArchiveWritten,
     BackupVerified,
@@ -23,7 +26,9 @@ pub enum OperationCheckpointKind {
     VentoyStaged,
     VentoyBootloaderWriting,
     VentoyVerified,
+    PartitioningStarted,
     PartitionLayoutChanged,
+    MigrationPartitioningStarted,
     MigrationPartitioningCompleted,
     MigrationFileCopyCompleted,
     BootVerificationFailed,
@@ -33,11 +38,15 @@ impl OperationCheckpointKind {
     pub fn disk_may_be_modified(self) -> bool {
         !matches!(
             self,
-            Self::BackupScanning
+            Self::OperationApproved
+                | Self::PreWriteCheckpoint
+                | Self::BackupScanning
                 | Self::BackupArchiveWritten
                 | Self::BackupVerified
                 | Self::RestoreStaging
                 | Self::VentoyStaged
+                | Self::PartitioningStarted
+                | Self::MigrationPartitioningStarted
         )
     }
 }

@@ -1021,11 +1021,56 @@ pub fn scan_incomplete_restore_transactions(
     Ok(found)
 }
 
+/// Valid WAL states enforced by strict sequence/state validation (Findings 1, 2 & 9).
+const VALID_WAL_STATES: &[&str] = &[
+    "intent",
+    "preserved",
+    "committed",
+    "rollback-intent",
+    "replacement-removed",
+    "original-restored",
+    "rollback-complete",
+    "tx-complete",
+];
+
+/// Validates strict monotonic sequence numbers, allowlisted state names, and final `tx-complete`
+/// ordering before ANY recovery action touches disk.
+fn validate_wal_records(records: &[RestoreJournalRecord]) -> Result<bool, PortableOsError> {
+    let mut prev_seq = 0u64;
+    let mut seen_complete_at: Option<usize> = None;
+    for (idx, rec) in records.iter().enumerate() {
+        if !VALID_WAL_STATES.contains(&rec.state.as_str()) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: unknown WAL state `{}` at line {}",
+                rec.state,
+                idx + 1
+            )));
+        }
+        if rec.seq <= prev_seq {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: non-monotonic WAL seq {} after {prev_seq} at line {}",
+                rec.seq,
+                idx + 1
+            )));
+        }
+        prev_seq = rec.seq;
+        if rec.state == "tx-complete" {
+            seen_complete_at = Some(idx);
+        } else if seen_complete_at.is_some() {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: unexpected WAL record `{}` after tx-complete at line {}",
+                rec.state,
+                idx + 1
+            )));
+        }
+    }
+    Ok(seen_complete_at.is_some())
+}
+
 /// Replays an incomplete `.xivig-restore-tx-*` write-ahead journal (`journal.jsonl`) in reverse
-/// order to restore every original file from `backup/` and remove partial replacements.
-///
-/// Never ignores removal, validation, or rename errors: if ANY recovery step fails, `tx_dir`
-/// and `journal.jsonl` are retained and `Err` (`RecoveryRequired`) is returned.
+/// order, **reconciling every entry against the actual destination & backup filesystem state**
+/// so crashes right after `rename(orig, bak)` (before `preserved` flushes) or mid-rollback
+/// recover safely without ever guessing or ignoring errors (P0 Findings 1, 2, 4 & 9).
 pub fn recover_restore_transaction(
     dst_root: &Path,
     tx_dir: &Path,
@@ -1053,7 +1098,8 @@ pub fn recover_restore_transaction(
         })?;
         records.push(rec);
     }
-    if records.iter().any(|r| r.state == "tx-complete") {
+    let tx_completed = validate_wal_records(&records)?;
+    if tx_completed {
         fs::remove_dir_all(tx_dir).map_err(|e| {
             PortableOsError::StorageReadError(format!(
                 "Failed cleaning already-completed restore tx dir `{}`: {e}",
@@ -1063,29 +1109,47 @@ pub fn recover_restore_transaction(
         return Ok(0);
     }
 
-    // Fold latest state per rel_path preserving discovery order.
+    // Track per-file WAL facts: (had_existing, committed, rollback_intent, replacement_removed, original_restored, rollback_complete)
+    #[derive(Default)]
+    struct EntryWalState {
+        had_existing: bool,
+        preserved: bool,
+        committed: bool,
+        rollback_intent: bool,
+        replacement_removed: bool,
+        original_restored: bool,
+        rollback_complete: bool,
+    }
     let mut order: Vec<String> = Vec::new();
-    let mut state_map: BTreeMap<String, (bool, bool, bool)> = BTreeMap::new();
+    let mut state_map: BTreeMap<String, EntryWalState> = BTreeMap::new();
     for rec in &records {
         if rec.rel_path.is_empty() {
             continue;
         }
         let entry = state_map.entry(rec.rel_path.clone()).or_insert_with(|| {
             order.push(rec.rel_path.clone());
-            (rec.had_existing, false, false)
+            EntryWalState::default()
         });
-        entry.0 = entry.0 || rec.had_existing;
+        entry.had_existing = entry.had_existing || rec.had_existing;
         match rec.state.as_str() {
-            "preserved" => entry.1 = true,
-            "committed" => entry.2 = true,
+            "preserved" => entry.preserved = true,
+            "committed" => entry.committed = true,
+            "rollback-intent" => entry.rollback_intent = true,
+            "replacement-removed" => entry.replacement_removed = true,
+            "original-restored" => entry.original_restored = true,
+            "rollback-complete" => entry.rollback_complete = true,
             _ => {}
         }
     }
 
+    let mut next_seq = records.last().map(|r| r.seq).unwrap_or(0);
     let mut errors = Vec::new();
     let mut recovered_count = 0usize;
     for rel in order.iter().rev() {
-        let (had_existing, preserved, committed) = state_map[rel];
+        let st = &state_map[rel];
+        if st.rollback_complete {
+            continue;
+        }
         let dst = match validate_contained_destination(dst_root, rel) {
             Ok(p) => p,
             Err(e) => {
@@ -1093,47 +1157,142 @@ pub fn recover_restore_transaction(
                 continue;
             }
         };
-        if committed {
-            if let Err(e) = fs::remove_file(&dst) {
-                if e.kind() != std::io::ErrorKind::NotFound {
+        let bak = match validate_contained_destination(&tx_backup_dir, rel) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("{rel} (bak validate): {e}"));
+                continue;
+            }
+        };
+        let dst_exists = dst.exists();
+        let bak_exists = bak.exists();
+
+        if st.had_existing {
+            // Reconcile actual filesystem state with WAL!
+            if bak_exists && !dst_exists {
+                // Covers crash right after rename(orig, bak) BEFORE `preserved` flushed (P0 Finding 1)!
+                if let Some(parent) = dst.parent() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        errors.push(format!("{rel} (mkdir parent): {e}"));
+                        continue;
+                    }
+                }
+                if let Err(e) = fs::rename(&bak, &dst) {
+                    errors.push(format!("{rel} (restore original): {e}"));
+                    continue;
+                }
+                next_seq += 1;
+                if let Err(e) = append_wal_record(
+                    &journal_path,
+                    &RestoreJournalRecord {
+                        seq: next_seq,
+                        rel_path: rel.clone(),
+                        had_existing: true,
+                        state: "original-restored".to_string(),
+                        detail: Some("reconciled from backup/".to_string()),
+                    },
+                ) {
+                    errors.push(format!("{rel} (wal original-restored): {e}"));
+                    continue;
+                }
+                next_seq += 1;
+                if let Err(e) = append_wal_record(
+                    &journal_path,
+                    &RestoreJournalRecord {
+                        seq: next_seq,
+                        rel_path: rel.clone(),
+                        had_existing: true,
+                        state: "rollback-complete".to_string(),
+                        detail: None,
+                    },
+                ) {
+                    errors.push(format!("{rel} (wal rollback-complete): {e}"));
+                    continue;
+                }
+                recovered_count += 1;
+            } else if bak_exists && dst_exists {
+                if !(st.committed || st.rollback_intent || st.replacement_removed) {
+                    errors.push(format!(
+                        "{rel} (contradictory state: both dst and backup exist with no commit/rollback record)"
+                    ));
+                    continue;
+                }
+                if let Err(e) = fs::remove_file(&dst) {
                     errors.push(format!("{rel} (remove replacement): {e}"));
                     continue;
                 }
-            } else if !had_existing {
-                recovered_count += 1;
-            }
-        }
-        if had_existing && preserved {
-            match validate_contained_destination(&tx_backup_dir, rel) {
-                Ok(bak) => {
-                    if bak.exists() {
-                        if let Some(parent) = dst.parent() {
-                            if let Err(e) = fs::create_dir_all(parent) {
-                                errors.push(format!("{rel} (mkdir parent): {e}"));
-                                continue;
-                            }
-                        }
-                        if dst.exists() {
-                            if let Err(e) = fs::remove_file(&dst) {
-                                errors.push(format!("{rel} (clear partial dst): {e}"));
-                                continue;
-                            }
-                        }
-                        if let Err(e) = fs::rename(&bak, &dst) {
-                            errors.push(format!("{rel} (restore original): {e}"));
-                            continue;
-                        }
-                        recovered_count += 1;
-                    }
+                next_seq += 1;
+                if let Err(e) = append_wal_record(
+                    &journal_path,
+                    &RestoreJournalRecord {
+                        seq: next_seq,
+                        rel_path: rel.clone(),
+                        had_existing: true,
+                        state: "replacement-removed".to_string(),
+                        detail: None,
+                    },
+                ) {
+                    errors.push(format!("{rel} (wal replacement-removed): {e}"));
+                    continue;
                 }
-                Err(e) => {
-                    errors.push(format!("{rel} (bak validate): {e}"));
+                if let Err(e) = fs::rename(&bak, &dst) {
+                    errors.push(format!("{rel} (restore original): {e}"));
+                    continue;
+                }
+                next_seq += 1;
+                if let Err(e) = append_wal_record(
+                    &journal_path,
+                    &RestoreJournalRecord {
+                        seq: next_seq,
+                        rel_path: rel.clone(),
+                        had_existing: true,
+                        state: "rollback-complete".to_string(),
+                        detail: None,
+                    },
+                ) {
+                    errors.push(format!("{rel} (wal rollback-complete): {e}"));
+                    continue;
+                }
+                recovered_count += 1;
+            } else if !bak_exists && !dst_exists {
+                errors.push(format!(
+                    "{rel} (missing both destination and backup — manual recovery required)"
+                ));
+                continue;
+            } else if st.original_restored || !st.preserved {
+                // Either already restored before crash, or original was never moved out of dst.
+                next_seq += 1;
+                if let Err(e) = append_wal_record(
+                    &journal_path,
+                    &RestoreJournalRecord {
+                        seq: next_seq,
+                        rel_path: rel.clone(),
+                        had_existing: true,
+                        state: "rollback-complete".to_string(),
+                        detail: Some("verified dst intact".to_string()),
+                    },
+                ) {
+                    errors.push(format!("{rel} (wal rollback-complete): {e}"));
                     continue;
                 }
             }
-        } else if !had_existing && dst.exists() {
+        } else if dst_exists && (st.committed || st.rollback_intent) {
             if let Err(e) = fs::remove_file(&dst) {
                 errors.push(format!("{rel} (remove partial new file): {e}"));
+                continue;
+            }
+            next_seq += 1;
+            if let Err(e) = append_wal_record(
+                &journal_path,
+                &RestoreJournalRecord {
+                    seq: next_seq,
+                    rel_path: rel.clone(),
+                    had_existing: false,
+                    state: "rollback-complete".to_string(),
+                    detail: None,
+                },
+            ) {
+                errors.push(format!("{rel} (wal rollback-complete): {e}"));
                 continue;
             }
             recovered_count += 1;
@@ -1488,9 +1647,23 @@ where
         Ok(())
     })();
     if let Err(commit_err) = commit_res {
-        // Strict rollback: ZERO ignored remove_file / validation errors!
+        // P0 Finding 2: Journaled rollback state machine — every WAL write MUST flush!
         let mut rollback_errors = Vec::new();
         for (rel, had_existing, preserved, replacement_committed) in tx_entries.iter().rev() {
+            journal_seq += 1;
+            if let Err(e) = append_wal_record(
+                &journal_path,
+                &RestoreJournalRecord {
+                    seq: journal_seq,
+                    rel_path: rel.clone(),
+                    had_existing: *had_existing,
+                    state: "rollback-intent".to_string(),
+                    detail: None,
+                },
+            ) {
+                rollback_errors.push(format!("{rel} (wal rollback-intent): {e}"));
+                continue;
+            }
             let dst = match validate_contained_destination(dst_root, rel) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1498,52 +1671,84 @@ where
                     continue;
                 }
             };
-            let mut removed_ok = true;
             if *replacement_committed {
                 if let Err(e) = fs::remove_file(&dst) {
                     if e.kind() != std::io::ErrorKind::NotFound {
-                        removed_ok = false;
                         rollback_errors.push(format!("{rel} (remove replacement): {e}"));
+                        continue;
                     }
                 }
+                journal_seq += 1;
+                if let Err(e) = append_wal_record(
+                    &journal_path,
+                    &RestoreJournalRecord {
+                        seq: journal_seq,
+                        rel_path: rel.clone(),
+                        had_existing: *had_existing,
+                        state: "replacement-removed".to_string(),
+                        detail: None,
+                    },
+                ) {
+                    rollback_errors.push(format!("{rel} (wal replacement-removed): {e}"));
+                    continue;
+                }
             }
-            let mut restored_ok = !*had_existing;
             if *had_existing && *preserved {
                 match validate_contained_destination(&tx_backup_dir, rel) {
                     Ok(bak) => {
                         if let Err(e) = fs::rename(&bak, &dst) {
                             rollback_errors.push(format!("{rel} (restore original): {e}"));
-                        } else {
-                            restored_ok = true;
+                            continue;
+                        }
+                        journal_seq += 1;
+                        if let Err(e) = append_wal_record(
+                            &journal_path,
+                            &RestoreJournalRecord {
+                                seq: journal_seq,
+                                rel_path: rel.clone(),
+                                had_existing: true,
+                                state: "original-restored".to_string(),
+                                detail: None,
+                            },
+                        ) {
+                            rollback_errors.push(format!("{rel} (wal original-restored): {e}"));
+                            continue;
                         }
                     }
                     Err(e) => {
                         rollback_errors.push(format!("{rel} (bak validate): {e}"));
+                        continue;
                     }
                 }
             }
             journal_seq += 1;
-            let _ = append_wal_record(
+            if let Err(e) = append_wal_record(
                 &journal_path,
                 &RestoreJournalRecord {
                     seq: journal_seq,
                     rel_path: rel.clone(),
                     had_existing: *had_existing,
-                    state: if removed_ok && restored_ok {
-                        "rolled-back".to_string()
-                    } else {
-                        "rollback-failed".to_string()
-                    },
+                    state: "rollback-complete".to_string(),
                     detail: None,
                 },
-            );
+            ) {
+                rollback_errors.push(format!("{rel} (wal rollback-complete): {e}"));
+            }
         }
-        let _ = fs::remove_dir_all(&stage_dir);
-        if rollback_errors.is_empty() {
-            let _ = fs::remove_dir_all(&tx_dir);
+        let stage_cleanup_err = fs::remove_dir_all(&stage_dir).err();
+        if rollback_errors.is_empty() && stage_cleanup_err.is_none() {
+            if let Err(e) = fs::remove_dir_all(&tx_dir) {
+                return Err(PortableOsError::StorageReadError(format!(
+                    "RecoveryRequired: rollback succeeded, but cleanup of `{}` failed: {e}",
+                    tx_dir.display()
+                )));
+            }
             return Err(PortableOsError::StorageReadError(format!(
                 "Restore commit failed and was rolled back cleanly: {commit_err}"
             )));
+        }
+        if let Some(e) = stage_cleanup_err {
+            rollback_errors.push(format!("cleanup stage_dir: {e}"));
         }
         return Err(PortableOsError::StorageReadError(format!(
             "RecoveryRequired: restore commit failed ({commit_err}). Rollback errors: {}. Preserved originals & WAL retained in `{}`.",
@@ -1551,8 +1756,20 @@ where
             tx_dir.display()
         )));
     }
-    let _ = fs::remove_dir_all(&stage_dir);
-    let _ = fs::remove_dir_all(&tx_dir);
+    // P0 Finding 4: Check cleanup results explicitly — never silently swallow errors!
+    let mut cleanup_warnings = Vec::new();
+    if let Err(e) = fs::remove_dir_all(&stage_dir) {
+        cleanup_warnings.push(format!("stage dir `{}`: {e}", stage_dir.display()));
+    }
+    if let Err(e) = fs::remove_dir_all(&tx_dir) {
+        cleanup_warnings.push(format!("tx dir `{}`: {e}", tx_dir.display()));
+    }
+    if !cleanup_warnings.is_empty() {
+        return Err(PortableOsError::StorageReadError(format!(
+            "CompletedWithCleanupRequired: restore committed and tx-complete flushed, but cleanup failed ({}).",
+            cleanup_warnings.join("; ")
+        )));
+    }
 
     on_progress(BackupProgress {
         stage: "complete".to_string(),
@@ -2251,5 +2468,67 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dst_a);
         let _ = fs::remove_dir_all(&dst_b);
+    }
+
+    #[test]
+    fn recovers_when_crash_occurs_after_backup_rename_before_preserved_record_and_rejects_corrupt_wal(
+    ) {
+        // P0 Finding 1 crash window: `intent` flushed, original moved to backup/, NO `preserved` record yet!
+        let dst = temp_dir("wal-gap");
+        let tx = dst.join(".xivig-restore-tx-gap");
+        fs::create_dir_all(tx.join("backup/XIVIG")).unwrap();
+        fs::write(tx.join("backup/XIVIG/critical.dat"), b"MUST-SURVIVE").unwrap();
+        let jp = tx.join("journal.jsonl");
+        append_wal_record(
+            &jp,
+            &RestoreJournalRecord {
+                seq: 1,
+                rel_path: "XIVIG/critical.dat".to_string(),
+                had_existing: true,
+                state: "intent".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        let count = recover_restore_transaction(&dst, &tx).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            fs::read(dst.join("XIVIG/critical.dat")).unwrap(),
+            b"MUST-SURVIVE"
+        );
+        assert!(!tx.exists());
+
+        // P1 Finding 9: Corrupt/non-monotonic WAL & unknown state MUST fail closed & keep tx dir!
+        let bad_dst = temp_dir("wal-bad");
+        let bad_tx = bad_dst.join(".xivig-restore-tx-bad");
+        fs::create_dir_all(&bad_tx).unwrap();
+        let bad_jp = bad_tx.join("journal.jsonl");
+        append_wal_record(
+            &bad_jp,
+            &RestoreJournalRecord {
+                seq: 5,
+                rel_path: "XIVIG/a.txt".to_string(),
+                had_existing: true,
+                state: "intent".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        append_wal_record(
+            &bad_jp,
+            &RestoreJournalRecord {
+                seq: 5,
+                rel_path: "XIVIG/a.txt".to_string(),
+                had_existing: true,
+                state: "bogus-state".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        assert!(recover_restore_transaction(&bad_dst, &bad_tx).is_err());
+        assert!(bad_tx.exists());
+
+        let _ = fs::remove_dir_all(&dst);
+        let _ = fs::remove_dir_all(&bad_dst);
     }
 }

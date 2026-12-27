@@ -55,9 +55,9 @@ pub use multiboot::{
 };
 pub use partition_ops::{
     build_partition_operation_plan, execute_partition_operation_streaming,
-    verify_partition_operation_against_pre, verify_partition_operation_result, PartitionAction,
-    PartitionCreateKind, PartitionFs, PartitionOperationPlan, PartitionOperationResult,
-    PartitionRiskLevel,
+    verify_partition_operation_against_pre, verify_partition_operation_result,
+    ExpectedPartitionState, PartitionAction, PartitionCreateKind, PartitionFs,
+    PartitionOperationPlan, PartitionOperationResult, PartitionRiskLevel,
 };
 use portableos_errors::PortableOsError;
 use portableos_executor::{

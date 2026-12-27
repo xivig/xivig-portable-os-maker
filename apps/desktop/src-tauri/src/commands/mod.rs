@@ -910,8 +910,8 @@ pub async fn run_clone_migration(
                 "os-migration",
                 Some(source.fingerprint.clone()),
                 &target.fingerprint,
-                OperationCheckpointKind::MigrationPartitioningCompleted,
-                "Check target partition layout and boot files before retrying migration.",
+                OperationCheckpointKind::MigrationPartitioningStarted,
+                "Worker has not yet reported partitioning complete. Revalidate target disk before retrying.",
                 None,
             )?;
             let mut last_percent = 1.0_f32;
@@ -1366,7 +1366,7 @@ pub async fn execute_partition_action(
                 "partition-op",
                 None,
                 &disk.fingerprint,
-                OperationCheckpointKind::PartitionLayoutChanged,
+                OperationCheckpointKind::PartitioningStarted,
                 "Refresh target disk inventory to verify resulting partition state before retrying.",
                 None,
             )?;
@@ -2417,33 +2417,39 @@ pub async fn restore_drive_backup(
     tauri::async_runtime::spawn_blocking(move || {
         let root = validate_live_non_system_root(&dst_drive_root)?;
         if !dry_run {
-            let disks = WindowsReadOnlyStorageBackend
-                .list_disks()
-                .unwrap_or_default();
+            // Finding 8: Fail closed on missing/ambiguous physical disk mapping for restore!
+            let disks = WindowsReadOnlyStorageBackend.list_disks()?;
             let ch = root
                 .to_string_lossy()
                 .chars()
                 .next()
                 .map(|c| c.to_ascii_uppercase());
-            if let Some(d) = disks.iter().find(|dk| {
-                dk.partitions.iter().any(|p| {
-                    p.drive_letter
-                        .as_deref()
-                        .and_then(|s| s.trim().chars().next())
-                        .map(|c| c.to_ascii_uppercase())
-                        == ch
+            let target_disk = disks
+                .iter()
+                .find(|dk| {
+                    dk.partitions.iter().any(|p| {
+                        p.drive_letter
+                            .as_deref()
+                            .and_then(|s| s.trim().chars().next())
+                            .map(|c| c.to_ascii_uppercase())
+                            == ch
+                    })
                 })
-            }) {
-                persist_operation_checkpoint_required(
-                    &format!("rst-{}", sample_timestamp_utc().replace(':', "-")),
-                    "backup-restore",
-                    None,
-                    &d.fingerprint,
-                    OperationCheckpointKind::RestoreStaging,
-                    "If interrupted during commit, replay `.xivig-restore-tx-*/journal.jsonl`.",
-                    None,
-                )?;
-            }
+                .ok_or_else(|| {
+                    PortableOsError::DiskIdentityMismatch(format!(
+                        "Refusing restore: destination `{}` could not be mapped to a verified physical disk.",
+                        root.display()
+                    ))
+                })?;
+            persist_operation_checkpoint_required(
+                &format!("rst-{}", sample_timestamp_utc().replace(':', "-")),
+                "backup-restore",
+                None,
+                &target_disk.fingerprint,
+                OperationCheckpointKind::RestoreStaging,
+                "If interrupted during commit, replay `.xivig-restore-tx-*/journal.jsonl`.",
+                None,
+            )?;
         }
         let result = restore_drive_backup_root(
             std::path::Path::new(zip_path.trim()),

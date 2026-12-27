@@ -569,18 +569,39 @@ fn build_format_followup_script(
 
 /// Finding 14 (P1): Compares the refreshed live partition table against the expected outcome
 /// of a `PartitionAction` instead of trusting a DiskPart exit code alone.
-/// Tolerance allowed for cluster/cylinder alignment when verifying shrink sizes (64 MiB).
-const RESIZE_ALIGNMENT_TOLERANCE_BYTES: u64 = 64 * MIB;
+/// Canonical expected state for a target partition after an approved operation (P0 Finding 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedPartitionState {
+    pub disk_fingerprint: DiskFingerprint,
+    pub partition_number: Option<u32>,
+    pub offset_bytes: Option<u64>,
+    pub size_bytes: Option<u64>,
+    pub partition_type: Option<String>,
+    pub filesystem: Option<portableos_models::FilesystemType>,
+    pub drive_letter: Option<char>,
+}
+
+/// Computes a proportional alignment tolerance: `min(64 MiB, max(8 MiB, 2% of target_bytes))`.
+fn proportional_size_tolerance(target_bytes: u64) -> u64 {
+    let two_pct = target_bytes / 50;
+    two_pct.clamp(8 * MIB, 64 * MIB)
+}
 
 /// Verifies a refreshed post-operation disk against the FULL pre-operation partition inventory
-/// and the approved `PartitionAction` (P0 Finding 3).
+/// and the approved `PartitionAction` (P0 Finding 5).
 pub fn verify_partition_operation_against_pre(
     pre_disk: &DiskInfo,
     post_disk: &DiskInfo,
     action: &PartitionAction,
 ) -> (bool, String) {
     match action {
-        PartitionAction::CreatePartition { drive_letter, .. } => {
+        PartitionAction::CreatePartition {
+            size_mb,
+            filesystem,
+            drive_letter,
+            ..
+        } => {
             let pre_indices: HashSet<u32> =
                 pre_disk.partitions.iter().filter_map(|p| p.index).collect();
             let new_parts: Vec<_> = post_disk
@@ -588,25 +609,132 @@ pub fn verify_partition_operation_against_pre(
                 .iter()
                 .filter(|p| p.index.is_some_and(|i| !pre_indices.contains(&i)))
                 .collect();
-            let count_ok =
-                post_disk.partitions.len() > pre_disk.partitions.len() && !new_parts.is_empty();
-            let letter_ok = match drive_letter {
-                Some(ch) => new_parts.iter().any(|p| {
-                    p.drive_letter
-                        .as_deref()
-                        .and_then(|s| s.trim().chars().next())
-                        .map(|c| c.to_ascii_uppercase())
-                        == Some(ch.to_ascii_uppercase())
-                }),
-                None => true,
-            };
+            if post_disk.partitions.len() <= pre_disk.partitions.len() || new_parts.len() != 1 {
+                return (
+                    false,
+                    format!(
+                        "Post-op mismatch: expected exactly 1 new partition (before={}, after={}, new={}).",
+                        pre_disk.partitions.len(),
+                        post_disk.partitions.len(),
+                        new_parts.len()
+                    ),
+                );
+            }
+            for pre_p in &pre_disk.partitions {
+                if let Some(idx) = pre_p.index {
+                    let Some(post_p) = post_disk.partitions.iter().find(|p| p.index == Some(idx))
+                    else {
+                        return (
+                            false,
+                            format!("Post-op mismatch: pre-existing Partition {idx} vanished during CreatePartition."),
+                        );
+                    };
+                    if post_p.offset_bytes != pre_p.offset_bytes
+                        || post_p.size_bytes != pre_p.size_bytes
+                    {
+                        return (
+                            false,
+                            format!("Post-op mismatch: unrelated Partition {idx} geometry changed during CreatePartition."),
+                        );
+                    }
+                }
+            }
+            let created = new_parts[0];
+            if let Some(ch) = drive_letter {
+                let got = created
+                    .drive_letter
+                    .as_deref()
+                    .and_then(|s| s.trim().chars().next())
+                    .map(|c| c.to_ascii_uppercase());
+                if got != Some(ch.to_ascii_uppercase()) {
+                    return (
+                        false,
+                        format!(
+                            "Post-op mismatch: new Partition {:?} drive letter is {got:?} (expected {ch}:).",
+                            created.index
+                        ),
+                    );
+                }
+            }
+            if let Some(fs_req) = filesystem {
+                let expected_fs = match fs_req {
+                    PartitionFs::Ntfs => portableos_models::FilesystemType::Ntfs,
+                    PartitionFs::Fat32 => portableos_models::FilesystemType::Fat32,
+                    PartitionFs::Exfat => portableos_models::FilesystemType::ExFat,
+                };
+                if created.filesystem != expected_fs {
+                    return (
+                        false,
+                        format!(
+                            "Post-op mismatch: new Partition {:?} filesystem is {:?} (expected {:?}).",
+                            created.index, created.filesystem, expected_fs
+                        ),
+                    );
+                }
+            }
+            if let Some(mb) = size_mb {
+                let target_bytes = mb.saturating_mul(MIB);
+                let tol = proportional_size_tolerance(target_bytes);
+                let diff = created.size_bytes.abs_diff(target_bytes);
+                if diff > tol {
+                    return (
+                        false,
+                        format!(
+                            "Post-op mismatch: new Partition {:?} size is {} MiB (expected {mb} MiB, diff={} MiB > tol={} MiB).",
+                            created.index,
+                            created.size_bytes / MIB,
+                            diff / MIB,
+                            tol / MIB
+                        ),
+                    );
+                }
+            }
             (
-                count_ok && letter_ok,
+                true,
                 format!(
-                    "Post-op partitions: {} (was {}), new partition count={}, requested letter on NEW partition={letter_ok}.",
-                    post_disk.partitions.len(),
-                    pre_disk.partitions.len(),
-                    new_parts.len()
+                    "Verified new Partition {:?} ({} MiB, {:?}, letter={:?}); {} existing partition(s) unchanged.",
+                    created.index,
+                    created.size_bytes / MIB,
+                    created.filesystem,
+                    created.drive_letter,
+                    pre_disk.partitions.len()
+                ),
+            )
+        }
+        PartitionAction::DeletePartition { partition_number } => {
+            let still_exists = post_disk
+                .partitions
+                .iter()
+                .any(|p| p.index == Some(*partition_number));
+            let expected_count = pre_disk.partitions.len().saturating_sub(1);
+            if still_exists || post_disk.partitions.len() != expected_count {
+                return (
+                    false,
+                    format!(
+                        "Post-op mismatch: Partition {partition_number} still_exists={still_exists}, count={} (expected {expected_count}).",
+                        post_disk.partitions.len()
+                    ),
+                );
+            }
+            for pre_p in &pre_disk.partitions {
+                if let Some(idx) = pre_p.index {
+                    if idx != *partition_number
+                        && !post_disk.partitions.iter().any(|p| p.index == Some(idx))
+                    {
+                        return (
+                            false,
+                            format!(
+                                "Post-op mismatch: unrelated Partition {idx} vanished during DeletePartition({partition_number})."
+                            ),
+                        );
+                    }
+                }
+            }
+            (
+                true,
+                format!(
+                    "Verified Partition {partition_number} deleted and all remaining {} partition(s) intact.",
+                    post_disk.partitions.len()
                 ),
             )
         }
@@ -672,16 +800,18 @@ pub fn verify_partition_operation_against_pre(
                 let shrink_bytes = mb.saturating_mul(MIB);
                 let expected = pre_p.size_bytes.saturating_sub(shrink_bytes);
                 let diff = post_p.size_bytes.abs_diff(expected);
+                let tol = proportional_size_tolerance(shrink_bytes);
                 let shrank = post_p.size_bytes < pre_p.size_bytes;
-                let within_tol = diff <= RESIZE_ALIGNMENT_TOLERANCE_BYTES;
+                let within_tol = diff <= tol;
                 (
                     shrank && within_tol,
                     format!(
-                        "Post-op Partition {partition_number} shrink: before={} MiB, after={} MiB, expected={} MiB (delta={} MiB, tol=64 MiB).",
+                        "Post-op Partition {partition_number} shrink: before={} MiB, after={} MiB, expected={} MiB (delta={} MiB, tol={} MiB).",
                         pre_p.size_bytes / MIB,
                         post_p.size_bytes / MIB,
                         expected / MIB,
-                        diff / MIB
+                        diff / MIB,
+                        tol / MIB
                     ),
                 )
             } else if *extend {
@@ -1511,5 +1641,50 @@ mod tests {
             },
         );
         assert!(!ok_create_wrong);
+
+        // CreatePartition MUST reject mismatched size or filesystem!
+        let mut post_wrong_size = pre.clone();
+        post_wrong_size
+            .partitions
+            .push(portableos_models::PartitionInfo {
+                id: "p2".to_string(),
+                index: Some(2),
+                label: "NEW".to_string(),
+                filesystem: portableos_models::FilesystemType::Fat32,
+                role: portableos_models::PartitionRole::Data,
+                offset_bytes: 11_000 * MIB,
+                size_bytes: 512 * MIB,
+                used_bytes: 0,
+                drive_letter: Some("G:".to_string()),
+                partition_guid: None,
+                is_boot: false,
+                is_system: false,
+            });
+        let (ok_create_sz, _) = verify_partition_operation_against_pre(
+            &pre,
+            &post_wrong_size,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Primary,
+                size_mb: Some(1024),
+                filesystem: Some(PartitionFs::Ntfs),
+                label: None,
+                drive_letter: Some('G'),
+            },
+        );
+        assert!(!ok_create_sz);
+
+        // DeletePartition MUST reject if an unrelated partition vanished!
+        let mut pre2 = post_wrong_size.clone();
+        pre2.partitions[1].index = Some(2);
+        let mut collateral = pre2.clone();
+        collateral.partitions.clear();
+        let (ok_del_coll, _) = verify_partition_operation_against_pre(
+            &pre2,
+            &collateral,
+            &PartitionAction::DeletePartition {
+                partition_number: 2,
+            },
+        );
+        assert!(!ok_del_coll);
     }
 }
