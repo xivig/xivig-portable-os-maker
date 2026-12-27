@@ -833,10 +833,18 @@ pub fn merge_xivig_ventoy_json(existing_raw: &str) -> Result<String, PortableOsE
                 serde_json::Value::String("/ventoy/theme/XIVIG/theme.txt".to_string()),
             );
         }
-        if is_xivig_theme && !theme_obj.contains_key("gfxmode") {
+        if is_xivig_theme
+            && (!theme_obj.contains_key("gfxmode")
+                || theme_obj
+                    .get("gfxmode")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("max")))
+        {
             theme_obj.insert(
                 "gfxmode".to_string(),
-                serde_json::Value::String("max".to_string()),
+                serde_json::Value::String(
+                    "1920x1080,1600x900,1366x768,1280x720,1024x768".to_string(),
+                ),
             );
         }
         if is_xivig_theme && !theme_obj.contains_key("display_mode") {
@@ -930,7 +938,7 @@ pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, P
             ],
             "theme": {
                 "file": "/ventoy/theme/XIVIG/theme.txt",
-                "gfxmode": "max",
+                "gfxmode": "1920x1080,1600x900,1366x768,1280x720,1024x768",
                 "display_mode": "GUI",
                 "ventoy_color": "#38bdf8"
             },
@@ -1662,7 +1670,10 @@ mod tests {
         .unwrap();
         let mv: serde_json::Value = serde_json::from_str(&migrated).unwrap();
         assert_eq!(mv["theme"]["file"], "/ventoy/theme/XIVIG/theme.txt");
-        assert_eq!(mv["theme"]["gfxmode"], "max");
+        assert_eq!(
+            mv["theme"]["gfxmode"],
+            "1920x1080,1600x900,1366x768,1280x720,1024x768"
+        );
         assert_eq!(mv["theme"]["display_mode"], "GUI");
         assert_eq!(mv["theme"]["ventoy_color"], "#38bdf8");
     }

@@ -1,4 +1,8 @@
 desktop-image: "background.png"
+desktop-color: "#090714"
+desktop-image-scale-method: "padding"
+desktop-image-h-align: "center"
+desktop-image-v-align: "center"
 title-text: ""
 title-color: "#38bdf8"
 message-color: "#f2f2f2"

@@ -5,7 +5,7 @@
   ],
   "theme": {
     "file": "/ventoy/theme/XIVIG/theme.txt",
-    "gfxmode": "max",
+    "gfxmode": "1920x1080,1600x900,1366x768,1280x720,1024x768",
     "display_mode": "GUI",
     "ventoy_color": "#38bdf8"
   },
