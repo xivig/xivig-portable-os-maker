@@ -476,6 +476,28 @@ fn make_content_fingerprint_id(path: &Path, size_bytes: u64) -> String {
     format!("local-{hex}")
 }
 
+/// Extracts the final JSON object line from PowerShell stdout, ignoring any incidental banner text.
+fn extract_probe_json_line(stdout: &str) -> &str {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with('{') && line.ends_with('}'))
+        .unwrap_or_else(|| stdout.trim())
+}
+
+/// Checks whether a local ISO carries Windows' Mark-of-the-Web (`Zone.Identifier`) stream
+/// so mount failures can surface an actionable Unblock hint.
+#[cfg(windows)]
+fn has_zone_identifier(clean_path: &str) -> bool {
+    std::path::Path::new(&format!("{clean_path}:Zone.Identifier")).exists()
+}
+
+#[cfg(not(windows))]
+fn has_zone_identifier(_clean_path: &str) -> bool {
+    false
+}
+
 /// Inspects a real local `.iso`, `.wim`, `.esd`, or `.swm` file strictly read-only.
 ///
 /// Honest integrity policy (HIGH-02):
@@ -549,28 +571,49 @@ pub fn inspect_local_image(raw_path: &str) -> Result<(ImageMetadata, String), Po
     let mount_script = format!(
         r#"
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$beforeLetters = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=5" -ErrorAction SilentlyContinue | ForEach-Object {{ $_.DeviceID.ToUpper() }})
+
+function Get-IsoDriveLetter([string]$imagePath, [string[]]$prevLetters) {{
+  $cur = Get-DiskImage -ImagePath $imagePath -ErrorAction SilentlyContinue
+  if ($cur -and $cur.Attached) {{
+    $vol = $cur | Get-Volume -ErrorAction SilentlyContinue | Where-Object {{ $_.DriveLetter }} | Select-Object -First 1
+    if ($vol -and $vol.DriveLetter) {{ return "$($vol.DriveLetter):".ToUpper() }}
+  }}
+  $nowLetters = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=5" -ErrorAction SilentlyContinue | ForEach-Object {{ $_.DeviceID.ToUpper() }})
+  $added = @($nowLetters | Where-Object {{ $prevLetters -notcontains $_ }})
+  if ($added.Count -gt 0) {{ return $added[0] }}
+  $cd = @(Get-CimInstance Win32_CDROMDrive -ErrorAction SilentlyContinue | Where-Object {{ $_.MediaLoaded -and $_.Drive }})
+  $cdAdded = @($cd | Where-Object {{ $prevLetters -notcontains $_.Drive.ToUpper() }})
+  if ($cdAdded.Count -gt 0) {{ return $cdAdded[0].Drive.ToUpper() }}
+  if ($prevLetters.Count -eq 0 -and $cd.Count -eq 1) {{ return $cd[0].Drive.ToUpper() }}
+  return $null
+}}
+
 $img = Get-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue
 if ($img -and $img.Attached) {{
-  $existingVol = $img | Get-Volume -ErrorAction SilentlyContinue | Select-Object -First 1
-  if (-not $existingVol -or -not $existingVol.DriveLetter) {{
+  $existingDl = Get-IsoDriveLetter '{escaped}' @()
+  if (-not $existingDl) {{
     Dismount-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue | Out-Null
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds 400
     $img = $null
   }}
 }}
 if (-not $img -or -not $img.Attached) {{
-  $img = Mount-DiskImage -ImagePath '{escaped}' -StorageType ISO -Access ReadOnly -PassThru
-}}
-$vol = $null
-for ($i = 0; $i -lt 20; $i++) {{
-  $cur = Get-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue
-  if ($cur -and $cur.Attached) {{
-    $vol = $cur | Get-Volume -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($vol -and $vol.DriveLetter) {{ break }}
+  try {{
+    $img = Mount-DiskImage -ImagePath '{escaped}' -StorageType ISO -Access ReadOnly -NoDriveLetter:$false -PassThru
+  }} catch {{
+    Dismount-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue | Out-Null
+    Start-Sleep -Milliseconds 400
+    $img = Mount-DiskImage -ImagePath '{escaped}' -Access ReadOnly -PassThru
   }}
-  Start-Sleep -Milliseconds 300
 }}
-$dl = if ($vol -and $vol.DriveLetter) {{ "$($vol.DriveLetter):" }} else {{ $null }}
+$dl = $null
+for ($i = 0; $i -lt 30; $i++) {{
+  $dl = Get-IsoDriveLetter '{escaped}' $beforeLetters
+  if ($dl) {{ break }}
+  Start-Sleep -Milliseconds 250
+}}
 $res = [ordered]@{{
   driveLetter = $dl
   osFamily = 'unknown'
@@ -581,8 +624,8 @@ $res = [ordered]@{{
   hasBootWim = $false
 }}
 if ($dl) {{
-  $res.hasEfi = [bool](Test-Path "$dl\efi\boot\bootx64.efi")
-  $res.hasBootWim = [bool](Test-Path "$dl\sources\boot.wim")
+  $res.hasEfi = [bool]((Test-Path "$dl\efi\boot\bootx64.efi") -or (Test-Path "$dl\efi\boot\bootia32.efi") -or (Test-Path "$dl\EFI\BOOT\BOOTX64.EFI"))
+  $res.hasBootWim = [bool]((Test-Path "$dl\sources\boot.wim") -or (Test-Path "$dl\x64\sources\boot.wim") -or (Test-Path "$dl\x86\sources\boot.wim"))
   if (Test-Path "$dl\sources\install.wim") {{
     $res.osFamily = 'windows'; $res.imageRelPath = 'sources\install.wim'; $res.imageFormat = 'WIM'
   }} elseif (Test-Path "$dl\sources\install.esd") {{
@@ -590,24 +633,65 @@ if ($dl) {{
   }} elseif (Test-Path "$dl\sources\install.swm") {{
     $swmCount = @(Get-ChildItem "$dl\sources\install*.swm" -ErrorAction SilentlyContinue).Count
     $res.osFamily = 'windows'; $res.imageRelPath = 'sources\install.swm'; $res.imageFormat = 'SWM'; $res.splitCount = [Math]::Max(1, $swmCount)
-  }} elseif (Test-Path "$dl\casper\filesystem.squashfs") {{
-    $res.osFamily = 'linux'; $res.imageRelPath = 'casper\filesystem.squashfs'; $res.imageFormat = 'ISO'
-  }} elseif (Test-Path "$dl\live\filesystem.squashfs") {{
-    $res.osFamily = 'linux'; $res.imageRelPath = 'live\filesystem.squashfs'; $res.imageFormat = 'ISO'
+  }} elseif (Test-Path "$dl\x64\sources\install.wim") {{
+    $res.osFamily = 'windows'; $res.imageRelPath = 'x64\sources\install.wim'; $res.imageFormat = 'WIM'
+  }} elseif (Test-Path "$dl\x64\sources\install.esd") {{
+    $res.osFamily = 'windows'; $res.imageRelPath = 'x64\sources\install.esd'; $res.imageFormat = 'ESD'
+  }} elseif (Test-Path "$dl\x64\sources\install.swm") {{
+    $swmCount = @(Get-ChildItem "$dl\x64\sources\install*.swm" -ErrorAction SilentlyContinue).Count
+    $res.osFamily = 'windows'; $res.imageRelPath = 'x64\sources\install.swm'; $res.imageFormat = 'SWM'; $res.splitCount = [Math]::Max(1, $swmCount)
+  }} elseif (Test-Path "$dl\x86\sources\install.wim") {{
+    $res.osFamily = 'windows'; $res.imageRelPath = 'x86\sources\install.wim'; $res.imageFormat = 'WIM'
+  }} elseif (Test-Path "$dl\x86\sources\install.esd") {{
+    $res.osFamily = 'windows'; $res.imageRelPath = 'x86\sources\install.esd'; $res.imageFormat = 'ESD'
+  }} elseif (Test-Path "$dl\x86\sources\install.swm") {{
+    $swmCount = @(Get-ChildItem "$dl\x86\sources\install*.swm" -ErrorAction SilentlyContinue).Count
+    $res.osFamily = 'windows'; $res.imageRelPath = 'x86\sources\install.swm'; $res.imageFormat = 'SWM'; $res.splitCount = [Math]::Max(1, $swmCount)
+  }} elseif (Test-Path "$dl\sources\boot.wim") {{
+    $res.osFamily = 'windows'; $res.imageRelPath = 'sources\boot.wim'; $res.imageFormat = 'WIM'
+  }} elseif (Test-Path "$dl\x64\sources\boot.wim") {{
+    $res.osFamily = 'windows'; $res.imageRelPath = 'x64\sources\boot.wim'; $res.imageFormat = 'WIM'
+  }} elseif ((Test-Path "$dl\SSTR") -and ((Test-Path "$dl\bootmgr") -or $res.hasEfi)) {{
+    $res.osFamily = 'windows'; $res.imageFormat = 'ISO'
+  }} elseif (@(Get-ChildItem "$dl\casper\*.squashfs" -ErrorAction SilentlyContinue).Count -gt 0) {{
+    $sq = Get-ChildItem "$dl\casper\*.squashfs" -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+    $res.osFamily = 'linux'; $res.imageRelPath = "casper\$($sq.Name)"; $res.imageFormat = 'ISO'
+  }} elseif (@(Get-ChildItem "$dl\casper_*\*.squashfs" -ErrorAction SilentlyContinue).Count -gt 0) {{
+    $sq = Get-ChildItem "$dl\casper_*\*.squashfs" -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+    $rel = $sq.FullName.Substring($dl.Length).TrimStart('\')
+    $res.osFamily = 'linux'; $res.imageRelPath = $rel; $res.imageFormat = 'ISO'
+  }} elseif (@(Get-ChildItem "$dl\live\*.squashfs" -ErrorAction SilentlyContinue).Count -gt 0) {{
+    $sq = Get-ChildItem "$dl\live\*.squashfs" -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+    $res.osFamily = 'linux'; $res.imageRelPath = "live\$($sq.Name)"; $res.imageFormat = 'ISO'
   }} elseif (Test-Path "$dl\LiveOS\squashfs.img") {{
     $res.osFamily = 'linux'; $res.imageRelPath = 'LiveOS\squashfs.img'; $res.imageFormat = 'ISO'
+  }} elseif (Test-Path "$dl\arch\x86_64\airootfs.sfs") {{
+    $res.osFamily = 'linux'; $res.imageRelPath = 'arch\x86_64\airootfs.sfs'; $res.imageFormat = 'ISO'
+  }} elseif (Test-Path "$dl\slax") {{
+    $res.osFamily = 'linux'; $res.imageRelPath = 'slax'; $res.imageFormat = 'ISO'
+  }} elseif ((Test-Path "$dl\.disk") -or (Test-Path "$dl\isolinux") -or (Test-Path "$dl\boot\grub")) {{
+    $res.osFamily = 'linux'; $res.imageFormat = 'ISO'
   }}
 }}
 $res | ConvertTo-Json -Compress
 "#
     );
 
-    let probe_json = run_readonly_powershell(&mount_script, "iso-mount-inspect")?;
+    let probe_raw = run_readonly_powershell(&mount_script, "iso-mount-inspect").map_err(|err| {
+        if has_zone_identifier(clean_path) {
+            PortableOsError::StorageReadError(format!(
+                "{err} — Hint: this ISO has a Windows Mark-of-the-Web (Zone.Identifier) stream. Right-click the ISO → Properties → check Unblock, then try again."
+            ))
+        } else {
+            err
+        }
+    })?;
     if let Err(err) = track_mounted_iso(clean_path) {
         let _ = dismount_local_image(clean_path);
         return Err(err);
     }
-    let probe: IsoProbeResult = match serde_json::from_str(&probe_json) {
+    let probe_json = extract_probe_json_line(&probe_raw);
+    let probe: IsoProbeResult = match serde_json::from_str(probe_json) {
         Ok(p) => p,
         Err(e) => {
             let _ = dismount_local_image(clean_path);
@@ -619,10 +703,14 @@ $res | ConvertTo-Json -Compress
 
     if probe.drive_letter.is_none() {
         let _ = dismount_local_image(clean_path);
-        return Err(PortableOsError::StorageReadError(
-            "ISO mounted but Windows did not assign a drive letter (check Disk Management, free drive letters, or Mark-of-the-Web Unblock in file Properties)."
-                .to_string(),
-        ));
+        let motw_hint = if has_zone_identifier(clean_path) {
+            " This ISO carries a Mark-of-the-Web (Zone.Identifier) stream — right-click the file → Properties → check Unblock."
+        } else {
+            ""
+        };
+        return Err(PortableOsError::StorageReadError(format!(
+            "ISO mounted but Windows did not assign a drive letter (check Disk Management and free drive letters).{motw_hint}"
+        )));
     }
 
     if probe.os_family == "unknown" {
@@ -754,6 +842,15 @@ mod tests {
         assert_eq!(
             classify_image_provenance(h, Some(other), &[h.to_string()]),
             ImageProvenanceStatus::Mismatch
+        );
+    }
+
+    #[test]
+    fn extract_probe_json_line_ignores_banner_noise() {
+        let noisy = "Loading module...\n{\"driveLetter\":\"J:\",\"osFamily\":\"linux\"}\n";
+        assert_eq!(
+            extract_probe_json_line(noisy),
+            "{\"driveLetter\":\"J:\",\"osFamily\":\"linux\"}"
         );
     }
 
