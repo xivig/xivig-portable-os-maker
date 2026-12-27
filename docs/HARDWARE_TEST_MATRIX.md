@@ -1,7 +1,26 @@
 # Hardware & VM Release-Candidate Test Matrix (Gate 0.8)
 
+> **Release Status:** **Final Safety Preview — Hardware Validation Required** (feature development frozen at `3821a03`).
+> **Scope Boundary:** Windows deployment, multiboot creation (Ventoy), backup/restore, partition management, and conventional Windows OS migration. **Out of scope / unavailable:** true physical block-level Disk Clone (`engine_available = false`), native Linux deployment, and Windows To Go / arbitrary-PC portability.
 > **Safety Rule:** Never run destructive disk tests on a machine containing valuable data or in unattended CI.
 > Use disposable VHDX images inside a Windows VM first, then disposable USB/SATA/NVMe media on a dedicated station.
+
+## 0. Final Release Evidence Checklist (2 / 12 Automated Verified; 10 / 12 Pending Hardware/VM)
+
+| Status | Gate | Evidence / Required Command |
+|--------|------|-----------------------------|
+| [x] | Rust workspace formatting, tests, Clippy & feature profiles | Verified at `3821a03` via `.\scripts\verify-safety-matrix.ps1` (85/85 Rust tests, 0 Clippy warnings, `--no-default-features` & `experimental-destructive-tools` pass) |
+| [x] | Frontend typecheck, unit tests & production build | Verified at `3821a03` (`tsc --noEmit`, 4/4 Vitest files / 16/16 tests, `vite build`) |
+| ☐ | MSI installed-worker startup & authenticated IPC | Pending — install MSI in clean VM, run `.\scripts\test-installed-worker-startup.ps1` |
+| ☐ | NSIS installed-worker startup & authenticated IPC | Pending — install NSIS in clean VM, run `.\scripts\test-installed-worker-startup.ps1` |
+| ☐ | Restore survives all 8 crash boundaries on real NTFS volume (incl. power loss) | Unit-tested in `windows-engine::backup`; real power-loss / forced-kill NTFS test pending |
+| ☐ | Tampered restore metadata & journal rejected | Unit-tested (`rev5_wal_transition_order_*` + `RestoreTxAnchor`); live USB test pending |
+| ☐ | Restore refuses mismatched disk or destination partition | Unit-tested (`verify_restore_tx_disk_binding` w/ GUID & root); live USB swap test pending |
+| ☐ | Partition creation & deletion match exact expected geometry | Unit-tested (`largest_contiguous_free_extent`, delete renumbering); disposable VHDX test pending (`.\scripts\test-vhdx-safe.ps1 -VerifyGptLayout`) |
+| ☐ | Ventoy installs from pinned 1.1.19 package & boots physical hardware | Staged 11-file manifest hash test passes locally; live boot test pending |
+| ☐ | External SATA SSD, USB SSD, NVMe & USB HDD identification | Pending dedicated hardware station |
+| ☐ | Windows migration completes in offline WinPE environment & boots | Pending VM/hardware WinPE test |
+| ☐ | Interrupted operations produce valid recovery records & diagnostics | Unit-tested (`portableos-recovery`, worker checkpoints); end-to-end interrupted job test pending |
 
 ## 1. Automated Safety Tests (Verified by `scripts/verify-safety-matrix.ps1`)
 
