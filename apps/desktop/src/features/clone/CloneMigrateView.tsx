@@ -269,17 +269,14 @@ export function CloneMigrateView() {
         (!plan.requiresExternalCaveatAck || externalAck)));
 
   return (
-    <div className="d-flex flex-column gap-3">
-      <div className="d-flex flex-wrap justify-content-between align-items-end gap-3">
-        <div>
+    <div className="d-flex flex-column gap-2">
+      <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div className="min-w-0">
           <div className="xv-eyebrow">Migration Studio · Multi-Disk</div>
-          <h1 className="xv-page-title">Concurrent Disk Clone &amp; OS Migration</h1>
-          <p className="small xv-text-secondary mb-0 mt-1">
-            Clone or migrate one source disk to multiple internal (SATA/NVMe) and
-            external (USB HDD/SSD) targets simultaneously. Each disk receives unique,
-            collision-free drive letters, sequential VDS-safe <code>diskpart.exe</code>{" "}
-            partitioning, and concurrent <code>robocopy.exe</code> +{" "}
-            <code>bcdboot.exe /p</code>.
+          <h1 className="xv-page-title mb-0">Concurrent Disk Clone &amp; OS Migration</h1>
+          <p className="small xv-text-secondary mb-0">
+            Sequential <code>diskpart.exe</code> partitioning + concurrent{" "}
+            <code>robocopy.exe</code> &amp; <code>bcdboot.exe /p</code> across targets.
           </p>
         </div>
         <div className="xv-segmented" role="group" aria-label="Execution mode">
@@ -322,14 +319,14 @@ export function CloneMigrateView() {
         </div>
       )}
 
-      <div className="xv-panel d-flex flex-column gap-3">
+      <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
         <div>
-          <div className="xv-section-label">Operation Mode</div>
-          <div className="row g-3">
+          <div className="xv-section-label mb-1">Operation Mode</div>
+          <div className="row g-2">
             <div className="col-md-6">
               <button
                 type="button"
-                className={`xv-mode-card ${mode === "os-migration" ? "xv-mode-card--active" : ""}`}
+                className={`xv-mode-card p-2 px-3 ${mode === "os-migration" ? "xv-mode-card--active" : ""}`}
                 aria-pressed={mode === "os-migration"}
                 onClick={() => {
                   setMode("os-migration");
@@ -337,18 +334,16 @@ export function CloneMigrateView() {
                   setReport(null);
                 }}
               >
-                <div className="fw-semibold mb-1">OS Migration (File-Level · Recommended)</div>
-                <div className="small xv-text-secondary">
-                  Migrates a Windows OS volume via GPT layout + Robocopy + BCDBoot
-                  with isolated EFI/MSR/Recovery partitions. Not a raw sector clone;
-                  use WinPE for consistent live-OS snapshots.
+                <div className="fw-semibold small mb-0">OS Migration (File-Level · Recommended)</div>
+                <div className="xv-text-secondary" style={{ fontSize: "0.75rem", lineHeight: 1.3 }}>
+                  GPT + Robocopy + BCDBoot (not raw sector clone; use WinPE for offline snapshot).
                 </div>
               </button>
             </div>
             <div className="col-md-6">
               <button
                 type="button"
-                className={`xv-mode-card ${mode === "disk-clone" ? "xv-mode-card--active" : ""}`}
+                className={`xv-mode-card p-2 px-3 ${mode === "disk-clone" ? "xv-mode-card--active" : ""}`}
                 aria-pressed={mode === "disk-clone"}
                 onClick={() => {
                   setMode("disk-clone");
@@ -356,24 +351,23 @@ export function CloneMigrateView() {
                   setReport(null);
                 }}
               >
-                <div className="fw-semibold mb-1">Multi-Target Used-Space Migration</div>
-                <div className="small xv-text-secondary">
-                  Fans out a file-level used-space OS migration across multiple connected disks
-                  with isolated failure recovery per target.
+                <div className="fw-semibold small mb-0">Multi-Target Used-Space Migration</div>
+                <div className="xv-text-secondary" style={{ fontSize: "0.75rem", lineHeight: 1.3 }}>
+                  Fans out file-level migration to multiple disks with isolated failure recovery.
                 </div>
               </button>
             </div>
           </div>
         </div>
 
-        <div className="d-flex flex-wrap align-items-end gap-3">
+        <div className="d-flex flex-wrap align-items-end gap-2">
           <div style={{ flex: "1 1 300px", minWidth: 0 }}>
-            <label htmlFor="clone-source-select" className="xv-section-label">
+            <label htmlFor="clone-source-select" className="xv-section-label mb-1">
               Source Disk (Read-Only)
             </label>
             <select
               id="clone-source-select"
-              className="form-select xv-select"
+              className="form-select form-select-sm xv-select"
               value={sourceDeviceId}
               onChange={(e) => {
                 setSourceDeviceId(e.target.value);
@@ -393,13 +387,13 @@ export function CloneMigrateView() {
             </select>
           </div>
 
-          <div style={{ flex: "0 1 225px", minWidth: 195 }}>
-            <label htmlFor="clone-concurrency-select" className="xv-section-label">
+          <div style={{ flex: "0 1 210px", minWidth: 185 }}>
+            <label htmlFor="clone-concurrency-select" className="xv-section-label mb-1">
               Max Parallel Targets
             </label>
             <select
               id="clone-concurrency-select"
-              className="form-select xv-select"
+              className="form-select form-select-sm xv-select"
               value={maxConcurrency}
               onChange={(e) => {
                 setMaxConcurrency(Number(e.target.value));
@@ -424,7 +418,6 @@ export function CloneMigrateView() {
             <button
               type="button"
               className="btn btn-sm xv-btn-primary-glow px-4 text-nowrap"
-              style={{ minHeight: "calc(1.5em + 0.75rem + 2px)" }}
               disabled={busy || !sourceDeviceId || targetDeviceIds.length === 0}
               onClick={() => void handleGeneratePlan()}
             >
@@ -434,7 +427,7 @@ export function CloneMigrateView() {
         </div>
 
         <div>
-          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
             <div className="xv-section-label mb-0">
               Destination Disks — Select 1 or More ({targetDeviceIds.length} selected:{" "}
               {selectedCounts.internal} internal, {selectedCounts.external} external)
@@ -470,7 +463,7 @@ export function CloneMigrateView() {
               return (
                 <div key={d.fingerprint.uniqueId} className="col-md-6">
                   <label
-                    className={`xv-card h-100 d-flex align-items-start gap-2 mb-0 ${
+                    className={`xv-card p-2 px-3 d-flex align-items-start gap-2 mb-0 ${
                       selectable ? "" : "opacity-50"
                     }`}
                     style={{
@@ -487,8 +480,8 @@ export function CloneMigrateView() {
                       checked={checked}
                       onChange={() => toggleTarget(id)}
                     />
-                    <div className="d-flex flex-column gap-1" style={{ minWidth: 0 }}>
-                      <div className="d-flex flex-wrap align-items-center gap-2">
+                    <div className="d-flex flex-column" style={{ minWidth: 0, gap: "0.15rem" }}>
+                      <div className="d-flex flex-wrap align-items-center gap-1">
                         <span className="fw-semibold small">
                           Disk {d.fingerprint.diskNumber}: {d.fingerprint.model}
                         </span>
@@ -532,7 +525,7 @@ export function CloneMigrateView() {
       )}
 
       {plan && (
-        <div className="xv-panel d-flex flex-column gap-3">
+        <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
           <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
             <div className="xv-section-label mb-0">
               Batch Plan — {plan.batchId}
@@ -548,39 +541,39 @@ export function CloneMigrateView() {
             </span>
           </div>
 
-          <div className="row g-3">
-            <div className="col-md-3">
-              <div className="xv-card">
-                <div className="small xv-text-secondary">Source Volume</div>
-                <div className="fw-bold">{plan.sourceOsDrive || "—"}</div>
-                <div className="small xv-text-secondary">
+          <div className="row g-2">
+            <div className="col-6 col-md-3">
+              <div className="xv-card p-2">
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Source Volume</div>
+                <div className="fw-bold small">{plan.sourceOsDrive || "—"}</div>
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
                   Used: {formatBytesGiB(plan.sourceUsedBytes)}
                 </div>
               </div>
             </div>
-            <div className="col-md-3">
-              <div className="xv-card">
-                <div className="small xv-text-secondary">Targets Queued</div>
-                <div className="fw-bold">{plan.targets.length} disk(s)</div>
-                <div className="small xv-text-secondary">
+            <div className="col-6 col-md-3">
+              <div className="xv-card p-2">
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Targets Queued</div>
+                <div className="fw-bold small">{plan.targets.length} disk(s)</div>
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
                   {selectedCounts.internal} internal · {selectedCounts.external} external
                 </div>
               </div>
             </div>
-            <div className="col-md-3">
-              <div className="xv-card">
-                <div className="small xv-text-secondary">Copy Concurrency</div>
-                <div className="fw-bold">{plan.maxConcurrency} parallel</div>
-                <div className="small xv-text-secondary">DiskPart serialized</div>
+            <div className="col-6 col-md-3">
+              <div className="xv-card p-2">
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Copy Concurrency</div>
+                <div className="fw-bold small">{plan.maxConcurrency} parallel</div>
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>DiskPart serialized</div>
               </div>
             </div>
-            <div className="col-md-3">
-              <div className="xv-card">
-                <div className="small xv-text-secondary">Drive-Letter Pool</div>
-                <div className="fw-bold font-monospace">
+            <div className="col-6 col-md-3">
+              <div className="xv-card p-2">
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Drive-Letter Pool</div>
+                <div className="fw-bold small font-monospace">
                   {plan.allocatedLetters.length * 3} unique
                 </div>
-                <div className="small xv-text-secondary">Zero collisions</div>
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Zero collisions</div>
               </div>
             </div>
           </div>
@@ -596,11 +589,11 @@ export function CloneMigrateView() {
             </div>
           ))}
 
-          <div className="d-flex flex-column gap-3">
+          <div className="d-flex flex-column gap-2">
             {plan.targets.map((tp) => {
               const letters = tp.allocatedLetters ?? ["S", "W", "R"];
               return (
-                <div key={tp.planId} className="xv-card d-flex flex-column gap-2">
+                <div key={tp.planId} className="xv-card p-2 px-3 d-flex flex-column gap-1">
                   <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
                     <div className="d-flex flex-wrap align-items-center gap-2">
                       <span className="fw-semibold">
@@ -737,12 +730,12 @@ export function CloneMigrateView() {
       )}
 
       {Object.keys(perTargetProgress).length > 0 && (
-        <div className="xv-panel d-flex flex-column gap-3">
+        <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
           <div className="xv-section-label mb-0">Live Per-Target Progress</div>
-          <div className="row g-3">
+          <div className="row g-2">
             {Object.values(perTargetProgress).map((p) => (
               <div key={p.planId} className="col-md-6">
-                <div className="xv-card d-flex flex-column gap-2">
+                <div className="xv-card p-2 d-flex flex-column gap-1">
                   <div className="d-flex justify-content-between align-items-center gap-2">
                     <span className="fw-semibold small">
                       Disk {p.diskNumber} · {p.stageLabel}
@@ -781,7 +774,7 @@ export function CloneMigrateView() {
       )}
 
       {report && (
-        <div className="xv-panel d-flex flex-column gap-3">
+        <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
           <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
             <div className="xv-section-label mb-0">
               Batch Result — {report.batchId}
