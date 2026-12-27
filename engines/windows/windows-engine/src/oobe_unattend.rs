@@ -6,10 +6,10 @@
 //! - Supports:
 //!   1. **Remove requirement for an online Microsoft account**: sets `OOBE/HideOnlineAccountScreens=true`
 //!      AND `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE\BypassNRO=1` during `specialize`
-//!      so it works across Windows 11 22H2 / 23H2 / 24H2 / 25H2 (including builds without `BypassNRO.cmd`).
-//!   2. **Create a local account with username**: adds a local `Administrators` account with a blank
-//!      password (`<PlainText>true</PlainText>` with empty `<Value></Value>`), strictly validated
-//!      against Windows username rules and XML-escaped.
+//!      (compatibility-tested / best-effort across Windows 11 builds; Microsoft may alter `BypassNRO` behavior).
+//!   2. **Create a local account with username**: adds a local account (`Administrators` or standard
+//!      `Users`), requiring either a non-empty password OR explicit `allow_blank_password = true`
+//!      acknowledgement. Plaintext passwords are never logged or written to audit history.
 //! - Used in both:
 //!   - **Windows OS Deployment**: written atomically to `<OS>:\Windows\Panther\unattend.xml`.
 //!   - **Multiboot USB Creation**: written to `<USB>:\ventoy\unattend\<safe_stem>.xml` and merged
@@ -52,6 +52,7 @@ const RESERVED_USERNAMES: &[&str] = &[
 ];
 
 /// Rufus-style Windows 11 User Experience options applied via `unattend.xml`.
+/// Security note: plaintext passwords are NEVER persisted in logs or audit history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowsOobeOptions {
@@ -59,6 +60,15 @@ pub struct WindowsOobeOptions {
     pub bypass_online_account: bool,
     #[serde(default)]
     pub local_account_username: Option<String>,
+    /// Optional password for the created local account. Required unless `allow_blank_password` is `true`.
+    #[serde(default)]
+    pub local_account_password: Option<String>,
+    /// `true` (default) adds the account to `Administrators`; `false` adds it to standard `Users`.
+    #[serde(default)]
+    pub account_is_admin: Option<bool>,
+    /// Explicit acknowledgement required before generating a blank-password local account.
+    #[serde(default)]
+    pub allow_blank_password: bool,
 }
 
 impl WindowsOobeOptions {
@@ -192,15 +202,31 @@ pub fn generate_oobe_unattend_xml(
 
     let user_block = if let Some(ref name) = username {
         let esc = xml_escape(name);
+        let password_val = options
+            .local_account_password
+            .as_deref()
+            .filter(|s| !s.is_empty());
+        if password_val.is_none() && !options.allow_blank_password {
+            return Err(PortableOsError::SafetyViolation(
+                "Local account password is required unless blank password is explicitly acknowledged."
+                    .to_string(),
+            ));
+        }
+        let esc_password = password_val.map(xml_escape).unwrap_or_default();
+        let group = if options.account_is_admin.unwrap_or(true) {
+            "Administrators"
+        } else {
+            "Users"
+        };
         format!(
             r#"      <UserAccounts>
         <LocalAccounts>
           <LocalAccount wcm:action="add">
             <Name>{esc}</Name>
             <DisplayName>{esc}</DisplayName>
-            <Group>Administrators</Group>
+            <Group>{group}</Group>
             <Password>
-              <Value></Value>
+              <Value>{esc_password}</Value>
               <PlainText>true</PlainText>
             </Password>
           </LocalAccount>
@@ -383,7 +409,7 @@ mod tests {
 
         let bypass_only = WindowsOobeOptions {
             bypass_online_account: true,
-            local_account_username: None,
+            ..WindowsOobeOptions::default()
         };
         let xml1 = generate_oobe_unattend_xml(&bypass_only).unwrap().unwrap();
         assert!(xml1.contains("BypassNRO"));
@@ -391,14 +417,41 @@ mod tests {
         assert!(!xml1.contains("<LocalAccounts>"));
         assert!(!xml1.contains("DiskConfiguration"));
 
-        let both = WindowsOobeOptions {
+        // Blank password without explicit opt-in MUST fail closed.
+        let unsafe_blank = WindowsOobeOptions {
+            bypass_online_account: true,
+            local_account_username: Some("Alex".to_string()),
+            ..WindowsOobeOptions::default()
+        };
+        assert!(matches!(
+            generate_oobe_unattend_xml(&unsafe_blank),
+            Err(PortableOsError::SafetyViolation(_))
+        ));
+
+        // Explicit password + XML escaping + standard Users group works cleanly.
+        let secured = WindowsOobeOptions {
             bypass_online_account: true,
             local_account_username: Some("Alex&Co".to_string()),
+            local_account_password: Some("P@ss<w0rd>&1".to_string()),
+            account_is_admin: Some(false),
+            allow_blank_password: false,
         };
-        let xml2 = generate_oobe_unattend_xml(&both).unwrap().unwrap();
+        let xml2 = generate_oobe_unattend_xml(&secured).unwrap().unwrap();
         assert!(xml2.contains("<Name>Alex&amp;Co</Name>"));
-        assert!(xml2.contains("<Group>Administrators</Group>"));
+        assert!(xml2.contains("<Value>P@ss&lt;w0rd&gt;&amp;1</Value>"));
+        assert!(xml2.contains("<Group>Users</Group>"));
         assert!(xml2.contains("BypassNRO"));
+
+        // Explicit blank-password acknowledgement still works when user intentionally opts in.
+        let ack_blank = WindowsOobeOptions {
+            bypass_online_account: false,
+            local_account_username: Some("Alex".to_string()),
+            allow_blank_password: true,
+            ..WindowsOobeOptions::default()
+        };
+        let xml3 = generate_oobe_unattend_xml(&ack_blank).unwrap().unwrap();
+        assert!(xml3.contains("<Group>Administrators</Group>"));
+        assert!(xml3.contains("<Value></Value>"));
     }
 
     #[test]
@@ -447,6 +500,9 @@ mod tests {
         let opts = WindowsOobeOptions {
             bypass_online_account: true,
             local_account_username: Some("XivigUser".to_string()),
+            local_account_password: Some("StrongPass!9".to_string()),
+            account_is_admin: Some(true),
+            allow_blank_password: false,
         };
         let written = write_panther_unattend(&tmp, &opts).unwrap().unwrap();
         let content = fs::read_to_string(&written).unwrap();

@@ -120,7 +120,11 @@ const BACKUP_SUBITEMS: { id: BackupSubTab; label: string }[] = [
   { id: "tools", label: "Clone, Format & Audit" },
 ];
 
-export function Sidebar() {
+interface SidebarProps {
+  version?: string;
+}
+
+export function Sidebar({ version }: SidebarProps) {
   const {
     activeSection,
     multibootSubTab,
@@ -164,7 +168,7 @@ export function Sidebar() {
           <div className="xv-brand-title">Xivig</div>
           <div className="xv-brand-sub">
             <span>OS Studio</span>
-            <span className="xv-version-pill">v1.2</span>
+            <span className="xv-version-pill">v{version ?? "1.3.8"}</span>
           </div>
         </div>
       </div>

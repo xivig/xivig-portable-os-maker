@@ -1721,6 +1721,9 @@ mod tests {
         let oobe = crate::oobe_unattend::WindowsOobeOptions {
             bypass_online_account: true,
             local_account_username: Some("XivigUser".to_string()),
+            local_account_password: Some("TestPass!1".to_string()),
+            account_is_admin: Some(true),
+            allow_blank_password: false,
         };
         let win_report = add_multiboot_images_root_with_oobe(
             &root,

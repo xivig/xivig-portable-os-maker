@@ -1,7 +1,7 @@
 # Hardware & VM Release-Candidate Test Matrix (Gate 0.8)
 
-> **Release Status:** **Final Safety Preview — Hardware Validation Required** (feature development frozen at `3821a03`).
-> **Scope Boundary:** Windows deployment, multiboot creation (Ventoy), backup/restore, partition management, and conventional Windows OS migration. **Out of scope / unavailable:** true physical block-level Disk Clone (`engine_available = false`), native Linux deployment, and Windows To Go / arbitrary-PC portability.
+> **Release Status:** **Safety Preview — Hardware Validation Required** (current base release: `v1.3.7` / `3258049`, plus working-tree static-CRT & Revision 8 hardening).
+> **Scope Boundary:** Windows deployment, multiboot creation (Ventoy 1.1.19, data volume labeled `XIVIG`, boot partition preserved as `VTOYEFI`), backup/restore, partition management, and conventional Windows OS migration (`os-migration-real`, enabled by default). **Experimental (gated behind `experimental-destructive-tools`):** raw sector-by-sector Physical Disk Clone (`raw_clone.rs`, hardware validation pending). **Out of scope:** native Linux real deployment, and Windows To Go / arbitrary-PC portability.
 > **Safety Rule:** Never run destructive disk tests on a machine containing valuable data or in unattended CI.
 > Use disposable VHDX images inside a Windows VM first, then disposable USB/SATA/NVMe media on a dedicated station.
 
@@ -9,8 +9,8 @@
 
 | Status | Gate | Evidence / Required Command |
 |--------|------|-----------------------------|
-| [x] | Rust workspace formatting, tests, Clippy & feature profiles | Verified at `3821a03` via `.\scripts\verify-safety-matrix.ps1` (85/85 Rust tests, 0 Clippy warnings, `--no-default-features` & `experimental-destructive-tools` pass) |
-| [x] | Frontend typecheck, unit tests & production build | Verified at `3821a03` (`tsc --noEmit`, 4/4 Vitest files / 16/16 tests, `vite build`) |
+| [x] | Rust workspace formatting, tests, Clippy & feature profiles | Re-run via `.\scripts\verify-safety-matrix.ps1` (all workspace tests, 0 Clippy warnings, `--no-default-features`, default `os-migration-real`, and `experimental-destructive-tools` profiles) |
+| [x] | Frontend typecheck, unit tests & production build | Verified via `tsc --noEmit`, 5/5 Vitest files / 22/22 tests, `vite build` |
 | ☐ | MSI installed-worker startup & authenticated IPC | Pending — install MSI in clean VM, run `.\scripts\test-installed-worker-startup.ps1` |
 | ☐ | NSIS installed-worker startup & authenticated IPC | Pending — install NSIS in clean VM, run `.\scripts\test-installed-worker-startup.ps1` |
 | ☐ | Restore survives all 8 crash boundaries on real NTFS volume (incl. power loss) | Unit-tested in `windows-engine::backup`; real power-loss / forced-kill NTFS test pending |

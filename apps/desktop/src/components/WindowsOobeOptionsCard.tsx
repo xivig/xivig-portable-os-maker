@@ -1,18 +1,29 @@
+import { useState } from "react";
+
 export interface WindowsOobeFormState {
   bypassOnlineAccount: boolean;
   createLocalAccount: boolean;
   localAccountUsername: string;
+  localAccountPassword: string;
+  accountIsAdmin: boolean;
+  allowBlankPassword: boolean;
 }
 
 export const DEFAULT_WINDOWS_OOBE_STATE: WindowsOobeFormState = {
   bypassOnlineAccount: false,
   createLocalAccount: false,
   localAccountUsername: "",
+  localAccountPassword: "",
+  accountIsAdmin: true,
+  allowBlankPassword: false,
 };
 
 export function toWindowsOobePayload(state: WindowsOobeFormState): {
   bypassOnlineAccount: boolean;
   localAccountUsername: string | null;
+  localAccountPassword: string | null;
+  accountIsAdmin: boolean;
+  allowBlankPassword: boolean;
 } | null {
   const user = state.createLocalAccount
     ? state.localAccountUsername.trim()
@@ -21,6 +32,12 @@ export function toWindowsOobePayload(state: WindowsOobeFormState): {
   return {
     bypassOnlineAccount: state.bypassOnlineAccount,
     localAccountUsername: user || null,
+    localAccountPassword:
+      user && !state.allowBlankPassword && state.localAccountPassword
+        ? state.localAccountPassword
+        : null,
+    accountIsAdmin: state.accountIsAdmin,
+    allowBlankPassword: Boolean(user && state.allowBlankPassword),
   };
 }
 
@@ -39,9 +56,11 @@ export function WindowsOobeOptionsCard({
   disabled = false,
   mode,
 }: Props) {
+  const [showPassword, setShowPassword] = useState(false);
+
   return (
     <div
-      className="rounded-3 p-2 px-3 d-flex flex-column gap-1"
+      className="rounded-3 p-2 px-3 d-flex flex-column gap-2"
       style={{
         backgroundColor: "var(--xv-surface-2, rgba(99, 102, 241, 0.05))",
         border: "1px solid var(--xv-border-subtle)",
@@ -72,48 +91,110 @@ export function WindowsOobeOptionsCard({
         <span>
           <strong>Remove requirement for an online Microsoft account</strong>{" "}
           <span className="xv-text-secondary">
-            (sets <code>HideOnlineAccountScreens</code> + <code>BypassNRO</code>)
+            (compatibility-tested <code>HideOnlineAccountScreens</code> + <code>BypassNRO</code>)
           </span>
         </span>
       </label>
 
-      <div className="d-flex flex-wrap align-items-center gap-2">
-        <label className="form-check small d-flex align-items-center gap-2 mb-0" style={{ cursor: disabled ? "not-allowed" : "pointer" }}>
-          <input
-            id={`${idPrefix}-oobe-local`}
-            type="checkbox"
-            className="form-check-input mt-0 flex-shrink-0"
-            checked={value.createLocalAccount}
-            disabled={disabled}
-            onChange={(e) =>
-              onChange({ ...value, createLocalAccount: e.target.checked })
-            }
-          />
-          <span>
-            <strong>Create a local account with username</strong>
-          </span>
-        </label>
+      <div className="d-flex flex-column gap-1">
+        <div className="d-flex flex-wrap align-items-center gap-2">
+          <label className="form-check small d-flex align-items-center gap-2 mb-0" style={{ cursor: disabled ? "not-allowed" : "pointer" }}>
+            <input
+              id={`${idPrefix}-oobe-local`}
+              type="checkbox"
+              className="form-check-input mt-0 flex-shrink-0"
+              checked={value.createLocalAccount}
+              disabled={disabled}
+              onChange={(e) =>
+                onChange({ ...value, createLocalAccount: e.target.checked })
+              }
+            />
+            <span>
+              <strong>Create a local account</strong>
+            </span>
+          </label>
+          {value.createLocalAccount && (
+            <>
+              <input
+                id={`${idPrefix}-oobe-username`}
+                type="text"
+                className="form-control form-control-sm font-monospace"
+                style={{ maxWidth: 170 }}
+                maxLength={20}
+                placeholder="Username"
+                value={value.localAccountUsername}
+                disabled={disabled}
+                onChange={(e) =>
+                  onChange({ ...value, localAccountUsername: e.target.value })
+                }
+              />
+              <select
+                id={`${idPrefix}-oobe-role`}
+                className="form-select form-select-sm"
+                style={{ maxWidth: 145 }}
+                value={value.accountIsAdmin ? "admin" : "user"}
+                disabled={disabled}
+                onChange={(e) =>
+                  onChange({ ...value, accountIsAdmin: e.target.value === "admin" })
+                }
+              >
+                <option value="admin">Administrator</option>
+                <option value="user">Standard User</option>
+              </select>
+            </>
+          )}
+        </div>
+
         {value.createLocalAccount && (
-          <input
-            id={`${idPrefix}-oobe-username`}
-            type="text"
-            className="form-control form-control-sm font-monospace"
-            style={{ maxWidth: 200 }}
-            maxLength={20}
-            placeholder="e.g. AdminPC"
-            value={value.localAccountUsername}
-            disabled={disabled}
-            onChange={(e) =>
-              onChange({ ...value, localAccountUsername: e.target.value })
-            }
-          />
+          <div className="d-flex flex-wrap align-items-center gap-2 ps-4">
+            <input
+              id={`${idPrefix}-oobe-password`}
+              type={showPassword ? "text" : "password"}
+              className="form-control form-control-sm font-monospace"
+              style={{ maxWidth: 190 }}
+              placeholder={value.allowBlankPassword ? "Blank password (opt-in)" : "Set password (required)"}
+              value={value.localAccountPassword}
+              disabled={disabled || value.allowBlankPassword}
+              autoComplete="new-password"
+              onChange={(e) =>
+                onChange({ ...value, localAccountPassword: e.target.value })
+              }
+            />
+            <button
+              type="button"
+              className="btn btn-sm btn-outline-secondary py-0 px-2"
+              disabled={disabled || value.allowBlankPassword}
+              onClick={() => setShowPassword((v) => !v)}
+            >
+              {showPassword ? "Hide" : "Show"}
+            </button>
+            <label className="form-check small d-flex align-items-center gap-1 mb-0" style={{ cursor: disabled ? "not-allowed" : "pointer" }}>
+              <input
+                id={`${idPrefix}-oobe-blank-ack`}
+                type="checkbox"
+                className="form-check-input mt-0 flex-shrink-0"
+                checked={value.allowBlankPassword}
+                disabled={disabled}
+                onChange={(e) =>
+                  onChange({
+                    ...value,
+                    allowBlankPassword: e.target.checked,
+                    localAccountPassword: e.target.checked ? "" : value.localAccountPassword,
+                  })
+                }
+              />
+              <span className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
+                Allow blank password (insecure)
+              </span>
+            </label>
+          </div>
         )}
       </div>
 
       <div className="xv-text-secondary" style={{ fontSize: "0.7rem" }}>
         {mode === "deploy"
-          ? "Written atomically to Windows\\Panther\\unattend.xml after DISM apply (local Admin account, blank password)."
-          : "Writes ventoy/unattend/<iso>.xml and merges auto_install into ventoy.json for added Windows-Installers ISOs (keeps setup interactive — never auto-wipes disks)."}
+          ? "Written atomically to Windows\\Panther\\unattend.xml after DISM apply. Passwords are never logged to audit history. BypassNRO is best-effort and may vary by Windows build."
+          : "Writes ventoy/unattend/<iso>.xml and merges auto_install into ventoy.json (never auto-wipes disks). Passwords are never logged; BypassNRO is best-effort across Windows builds."}
       </div>
     </div>
   );

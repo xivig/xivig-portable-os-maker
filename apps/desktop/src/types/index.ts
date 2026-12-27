@@ -557,6 +557,9 @@ export interface PrepareMultibootReport {
 export interface WindowsOobeOptions {
   bypassOnlineAccount: boolean;
   localAccountUsername: string | null;
+  localAccountPassword?: string | null;
+  accountIsAdmin?: boolean;
+  allowBlankPassword?: boolean;
 }
 
 export interface MultibootAddRequest {

@@ -31,6 +31,11 @@ $isPre = $Prerelease -or ($Version -match '-(rc|alpha|beta)')
 
 Write-Output "=== Xivig OS Studio Automated Release: $tag ==="
 
+# 0. Block experimental destructive features from being published as a stable / latest release
+if ($IncludeExperimentalClone -and -not $Prerelease) {
+    throw "RELEASE BLOCKED: -IncludeExperimentalClone requires -Prerelease (experimental destructive tools cannot be published as a stable/latest release)."
+}
+
 # 1. Confirm single-version alignment across Cargo.toml, package.json, and tauri.conf.json
 $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw
 if ($cargoToml -notmatch "(?m)^\[workspace\.package\]\s*\r?\nversion\s*=\s*""$([regex]::Escape($Version))""") {
@@ -149,10 +154,16 @@ git push origin $tag
 if ($LASTEXITCODE -ne 0) { throw "git push $tag failed (exit $LASTEXITCODE)" }
 
 # 8. Publish (or update) GitHub Release and upload all assets
-$modeLabel = if ($AllowUnsignedDevBuild) { " (Unsigned Dev Build)" } else { "" }
+$modeLabel = if ($AllowUnsignedDevBuild) {
+    " (Unsigned Dev Build)"
+} elseif ($IncludeExperimentalClone) {
+    " (Experimental Raw Clone Prerelease)"
+} else {
+    ""
+}
 $title = "$productName $tag$modeLabel"
 $scopeNote = if ($IncludeExperimentalClone) {
-    "Includes ``experimental-destructive-tools`` (real-mode Raw Disk Clone & OS Migration)."
+    "**EXPERIMENTAL PRERELEASE:** Includes ``experimental-destructive-tools`` (real-mode Raw Disk Clone). Do NOT treat raw disk cloning as production-ready."
 } else {
     "Standard signed release (``partition-utility-real`` and ``os-migration-real`` enabled; ``experimental-destructive-tools`` / ``RawDiskClone`` disabled)."
 }
@@ -181,7 +192,11 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "gh release edit failed (exit $LASTEXITCODE)" }
     } else {
         $createArgs = @("release", "create", $tag) + $assets + @("--title", $title, "--notes-file", $notesFile, "--generate-notes")
-        if ($isPre) { $createArgs += "--prerelease" } else { $createArgs += "--latest" }
+        if ($isPre -or $IncludeExperimentalClone) {
+            $createArgs += "--prerelease"
+        } else {
+            $createArgs += "--latest"
+        }
         & gh @createArgs
         if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }
     }

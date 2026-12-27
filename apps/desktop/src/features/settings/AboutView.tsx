@@ -25,7 +25,7 @@ export function AboutView({ appInfo }: AboutViewProps) {
             <div className="fw-bold fs-4 lh-1">
               Xivig OS Studio{" "}
               <span className="xv-version-pill align-middle">
-                v{appInfo?.version ?? "1.3.7"}
+                v{appInfo?.version ?? "1.3.8"}
               </span>
             </div>
             <div className="small xv-text-secondary mt-1">

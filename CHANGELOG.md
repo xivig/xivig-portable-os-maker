@@ -3,6 +3,18 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.8] - 2026-12-27
+### Fixed
+- **Standalone Static-CRT Worker (`VCRUNTIME140.dll` fix):** Added `.cargo/config.toml` with `+crt-static` for `x86_64-pc-windows-msvc` so `xivig-os-worker.exe` has zero dependency on `VCRUNTIME140.dll` / `MSVCP140.dll` (verified via `dumpbin /dependents`) and runs on clean Windows 10/11 PCs without the VC++ Redistributable.
+- **Clean Worker Launch Errors:** Replaced `Write-Error` with `[Console]::Error.WriteLine` in the worker launcher and added `format_worker_launch_error()` so modals never dump raw PowerShell/C# source.
+- **Live Sidebar Version Pill:** Wired `appInfo?.version` from `App.tsx` into `Sidebar.tsx`, replacing the stale hardcoded `v1.2` badge.
+
+### Security
+- **DPAPI-Sealed Restore Anchor Key & Strict Lifecycle:** Seals `restore-tx-anchor.key` at rest with Windows DPAPI (`dpapi-v1:`, `DataProtectionScope::CurrentUser`, automatic legacy 64-hex upgrade), makes `icacls` ACL restrictions fatal, and enforces a strict anchor transition matrix (`active` → `recovery-required` | `completed` → `retired`) on both append and verify. *(Same-user isolation still requires a future `SYSTEM`-only Windows Service.)*
+- **OOBE Account Provisioning Guard:** Refuses blank-password local accounts unless `allowBlankPassword: true` is explicitly opted in; supports Password (Show/Hide, XML-escaped, never logged), Account Role (`Administrator` / `Standard User`), and qualified `BypassNRO` compatibility notes.
+- **Raw Clone Sector Geometry & Post-Open Guards (`experimental-destructive-tools`):** Rejects 512 ↔ 4Kn logical-sector mismatches and re-checks live geometry, fingerprints, capacity, protection state, and handle size after opening raw handles and before writing sector 0.
+- **Experimental Release Guard:** `scripts/publish-release.ps1` now blocks `-IncludeExperimentalClone` unless `-Prerelease` is explicitly supplied and never marks experimental builds `--latest`.
+
 ## [1.3.7] - 2026-12-27
 ### Changed
 - **Multiboot UI Terminology Cleanup:** Replaced raw `VTOYEFI` / `Ventoy2Disk.exe` wording in onboarding banners, status pills, Drive Summary, and dialogs with clean **Multiboot bootloader** / **32 MB boot partition** / **Prepared (XIVIG Multiboot)** text (retaining `VTOYEFI` only inside BIOS MokManager enrollment instructions and the compatibility note).

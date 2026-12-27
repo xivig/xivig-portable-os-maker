@@ -47,6 +47,95 @@ pub struct RawCloneProgress {
     pub message: String,
 }
 
+/// Reported logical and physical sector sizes for a physical disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskSectorGeometry {
+    pub logical_sector_size: u64,
+    pub physical_sector_size: u64,
+}
+
+/// Validates that source and target disks share identical logical sector geometry
+/// (e.g. blocks raw byte-for-byte cloning between 512-byte and 4Kn devices).
+pub fn validate_sector_geometry_compatibility(
+    src: DiskSectorGeometry,
+    dst: DiskSectorGeometry,
+) -> Result<Vec<String>, PortableOsError> {
+    if !matches!(src.logical_sector_size, SECTOR_512 | SECTOR_4096) {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Unsupported source logical sector size ({} bytes; expected 512 or 4096).",
+            src.logical_sector_size
+        )));
+    }
+    if !matches!(dst.logical_sector_size, SECTOR_512 | SECTOR_4096) {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Unsupported target logical sector size ({} bytes; expected 512 or 4096).",
+            dst.logical_sector_size
+        )));
+    }
+    if src.logical_sector_size != dst.logical_sector_size {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Incompatible logical sector sizes: source is {} bytes, target is {} bytes. Raw sector-by-sector cloning between 512-byte and 4Kn disks is blocked.",
+            src.logical_sector_size, dst.logical_sector_size
+        )));
+    }
+    let mut warnings = Vec::new();
+    if src.physical_sector_size != dst.physical_sector_size
+        && src.physical_sector_size > 0
+        && dst.physical_sector_size > 0
+    {
+        warnings.push(format!(
+            "Physical sector sizes differ (source {} bytes vs target {} bytes); logical sector size matches ({} bytes). Performance may vary on unaligned partitions.",
+            src.physical_sector_size, dst.physical_sector_size, src.logical_sector_size
+        ));
+    }
+    Ok(warnings)
+}
+
+/// Queries live logical and physical sector sizes for a Windows physical disk via safe `Get-Disk`.
+#[cfg(windows)]
+pub fn query_disk_sector_geometry(disk_number: u32) -> Result<DiskSectorGeometry, PortableOsError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ps = format!(
+        "$d = Get-Disk -Number {disk_number} -ErrorAction Stop; [Console]::Out.Write((\"$($d.LogicalSectorSize)|$($d.PhysicalSectorSize)\"))"
+    );
+    let out =
+        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| {
+                PortableOsError::StorageReadError(format!(
+                    "Failed querying sector geometry for Disk {disk_number}: {e}"
+                ))
+            })?;
+    if !out.status.success() {
+        return Err(PortableOsError::StorageReadError(format!(
+            "Get-Disk sector geometry query failed for Disk {disk_number} (exit {:?}).",
+            out.status.code()
+        )));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (log_s, phys_s) = raw.split_once('|').ok_or_else(|| {
+        PortableOsError::ParseError(format!(
+            "Unexpected sector geometry output for Disk {disk_number}: `{raw}`"
+        ))
+    })?;
+    let logical_sector_size = log_s.trim().parse::<u64>().map_err(|_| {
+        PortableOsError::ParseError(format!("Invalid logical sector size `{log_s}`"))
+    })?;
+    let physical_sector_size = phys_s.trim().parse::<u64>().map_err(|_| {
+        PortableOsError::ParseError(format!("Invalid physical sector size `{phys_s}`"))
+    })?;
+    Ok(DiskSectorGeometry {
+        logical_sector_size,
+        physical_sector_size,
+    })
+}
+
 /// Summary of pure-Rust UEFI GPT backup header relocation when target exceeds source capacity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1133,6 +1222,42 @@ where
         })?;
     let mut dst_file = open_raw_target_with_retry(&dst_final.fingerprint.device_id)?;
 
+    // Post-open safe guard: query live logical/physical sector geometry and re-confirm both
+    // device fingerprints AFTER opening the handles and BEFORE writing sector 0.
+    // NOTE: Direct Win32 DeviceIoControl on raw handles requires `unsafe` FFI, which this
+    // workspace forbids (`unsafe_code = "forbid"`).
+    #[cfg(windows)]
+    {
+        let src_geom = query_disk_sector_geometry(src_final.fingerprint.disk_number)?;
+        let dst_geom = query_disk_sector_geometry(dst_final.fingerprint.disk_number)?;
+        let _ = validate_sector_geometry_compatibility(src_geom, dst_geom)?;
+    }
+    let src_post_open = storage.revalidate_identity(&src_final.fingerprint)?;
+    let dst_post_open = storage.revalidate_identity(&dst_final.fingerprint)?;
+    if src_post_open.fingerprint.unique_id == dst_post_open.fingerprint.unique_id
+        || src_post_open.fingerprint.capacity_bytes != plan.source_capacity_bytes
+        || dst_post_open.fingerprint.capacity_bytes != plan.target_capacity_bytes
+        || !dst_post_open.is_selectable_target()
+    {
+        return Err(PortableOsError::SafetyViolation(
+            "Post-open device identity, capacity, or protection state drifted before writing; aborting."
+                .to_string(),
+        ));
+    }
+    if let Ok(end_pos) = dst_file.seek(SeekFrom::End(0)) {
+        if end_pos > 0 && end_pos < plan.target_capacity_bytes {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Opened raw target handle size ({end_pos} bytes) is smaller than approved target capacity ({} bytes); aborting.",
+                plan.target_capacity_bytes
+            )));
+        }
+        dst_file.seek(SeekFrom::Start(0)).map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed rewinding raw target handle to LBA 0: {e}"
+            ))
+        })?;
+    }
+
     let RawCloneStreamOutcome {
         bytes_copied,
         bytes_verified,
@@ -1578,5 +1703,43 @@ mod tests {
         let p = build_raw_disk_clone_plan(&src, &dst, offline_env(), false).unwrap();
         assert!(!p.compatible);
         assert!(p.errors.iter().any(|e| e.contains("mandatory")));
+    }
+
+    #[test]
+    fn validates_logical_sector_geometry_and_blocks_512_to_4kn_mismatch() {
+        let g512n = DiskSectorGeometry {
+            logical_sector_size: 512,
+            physical_sector_size: 512,
+        };
+        let g512e = DiskSectorGeometry {
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+        };
+        let g4kn = DiskSectorGeometry {
+            logical_sector_size: 4096,
+            physical_sector_size: 4096,
+        };
+        assert!(validate_sector_geometry_compatibility(g512n, g512n)
+            .unwrap()
+            .is_empty());
+        assert!(validate_sector_geometry_compatibility(g4kn, g4kn)
+            .unwrap()
+            .is_empty());
+        // 512n <-> 512e is allowed with a performance warning.
+        assert_eq!(
+            validate_sector_geometry_compatibility(g512n, g512e)
+                .unwrap()
+                .len(),
+            1
+        );
+        // 512 <-> 4Kn MUST fail closed.
+        assert!(validate_sector_geometry_compatibility(g512n, g4kn).is_err());
+        assert!(validate_sector_geometry_compatibility(g4kn, g512e).is_err());
+        // Unknown sector sizes fail closed.
+        let weird = DiskSectorGeometry {
+            logical_sector_size: 1024,
+            physical_sector_size: 1024,
+        };
+        assert!(validate_sector_geometry_compatibility(weird, weird).is_err());
     }
 }

@@ -2821,6 +2821,89 @@ fn reject_reparse_path(path: &std::path::Path, label: &str) -> Result<(), Portab
     Ok(())
 }
 
+const DPAPI_KEY_PREFIX: &str = "dpapi-v1:";
+
+fn parse_hex_key_32(raw: &str) -> Result<[u8; 32], PortableOsError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(PortableOsError::SafetyViolation(
+            "RecoveryRequired: malformed off-volume anchor key.".to_string(),
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).map_err(|_| {
+            PortableOsError::SafetyViolation("Invalid hex byte in anchor key.".to_string())
+        })?;
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn dpapi_protect_current_user(plaintext: &str) -> Result<String, PortableOsError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ps = "Add-Type -AssemblyName System.Security; \
+              $bytes = [System.Text.Encoding]::UTF8.GetBytes($env:XV_DPAPI_IN); \
+              $enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
+              [Console]::Out.Write([Convert]::ToBase64String($enc))";
+    let out =
+        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .env("XV_DPAPI_IN", plaintext)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| PortableOsError::SafetyViolation(format!("DPAPI protect failed: {e}")))?;
+    if !out.status.success() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "DPAPI protect exited with {:?}.",
+            out.status.code()
+        )));
+    }
+    let b64 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if b64.is_empty() {
+        return Err(PortableOsError::SafetyViolation(
+            "DPAPI protect returned empty payload.".to_string(),
+        ));
+    }
+    Ok(format!("{DPAPI_KEY_PREFIX}{b64}"))
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect_current_user(sealed: &str) -> Result<String, PortableOsError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let b64 = sealed.strip_prefix(DPAPI_KEY_PREFIX).ok_or_else(|| {
+        PortableOsError::SafetyViolation("Invalid DPAPI anchor key prefix.".to_string())
+    })?;
+    let ps = "Add-Type -AssemblyName System.Security; \
+              $enc = [Convert]::FromBase64String($env:XV_DPAPI_IN); \
+              $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
+              [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($bytes))";
+    let out =
+        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .env("XV_DPAPI_IN", b64.trim())
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| {
+                PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: DPAPI unprotect failed: {e}"
+                ))
+            })?;
+    if !out.status.success() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: DPAPI unprotect rejected anchor key (exit {:?}).",
+            out.status.code()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 fn load_or_create_anchor_key() -> Result<[u8; 32], PortableOsError> {
     use std::io::Write as _;
     let path = restore_tx_anchor_key_path();
@@ -2829,49 +2912,71 @@ fn load_or_create_anchor_key() -> Result<[u8; 32], PortableOsError> {
         reject_reparse_path(parent, "anchor directory")?;
     }
     if path.is_file() {
-        let hex = std::fs::read_to_string(&path).map_err(|e| {
+        let raw = std::fs::read_to_string(&path).map_err(|e| {
             PortableOsError::SafetyViolation(format!(
                 "RecoveryRequired: cannot read anchor key `{}` ({e}).",
                 path.display()
             ))
         })?;
-        let trimmed = hex.trim();
-        if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(PortableOsError::SafetyViolation(format!(
-                "RecoveryRequired: malformed off-volume anchor key `{}`.",
-                path.display()
-            )));
+        let trimmed = raw.trim();
+        if trimmed.starts_with(DPAPI_KEY_PREFIX) {
+            #[cfg(windows)]
+            {
+                let hex = dpapi_unprotect_current_user(trimmed)?;
+                return parse_hex_key_32(&hex);
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(PortableOsError::SafetyViolation(
+                    "DPAPI-sealed anchor key requires Windows.".to_string(),
+                ));
+            }
         }
-        let mut out = [0u8; 32];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).map_err(|_| {
-                PortableOsError::SafetyViolation("Invalid hex byte in anchor key.".to_string())
-            })?;
+        // Non-breaking legacy upgrade: accept existing 64-hex key and re-seal at rest with DPAPI.
+        let key = parse_hex_key_32(trimmed)?;
+        #[cfg(windows)]
+        if let Ok(sealed) = dpapi_protect_current_user(trimmed) {
+            let tmp = path.with_extension("key.dpapi-tmp");
+            if let Ok(mut f) = std::fs::File::create(&tmp) {
+                if f.write_all(sealed.as_bytes())
+                    .and_then(|_| f.sync_all())
+                    .is_ok()
+                {
+                    drop(f);
+                    if std::fs::rename(&tmp, &path).is_ok() {
+                        let _ = restrict_anchor_acl(&path);
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
         }
-        return Ok(out);
+        return Ok(key);
     }
     let key_hex = portableos_core::csprng_hex::<32>()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             PortableOsError::StorageReadError(format!("anchor key dir create failed: {e}"))
         })?;
-        let _ = restrict_anchor_acl(parent);
+        restrict_anchor_acl(parent)?;
     }
+    #[cfg(windows)]
+    let stored = dpapi_protect_current_user(&key_hex)?;
+    #[cfg(not(windows))]
+    let stored = key_hex.clone();
     let mut f = std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&path)
         .map_err(|e| PortableOsError::StorageReadError(format!("anchor key create failed: {e}")))?;
-    f.write_all(key_hex.as_bytes())
+    f.write_all(stored.as_bytes())
         .and_then(|_| f.sync_all())
         .map_err(|e| PortableOsError::StorageReadError(format!("anchor key flush failed: {e}")))?;
     drop(f);
     restrict_anchor_acl(&path)?;
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
-    }
-    Ok(out)
+    parse_hex_key_32(&key_hex)
 }
 
 fn compute_anchor_mac(key: &[u8; 32], anchor: &RestoreTxAnchor) -> String {
@@ -2914,11 +3019,27 @@ struct RestoreTxAnchor {
     mac_hex: String,
 }
 
+fn is_valid_anchor_transition(prev_state: &str, next_state: &str) -> bool {
+    matches!(
+        (prev_state, next_state),
+        ("active", "active")
+            | ("active", "recovery-required")
+            | ("active", "completed")
+            | ("recovery-required", "recovery-required")
+            | ("recovery-required", "completed")
+            | ("recovery-required", "retired")
+            | ("completed", "retired")
+    )
+}
+
 fn validate_anchor_lifecycle_append(
     existing: &[RestoreTxAnchor],
     next: &RestoreTxAnchor,
 ) -> Result<(), PortableOsError> {
-    if !matches!(next.state.as_str(), "active" | "completed" | "retired") {
+    if !matches!(
+        next.state.as_str(),
+        "active" | "recovery-required" | "completed" | "retired"
+    ) {
         return Err(PortableOsError::SafetyViolation(format!(
             "Invalid restore anchor lifecycle state `{}`.",
             next.state
@@ -2948,12 +3069,23 @@ fn validate_anchor_lifecycle_append(
                 next.operation_id
             )));
         }
+        if !is_valid_anchor_transition(&prev.state, &next.state) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Illegal restore anchor state transition for `{}`: `{}` -> `{}`.",
+                next.operation_id, prev.state, next.state
+            )));
+        }
         if next.seq <= prev.seq {
             return Err(PortableOsError::SafetyViolation(format!(
                 "Non-monotonic anchor seq for `{}` ({} <= {}).",
                 next.operation_id, next.seq, prev.seq
             )));
         }
+    } else if !matches!(next.state.as_str(), "active" | "recovery-required") {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Initial restore anchor for `{}` must start in `active` or `recovery-required` (got `{}`).",
+            next.operation_id, next.state
+        )));
     }
     Ok(())
 }
@@ -3018,7 +3150,7 @@ fn persist_restore_tx_anchor(mut anchor: RestoreTxAnchor) -> Result<(), Portable
         .and_then(|_| f.sync_all())
         .map_err(|e| PortableOsError::StorageReadError(format!("anchor flush failed: {e}")))?;
     drop(f);
-    let _ = restrict_anchor_acl(&path);
+    restrict_anchor_acl(&path)?;
     Ok(())
 }
 
@@ -3055,6 +3187,7 @@ fn verify_restore_tx_anchor(
     }
     let first = matching[0];
     let mut prev_seq = 0u64;
+    let mut prev_state: Option<&str> = None;
     for anchor in &matching {
         let expected_mac = compute_anchor_mac(&key, anchor);
         if !portableos_core::constant_time_eq(
@@ -3085,7 +3218,16 @@ fn verify_restore_tx_anchor(
                 "RecoveryRequired: non-monotonic anchor sequence detected for `{operation_id}`."
             )));
         }
+        if let Some(ps) = prev_state {
+            if !is_valid_anchor_transition(ps, &anchor.state) {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: illegal anchor transition `{ps}` -> `{}` for `{operation_id}`.",
+                    anchor.state
+                )));
+            }
+        }
         prev_seq = anchor.seq;
+        prev_state = Some(&anchor.state);
     }
     let latest = matching[matching.len() - 1];
     if latest.state == "retired" {
@@ -3665,6 +3807,65 @@ mod tests {
         let mut resurrect = retired.clone();
         resurrect.seq = 3;
         resurrect.state = "active".to_string();
-        assert!(validate_anchor_lifecycle_append(&[anchor, retired], &resurrect).is_err());
+        assert!(validate_anchor_lifecycle_append(&[anchor.clone(), retired], &resurrect).is_err());
+
+        // Strict transition matrix: completed -> retired allowed; completed -> active/completed rejected.
+        let mut completed = anchor.clone();
+        completed.seq = 2;
+        completed.state = "completed".to_string();
+        assert!(validate_anchor_lifecycle_append(&[anchor.clone()], &completed).is_ok());
+
+        let mut back_to_active = completed.clone();
+        back_to_active.seq = 3;
+        back_to_active.state = "active".to_string();
+        assert!(validate_anchor_lifecycle_append(
+            &[anchor.clone(), completed.clone()],
+            &back_to_active
+        )
+        .is_err());
+
+        let mut dup_completed = completed.clone();
+        dup_completed.seq = 3;
+        assert!(validate_anchor_lifecycle_append(
+            &[anchor.clone(), completed.clone()],
+            &dup_completed
+        )
+        .is_err());
+
+        let mut retire_after_done = completed.clone();
+        retire_after_done.seq = 3;
+        retire_after_done.state = "retired".to_string();
+        assert!(
+            validate_anchor_lifecycle_append(&[anchor.clone(), completed], &retire_after_done)
+                .is_ok()
+        );
+
+        // Initial record cannot jump straight to completed.
+        let mut init_completed = anchor.clone();
+        init_completed.state = "completed".to_string();
+        assert!(validate_anchor_lifecycle_append(&[], &init_completed).is_err());
+
+        // active -> recovery-required -> completed -> retired is valid.
+        let mut rec_req = anchor.clone();
+        rec_req.seq = 2;
+        rec_req.state = "recovery-required".to_string();
+        assert!(validate_anchor_lifecycle_append(&[anchor], &rec_req).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_seals_and_unseals_anchor_key_and_rejects_tamper() {
+        let key_hex = portableos_core::csprng_hex::<32>().unwrap();
+        let sealed = dpapi_protect_current_user(&key_hex).unwrap();
+        assert!(sealed.starts_with(DPAPI_KEY_PREFIX));
+        assert!(!sealed.contains(&key_hex));
+        let opened = dpapi_unprotect_current_user(&sealed).unwrap();
+        assert_eq!(opened, key_hex);
+        assert_eq!(parse_hex_key_32(&opened).unwrap().len(), 32);
+
+        // Tampered ciphertext must fail closed.
+        let mut bad = sealed;
+        bad.push('A');
+        assert!(dpapi_unprotect_current_user(&bad).is_err());
     }
 }

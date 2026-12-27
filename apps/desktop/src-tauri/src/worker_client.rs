@@ -307,6 +307,37 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Extracts a concise, user-facing message from PowerShell launcher stderr so raw
+/// script source or multi-line boilerplate is never dumped into a modal dialog.
+fn format_worker_launch_error(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return "UAC elevation was declined or worker exited before sending an authenticated result."
+            .to_string();
+    }
+    if trimmed.contains("Add-Type -TypeDefinition") || trimmed.starts_with("$ErrorActionPreference")
+    {
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if let Some(pos) = lines.iter().rposition(|l| l.starts_with(": ")) {
+            return format!(
+                "Worker launch failed: {}",
+                lines[pos].trim_start_matches(": ").trim()
+            );
+        }
+        if let Some(err_line) = lines.iter().rev().find(|l| {
+            !l.starts_with("using ") && !l.starts_with("+ ") && !l.starts_with("At line:")
+        }) {
+            return format!("Worker launch failed: {err_line}");
+        }
+    }
+    let clipped: String = trimmed.chars().take(420).collect();
+    format!("Worker launch failed: {clipped}")
+}
+
 /// Returns `true` only when PowerShell reports the exact Windows untrusted-root chain error
 /// (`CERT_E_UNTRUSTEDROOT`) without any revocation, expiry, corruption, or hash failure.
 fn is_untrusted_root_status_message(status_message: &str) -> bool {
@@ -678,7 +709,7 @@ try {{
   [Array]::Clear($reqBytes, 0, $reqBytes.Length)
   $cancelSrv.Dispose()
   $srv.Dispose()
-  Write-Error $_.Exception.Message
+  [Console]::Error.WriteLine($_.Exception.Message)
   exit 5
 }}
 "#
@@ -820,13 +851,9 @@ try {{
     }
 
     if !status.success() {
-        let err = stderr.trim();
-        return Err(PortableOsError::SafetyViolation(if err.is_empty() {
-            "UAC elevation was declined or worker exited before sending an authenticated result."
-                .to_string()
-        } else {
-            format!("Worker launch failed: {err}")
-        }));
+        return Err(PortableOsError::SafetyViolation(
+            format_worker_launch_error(&stderr),
+        ));
     }
 
     Err(PortableOsError::StorageReadError(
@@ -914,6 +941,15 @@ mod tests {
             true,
         )
         .is_err());
+    }
+
+    #[test]
+    fn formats_concise_worker_launch_error_without_script_dump() {
+        let ps_dump = "$ErrorActionPreference = 'Stop'\nAdd-Type -TypeDefinition @\"\nusing System;\n\"@\nAt line:1 char:1\n+ foo\n    + CategoryInfo : NotSpecified\n: Worker exited before authenticating";
+        let out = format_worker_launch_error(ps_dump);
+        assert!(out.contains("Worker exited before authenticating"));
+        assert!(!out.contains("Add-Type"));
+        assert!(format_worker_launch_error("").contains("UAC elevation was declined"));
     }
 
     #[test]

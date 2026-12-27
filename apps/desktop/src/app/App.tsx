@@ -126,7 +126,7 @@ export default function App() {
 
   return (
     <div className="xv-layout">
-      <Sidebar />
+      <Sidebar version={appInfo?.version} />
 
       <div className="xv-workspace">
         <header className="xv-topbar">

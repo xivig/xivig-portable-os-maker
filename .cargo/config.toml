@@ -1,0 +1,5 @@
+# Statically link the MSVC C runtime so release binaries (especially
+# `xivig-os-worker.exe`) have zero dependency on VCRUNTIME140.dll and run on
+# clean Windows 10/11 PCs without requiring the VC++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
