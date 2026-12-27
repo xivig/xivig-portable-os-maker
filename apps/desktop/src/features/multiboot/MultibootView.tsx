@@ -119,8 +119,9 @@ export function MultibootView() {
       if (!isSelectableTarget(d)) continue;
       for (const p of d.partitions) {
         if (!p.driveLetter) continue;
-        // Skip the 32 MiB Ventoy EFI boot partition even if a drive letter is manually assigned.
-        if (p.label.trim().toUpperCase().includes("VTOYEFI")) continue;
+        // Skip the 32 MiB Ventoy/Xivig EFI boot partition even if a drive letter is assigned.
+        const upperLbl = p.label.trim().toUpperCase();
+        if (upperLbl.includes("VTOYEFI") || upperLbl.includes("EFI_XIVIG")) continue;
         const root = normalizeRoot(p.driveLetter);
         if (/^[ABC]:\\$/.test(root)) continue;
         const busKind = d.isRemovable ? "Removable" : "Fixed";

@@ -138,7 +138,7 @@ pub fn has_vtoy_efi_partition(disk: &portableos_models::DiskInfo) -> bool {
     const MAX_MIB: u64 = 128 * 1024 * 1024;
     disk.partitions.iter().any(|p| {
         let lbl = p.label.trim().to_ascii_uppercase();
-        if lbl.contains("VTOYEFI") {
+        if lbl.contains("VTOYEFI") || lbl.contains(XIVIG_EFI_VOLUME_LABEL) {
             return true;
         }
         let is_small_boot = p.size_bytes >= MIN_MIB && p.size_bytes <= MAX_MIB;
@@ -299,6 +299,9 @@ pub fn verify_drive_root_belongs_to_disk(
 /// Note: The 32 MB internal boot partition **must** remain labeled `VTOYEFI` for official
 /// Ventoy 1.1.19 compatibility (boot scripts, `/U` updates, and MOK enrollment).
 pub const XIVIG_DATA_VOLUME_LABEL: &str = "XIVIG";
+/// Optional Xivig-branded label for the 32 MB FAT boot partition (also recognized alongside
+/// upstream `VTOYEFI` so renamed drives keep working with Xivig scanning and filtering).
+pub const XIVIG_EFI_VOLUME_LABEL: &str = "EFI_XIVIG";
 
 /// Validates `drive_root` and `label` and builds safe allowlisted arguments for `label.exe`.
 /// Hard-blocks system drive letters `A:`–`C:` and enforces FAT32/exFAT-safe labels (1..=11 ASCII
@@ -1791,6 +1794,25 @@ mod tests {
             is_system: false,
         });
         assert!(has_vtoy_efi_partition(&disk));
+
+        // Also recognize Xivig-renamed 32 MiB EFI boot partition (`EFI_XIVIG`, FAT).
+        let mut renamed =
+            portableos_storage::SimulatedStorageBackend::default_fixtures()[3].clone();
+        renamed.partitions.push(portableos_models::PartitionInfo {
+            id: "efi-xivig".to_string(),
+            index: Some(2),
+            label: XIVIG_EFI_VOLUME_LABEL.to_string(),
+            filesystem: portableos_models::FilesystemType::Fat,
+            role: portableos_models::PartitionRole::Data,
+            offset_bytes: 0,
+            size_bytes: 32 * 1024 * 1024,
+            used_bytes: 24 * 1024 * 1024,
+            drive_letter: Some("J:".to_string()),
+            partition_guid: None,
+            is_boot: false,
+            is_system: false,
+        });
+        assert!(has_vtoy_efi_partition(&renamed));
 
         // Also match Windows DiskInfo where VTOYEFI has no drive letter (label empty, fs=Unallocated).
         let mut letterless =

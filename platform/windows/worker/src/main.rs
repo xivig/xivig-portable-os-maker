@@ -66,7 +66,7 @@ use windows_engine::{
     validate_non_system_drive_root_against_disks, validate_windows_deploy_script_against_plan,
     verify_drive_root_belongs_to_disk, verify_ventoy_exe_pin, ActiveJobCancel,
     PrepareMultibootReport, ProgressUpdate, RealWindowsCommandRunner, VentoyInstallRequest,
-    XIVIG_DATA_VOLUME_LABEL,
+    XIVIG_DATA_VOLUME_LABEL, XIVIG_EFI_VOLUME_LABEL,
 };
 
 #[cfg(all(windows, feature = "worker-native-confirm"))]
@@ -832,7 +832,10 @@ fn run_request(
             let final_root = post_disk
                 .partitions
                 .iter()
-                .filter(|p| !p.label.to_ascii_uppercase().contains("VTOYEFI"))
+                .filter(|p| {
+                    let lbl = p.label.to_ascii_uppercase();
+                    !lbl.contains("VTOYEFI") && !lbl.contains(XIVIG_EFI_VOLUME_LABEL)
+                })
                 .find_map(|p| {
                     p.drive_letter.as_deref().and_then(|s| {
                         let ch = s.trim().chars().next()?.to_ascii_uppercase();

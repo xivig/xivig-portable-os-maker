@@ -66,7 +66,7 @@ pub use multiboot::{
     MultibootCategoryInfo, MultibootCopyOutcome, MultibootDriveStatus, MultibootInstalledItem,
     MultibootProgress, PrepareMultibootReport, VentoyBootloaderStatus, VentoyInstallRequest,
     MULTIBOOT_EXTENSIONS, PINNED_VENTOY_1_1_19_MANIFEST, PINNED_VENTOY_EXE_SHA256,
-    XIVIG_DATA_VOLUME_LABEL,
+    XIVIG_DATA_VOLUME_LABEL, XIVIG_EFI_VOLUME_LABEL,
 };
 pub use oobe_unattend::{
     generate_oobe_unattend_xml, merge_ventoy_auto_install_json, safe_unattend_filename,
