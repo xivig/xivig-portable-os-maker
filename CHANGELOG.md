@@ -3,6 +3,10 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-27
+### Changed
+- **Unified Elite Progress Bars:** Upgraded the Multiboot transfer card, shared `ActivityProgressBar` (Multiboot + Backup/Restore), True Physical Disk Clone progress, and Multi-Disk per-target progress cards to the same glowing gradient shimmer bar, pulsing status dot, single-row header, and monospace telemetry chips as `DeploymentProgressCard`.
+
 ## [1.3.0] - 2026-12-27
 ### Added
 - **Windows 11 OOBE Answer File (`unattend.xml`):** Optional online Microsoft Account bypass + local account creation during both Windows OS Deployment (`Panther\unattend.xml`) and Multiboot USB creation (Ventoy `auto_install`).
