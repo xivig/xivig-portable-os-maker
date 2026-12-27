@@ -3,6 +3,13 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.10] - 2026-12-27
+### Security
+- **Fail-Closed Raw Clone Sector Geometry (`experimental-destructive-tools`):** Removed silent `.ok()` during planning so geometry query failures on real `\\.\PHYSICALDRIVE*` disks block plan compatibility; `execute_raw_disk_clone_real()` requires approved source & target geometry before DiskPart `clean` and enforces exact post-open equality.
+- **Content-Addressed Raw Clone Plan IDs:** Replaced `raw-clone-dX-to-dY` with `raw-clone-dX-to-dY-<8hex>` hashed from source/target fingerprints, capacities, partition style, GPT relocation flag, sector geometries, `verify_readback`, and `env.is_winpe`.
+- **Structured `boot_verified` Status:** Added `boot_verified: bool` (`false` until cold-boot verified) to `RawDiskCloneReport` with an explicit `Boot Unverified` / `Boot Verified` badge in the Raw Clone Result card.
+- **Unbiased OOBE Password Generator & Cleanup:** Replaced modulo mapping with CSPRNG rejection sampling, added an explicit `Clear` button, and cleared `localAccountPassword` from React state immediately after safe deployment / multiboot completion.
+
 ## [1.3.9] - 2026-12-27
 ### Security
 - **Fail-Closed Legacy Anchor Key Migration:** Upgrading a legacy 64-hex `restore-tx-anchor.key` to `dpapi-v1:` now fails closed on DPAPI sealing, temp write/sync, atomic rename, or `icacls` ACL errors (never silently returning a plaintext key after a failed upgrade).

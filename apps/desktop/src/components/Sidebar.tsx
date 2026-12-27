@@ -168,7 +168,7 @@ export function Sidebar({ version }: SidebarProps) {
           <div className="xv-brand-title">Xivig</div>
           <div className="xv-brand-sub">
             <span>OS Studio</span>
-            <span className="xv-version-pill">v{version ?? "1.3.9"}</span>
+            <span className="xv-version-pill">v{version ?? "1.3.10"}</span>
           </div>
         </div>
       </div>
