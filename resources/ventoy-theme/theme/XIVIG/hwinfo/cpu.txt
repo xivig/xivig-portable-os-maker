@@ -1,4 +1,4 @@
-title-text: "YUMI UEFI/BIOS"
+title-text: "XIVIG MULTIBOOT INSTALLER"
 title-color: "#ffff00"
 message-color: "#fff"
 message-bg-color: "#f2f2f2"

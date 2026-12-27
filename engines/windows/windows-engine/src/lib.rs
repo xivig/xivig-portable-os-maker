@@ -11,6 +11,7 @@ pub mod migration_clone;
 pub mod multiboot;
 pub mod partition_ops;
 pub mod real_runner;
+mod xivig_theme_assets;
 
 pub use backup::{
     clone_drive_files_root, collect_backup_tree, create_drive_backup_root,
