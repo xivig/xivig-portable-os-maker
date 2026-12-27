@@ -4267,6 +4267,7 @@ dependencies = [
  "portableos-errors",
  "portableos-models",
  "portableos-planner",
+ "portableos-recovery",
  "portableos-security",
  "portableos-storage",
  "portableos-win-storage",
