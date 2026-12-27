@@ -932,6 +932,92 @@ fn is_live_host_system_drive(source_os_drive: &str) -> bool {
     src.eq_ignore_ascii_case(host.trim().trim_end_matches('\\'))
 }
 
+/// Collects exact full paths of all per-user `%TEMP%` folders (`<src>\Users\<user>\AppData\Local\Temp`)
+/// plus any custom `TEMP`/`TMP` directories residing on `source_os_drive` (deduplicated
+/// case-insensitively). Using explicit full paths avoids `robocopy /XD` backslash-wildcard
+/// `exit 16` crashes and never skips unrelated app directories named `Temp`.
+fn collect_user_temp_dirs(source_os_drive: &str, env_temps: &[String]) -> Vec<String> {
+    let base = source_os_drive.trim().trim_end_matches('\\');
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let prefix = format!(r"{base}\");
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: String| {
+        let norm = candidate.trim().trim_end_matches('\\').to_string();
+        if norm.len() <= prefix.len() {
+            return;
+        }
+        if !norm[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+            return;
+        }
+        if !out.iter().any(|e| e.eq_ignore_ascii_case(&norm)) {
+            out.push(norm);
+        }
+    };
+
+    let users_dir = std::path::PathBuf::from(format!(r"{prefix}Users"));
+    if let Ok(entries) = std::fs::read_dir(&users_dir) {
+        for entry in entries.flatten() {
+            let user_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&user_path) else {
+                continue;
+            };
+            // Skip legacy compatibility junctions (`All Users`, `Default User`, etc.).
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let temp_path = user_path.join("AppData").join("Local").join("Temp");
+            if temp_path.is_dir() {
+                push_unique(temp_path.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    for env_val in env_temps {
+        push_unique(env_val.clone());
+    }
+    out
+}
+
+/// Appends explicit per-user `%TEMP%` exclusions right inside the `robocopy /XD` section
+/// (at execution time, preserving deterministic canonical plan digests) and returns their
+/// drive-relative suffixes so empty `Temp` folders can be recreated on the target volume.
+fn append_user_temp_exclusions(cmd: &mut PlannedCommand, source_os_drive: &str) -> Vec<String> {
+    if cmd.stage != "mirror-os-files" || !cmd.program.eq_ignore_ascii_case("robocopy.exe") {
+        return Vec::new();
+    }
+    let env_temps: Vec<String> = ["TEMP", "TMP"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .collect();
+    let dirs = collect_user_temp_dirs(source_os_drive, &env_temps);
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    let prefix = format!("{}\\", source_os_drive.trim().trim_end_matches('\\'));
+    let mut rels = Vec::new();
+    let mut insert_at = cmd
+        .args
+        .iter()
+        .position(|a| a.eq_ignore_ascii_case("/XD"))
+        .map(|i| i + 1);
+    if insert_at.is_none() {
+        cmd.args.push("/XD".to_string());
+        insert_at = Some(cmd.args.len());
+    }
+    let pos = insert_at.unwrap_or(cmd.args.len());
+    for d in dirs.into_iter().rev() {
+        if !cmd.args.iter().any(|a| a.eq_ignore_ascii_case(&d)) {
+            if d.len() > prefix.len() && d[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+                rels.push(d[prefix.len()..].to_string());
+            }
+            cmd.args.insert(pos, d);
+        }
+    }
+    rels
+}
+
 fn rewrite_robocopy_source(cmd: &mut PlannedCommand, vss_mount_path: &str) {
     if cmd.stage == "mirror-os-files"
         && cmd.program.eq_ignore_ascii_case("robocopy.exe")
@@ -1621,6 +1707,7 @@ where
         )?;
         let (_source_live, _target_live) = verify_source_and_target_identity(storage, plan)?;
         let mut cmd_to_run = cmd.clone();
+        let skipped_temp_rels = append_user_temp_exclusions(&mut cmd_to_run, &plan.source_os_drive);
         if let Some(ref g) = vss_guard {
             rewrite_robocopy_source(&mut cmd_to_run, &g.mount_path());
         }
@@ -1661,6 +1748,9 @@ where
         outputs.push(out);
         if cmd_to_run.stage == "mirror-os-files" {
             let _ = std::fs::create_dir_all(format!(r"{os_letter}:\Windows\Temp"));
+            for rel in &skipped_temp_rels {
+                let _ = std::fs::create_dir_all(format!(r"{os_letter}:\{rel}"));
+            }
             verify_critical_windows_hives(os_letter)?;
         }
     }
@@ -1927,6 +2017,8 @@ where
                             });
                         };
                         let mut cmd_to_run = cmd.clone();
+                        let skipped_temp_rels =
+                            append_user_temp_exclusions(&mut cmd_to_run, &tp.source_os_drive);
                         if let Some(mount) = vss_ref {
                             rewrite_robocopy_source(&mut cmd_to_run, mount);
                         }
@@ -1973,6 +2065,9 @@ where
                         outs.push(out_text);
                         if cmd_to_run.stage == "mirror-os-files" {
                             let _ = std::fs::create_dir_all(format!(r"{os_letter}:\Windows\Temp"));
+                            for rel in &skipped_temp_rels {
+                                let _ = std::fs::create_dir_all(format!(r"{os_letter}:\{rel}"));
+                            }
                             verify_critical_windows_hives(os_letter)?;
                         }
                     }
@@ -2473,5 +2568,25 @@ mod tests {
         assert_eq!(sizes.get("SOFTWARE"), Some(&87_654_321));
         assert_eq!(sizes.get("DEFAULT"), Some(&0));
         assert_eq!(sizes.get("SAM"), None);
+
+        // `%TEMP%` exclusion collector deduplicates, ignores other drives, and stays clean.
+        let envs = vec![
+            r"C:\Users\Alice\AppData\Local\Temp\".to_string(),
+            r"c:\users\alice\appdata\local\temp".to_string(),
+            r"C:\CustomTemp".to_string(),
+            r"D:\OtherDriveTemp".to_string(),
+        ];
+        let collected = collect_user_temp_dirs("C:", &envs);
+        assert!(collected
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(r"C:\CustomTemp")));
+        assert!(!collected
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(r"D:\OtherDriveTemp")));
+        let alice_hits = collected
+            .iter()
+            .filter(|p| p.eq_ignore_ascii_case(r"C:\Users\Alice\AppData\Local\Temp"))
+            .count();
+        assert_eq!(alice_hits, 1);
     }
 }
