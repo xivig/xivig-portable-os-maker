@@ -89,6 +89,17 @@ function baseName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
+function categoryPillClass(category: string): string {
+  const key = category.toLowerCase();
+  if (key.includes("system")) return "xv-cat-pill--system";
+  if (key.includes("pen") || key.includes("security")) return "xv-cat-pill--pentest";
+  if (key.includes("linux") || key.includes("tiny")) return "xv-cat-pill--linux";
+  if (key.includes("winpe") || key.includes("pe") || key.includes("vhd")) return "xv-cat-pill--winpe";
+  if (key.includes("windows")) return "xv-cat-pill--windows";
+  if (key.includes("anti") || key.includes("virus")) return "xv-cat-pill--antivirus";
+  return "xv-cat-pill--slate";
+}
+
 function normalizeRoot(raw: string): string {
   const m = raw.trim().match(/^([a-zA-Z]):/);
   if (!m) return raw.trim();
@@ -813,28 +824,77 @@ export function MultibootView() {
         void handlePickImages(selectedDistro);
       }}
     >
-      {/* Synced Submenu Switcher (mirrors Sidebar collapsible submenu) */}
+      {/* Synced Submenu Stepper (mirrors Sidebar collapsible submenu) */}
       <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
         <div className="xv-segmented" role="tablist" aria-label="Multiboot sections">
           {(
             [
-              ["bootloader", "Bootloader & Layout"],
-              ["distros", "Choose a Distribution"],
-              ["browse", `Queue & Add ISOs (${queue.length})`],
-              ["installed", `Installed ISOs (${status?.installedCount ?? 0})`],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={multibootSubTab === id}
-              className={`xv-segmented-btn ${multibootSubTab === id ? "xv-segmented-btn--active-safe" : ""}`}
-              onClick={() => setMultibootSubTab(id)}
-            >
-              {label}
-            </button>
-          ))}
+              {
+                id: "bootloader" as const,
+                label: "Bootloader & Layout",
+                done: hasBootloader && Boolean(status?.hasXivigDir),
+                count: null as number | null,
+              },
+              {
+                id: "distros" as const,
+                label: "Choose a Distribution",
+                done: Boolean(selectedDistro || queue.length > 0 || (status?.installedCount ?? 0) > 0),
+                count: null as number | null,
+              },
+              {
+                id: "browse" as const,
+                label: "Queue & Add ISOs",
+                done: Boolean(lastReport && lastReport.addedCount > 0 && queue.length === 0),
+                count: queue.length,
+              },
+              {
+                id: "installed" as const,
+                label: "Installed ISOs",
+                done: (status?.installedCount ?? 0) > 0,
+                count: status?.installedCount ?? 0,
+              },
+            ]
+          ).map((step, idx, arr) => {
+            const active = multibootSubTab === step.id;
+            return (
+              <div key={step.id} className="d-inline-flex align-items-center">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={`xv-segmented-btn ${active ? "xv-segmented-btn--active-safe" : ""}`}
+                  onClick={() => setMultibootSubTab(step.id)}
+                >
+                  <span
+                    className={`xv-seg-step ${step.done ? "xv-seg-step--done" : ""}`}
+                    aria-hidden="true"
+                  >
+                    {step.done ? (
+                      <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M2.2 6.3 4.8 8.9 9.8 3.3" />
+                      </svg>
+                    ) : (
+                      idx + 1
+                    )}
+                  </span>
+                  <span>{step.label}</span>
+                  {step.count !== null && (
+                    <span className="xv-seg-count">{step.count}</span>
+                  )}
+                </button>
+                {idx < arr.length - 1 && (
+                  <span
+                    className={`xv-seg-arrow ${step.done ? "xv-seg-arrow--done" : ""}`}
+                    aria-hidden="true"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M4.5 2.5 8 6l-3.5 3.5" />
+                    </svg>
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
 
@@ -1591,12 +1651,12 @@ export function MultibootView() {
               <div key={`${o.category}-${o.fileName}`} className="d-flex gap-2 align-items-center">
                 <span className="font-monospace">{o.fileName}</span>
                 <span
-                  className={`badge ${
+                  className={`xv-dt-pill ${
                     !o.ok
-                      ? "text-bg-danger"
+                      ? "xv-dt-pill--danger"
                       : o.skipped
-                        ? "text-bg-secondary"
-                        : "text-bg-success"
+                        ? "xv-dt-pill--idle"
+                        : "xv-dt-pill--safe"
                   }`}
                 >
                   {!o.ok ? "FAILED" : o.skipped ? "SKIPPED" : "OK"}
@@ -1645,13 +1705,8 @@ export function MultibootView() {
                 {status.items.map((item) => (
                   <tr key={item.relativePath}>
                     <td>
-                      <span
-                        className="badge"
-                        style={{
-                          backgroundColor: CATALOG.categories[item.category]?.color ?? "#64748b",
-                          color: "#0f172a",
-                        }}
-                      >
+                      <span className={`xv-cat-pill ${categoryPillClass(item.category)}`}>
+                        <span className="xv-cat-pill-dot" aria-hidden="true" />
                         {item.category}
                       </span>
                     </td>

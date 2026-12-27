@@ -949,28 +949,77 @@ export function BackupRestoreView() {
         </div>
       )}
 
-      {/* Synced Submenu Switcher (mirrors Sidebar collapsible submenu) */}
+      {/* Synced Submenu Stepper (mirrors Sidebar collapsible submenu) */}
       <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
         <div className="xv-segmented" role="tablist" aria-label="Backup and Restore sections">
           {(
             [
-              ["overview", "Quick Operations"],
-              ["backup", "Backup Drive (.zip)"],
-              ["restore", "Restore / Write"],
-              ["tools", "Clone, Format & Audit"],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={backupSubTab === id}
-              className={`xv-segmented-btn ${backupSubTab === id ? "xv-segmented-btn--active-safe" : ""}`}
-              onClick={() => setBackupSubTab(id)}
-            >
-              {label}
-            </button>
-          ))}
+              {
+                id: "overview" as const,
+                label: "Quick Operations",
+                done: Boolean(selectedRoot && driveIsXivig),
+                count: null as number | null,
+              },
+              {
+                id: "backup" as const,
+                label: "Backup Drive (.zip)",
+                done: Boolean(lastArchive),
+                count: null as number | null,
+              },
+              {
+                id: "restore" as const,
+                label: "Restore / Write",
+                done: false,
+                count: incompleteTxs.length > 0 ? incompleteTxs.length : null,
+              },
+              {
+                id: "tools" as const,
+                label: "Clone, Format & Audit",
+                done: false,
+                count: null as number | null,
+              },
+            ]
+          ).map((step, idx, arr) => {
+            const active = backupSubTab === step.id;
+            return (
+              <div key={step.id} className="d-inline-flex align-items-center">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={`xv-segmented-btn ${active ? "xv-segmented-btn--active-safe" : ""}`}
+                  onClick={() => setBackupSubTab(step.id)}
+                >
+                  <span
+                    className={`xv-seg-step ${step.done ? "xv-seg-step--done" : ""}`}
+                    aria-hidden="true"
+                  >
+                    {step.done ? (
+                      <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M2.2 6.3 4.8 8.9 9.8 3.3" />
+                      </svg>
+                    ) : (
+                      idx + 1
+                    )}
+                  </span>
+                  <span>{step.label}</span>
+                  {step.count !== null && (
+                    <span className="xv-seg-count">{step.count}</span>
+                  )}
+                </button>
+                {idx < arr.length - 1 && (
+                  <span
+                    className={`xv-seg-arrow ${step.done ? "xv-seg-arrow--done" : ""}`}
+                    aria-hidden="true"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M4.5 2.5 8 6l-3.5 3.5" />
+                    </svg>
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
 

@@ -589,24 +589,37 @@ export function PartitionsView() {
 
       {/* Action Selector + Parameters */}
       <div className="xv-panel d-flex flex-column gap-3">
-        <div className="d-flex flex-wrap gap-2">
-          {ACTION_TABS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              className={`btn btn-sm ${
-                tab === t.id ? "xv-btn-primary-glow" : "xv-btn-ghost"
-              }`}
-              onClick={() => {
-                setTab(t.id);
-                setPlan(null);
-                setResult(null);
-                setError(null);
-              }}
-            >
-              {t.label}
-            </button>
-          ))}
+        <div className="xv-segmented" role="tablist" aria-label="Partition actions">
+          {ACTION_TABS.map((t, idx) => {
+            const active = tab === t.id;
+            return (
+              <div key={t.id} className="d-inline-flex align-items-center">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={`xv-segmented-btn ${
+                    active ? "xv-segmented-btn--active-safe" : ""
+                  }`}
+                  onClick={() => {
+                    setTab(t.id);
+                    setPlan(null);
+                    setResult(null);
+                    setError(null);
+                  }}
+                >
+                  <span>{t.label}</span>
+                </button>
+                {idx < ACTION_TABS.length - 1 && (
+                  <span className="xv-seg-arrow" aria-hidden="true">
+                    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M4.5 2.5 8 6l-3.5 3.5" />
+                    </svg>
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         <div className="border-top pt-3" style={{ borderColor: "var(--xv-border-subtle)" }}>

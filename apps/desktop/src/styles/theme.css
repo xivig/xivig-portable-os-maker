@@ -728,24 +728,31 @@ pre,
 .xv-segmented {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 2px;
-  padding: 3px;
+  padding: 4px;
   border-radius: var(--xv-radius-pill);
-  background: var(--xv-surface-subtle);
+  background: var(--xv-surface-card);
   border: 1px solid var(--xv-border-subtle);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05), var(--xv-specular);
+  max-width: 100%;
 }
 
 .xv-segmented-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
   border: 1px solid transparent;
   background: transparent;
   color: var(--xv-text-secondary);
   font-size: 0.78rem;
   font-weight: 600;
-  padding: 0.34rem 0.88rem;
+  padding: 0.38rem 0.88rem;
   border-radius: var(--xv-radius-pill);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease;
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease,
+    border-color 0.16s ease;
 }
 
 .xv-segmented-btn:hover {
@@ -761,17 +768,92 @@ pre,
 .xv-segmented-btn--active-safe,
 .xv-segmented-btn--active-safe:hover,
 .xv-segmented-btn--active-safe:active {
-  background-color: var(--xv-accent);
-  border-color: var(--xv-accent);
+  background: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%);
+  border-color: rgba(99, 102, 241, 0.55);
   color: #ffffff;
+  box-shadow: 0 4px 14px rgba(79, 70, 229, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 
 .xv-segmented-btn--active-danger,
 .xv-segmented-btn--active-danger:hover,
 .xv-segmented-btn--active-danger:active {
-  background-color: #dc2626;
-  border-color: #dc2626;
+  background: linear-gradient(135deg, #b91c1c 0%, #dc2626 100%);
+  border-color: rgba(220, 38, 38, 0.55);
   color: #ffffff;
+  box-shadow: 0 4px 14px rgba(220, 38, 38, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.xv-seg-step {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-family: var(--xv-font-mono);
+  font-size: 0.66rem;
+  font-weight: 800;
+  line-height: 1;
+  flex-shrink: 0;
+  background: var(--xv-surface-elevated);
+  border: 1px solid var(--xv-border-subtle);
+  color: var(--xv-text-secondary);
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.xv-seg-step--done {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.42);
+  color: #059669;
+}
+
+[data-bs-theme="dark"] .xv-seg-step--done {
+  color: #34d399;
+}
+
+.xv-segmented-btn--active-safe .xv-seg-step,
+.xv-segmented-btn--active-safe .xv-seg-step--done {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.36);
+  color: #ffffff;
+}
+
+.xv-seg-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 0.42rem;
+  border-radius: var(--xv-radius-pill);
+  font-family: var(--xv-font-mono);
+  font-size: 0.67rem;
+  font-weight: 700;
+  line-height: 1;
+  background: var(--xv-surface-elevated);
+  border: 1px solid var(--xv-border-subtle);
+  color: var(--xv-text-secondary);
+}
+
+.xv-segmented-btn--active-safe .xv-seg-count {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.34);
+  color: #ffffff;
+}
+
+.xv-seg-arrow {
+  display: inline-flex;
+  align-items: center;
+  color: var(--xv-text-muted);
+  opacity: 0.52;
+  margin: 0 1px;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.xv-seg-arrow--done {
+  color: #10b981;
+  opacity: 0.78;
 }
 
 .xv-mode-card {
@@ -2180,6 +2262,84 @@ pre,
   border-color: var(--xv-accent);
   color: #ffffff;
 }
+
+/* ==================== Elite Category Pills (Installed ISOs) ==================== */
+
+.xv-cat-pill {
+  --xv-cat-dot: #64748b;
+  --xv-cat-fg: #334155;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  padding: 0.24rem 0.68rem;
+  border-radius: var(--xv-radius-pill);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1.15;
+  white-space: nowrap;
+  color: var(--xv-cat-fg);
+  background: color-mix(in srgb, var(--xv-cat-dot) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--xv-cat-dot) 30%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+[data-bs-theme="dark"] .xv-cat-pill {
+  background: color-mix(in srgb, var(--xv-cat-dot) 16%, transparent);
+  border-color: color-mix(in srgb, var(--xv-cat-dot) 38%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.xv-cat-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--xv-cat-dot);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--xv-cat-dot) 22%, transparent);
+}
+
+.xv-cat-pill--system {
+  --xv-cat-dot: #3b82f6;
+  --xv-cat-fg: #1d4ed8;
+}
+[data-bs-theme="dark"] .xv-cat-pill--system { --xv-cat-fg: #93c5fd; }
+
+.xv-cat-pill--pentest {
+  --xv-cat-dot: #a855f7;
+  --xv-cat-fg: #7e22ce;
+}
+[data-bs-theme="dark"] .xv-cat-pill--pentest { --xv-cat-fg: #d8b4fe; }
+
+.xv-cat-pill--linux {
+  --xv-cat-dot: #10b981;
+  --xv-cat-fg: #047857;
+}
+[data-bs-theme="dark"] .xv-cat-pill--linux { --xv-cat-fg: #6ee7b7; }
+
+.xv-cat-pill--windows {
+  --xv-cat-dot: #0ea5e9;
+  --xv-cat-fg: #0369a1;
+}
+[data-bs-theme="dark"] .xv-cat-pill--windows { --xv-cat-fg: #7dd3fc; }
+
+.xv-cat-pill--winpe {
+  --xv-cat-dot: #f59e0b;
+  --xv-cat-fg: #b45309;
+}
+[data-bs-theme="dark"] .xv-cat-pill--winpe { --xv-cat-fg: #fcd34d; }
+
+.xv-cat-pill--antivirus {
+  --xv-cat-dot: #f43f5e;
+  --xv-cat-fg: #be123c;
+}
+[data-bs-theme="dark"] .xv-cat-pill--antivirus { --xv-cat-fg: #fda4af; }
+
+.xv-cat-pill--slate {
+  --xv-cat-dot: #64748b;
+  --xv-cat-fg: #334155;
+}
+[data-bs-theme="dark"] .xv-cat-pill--slate { --xv-cat-fg: #cbd5e1; }
 
 .xv-mb-cat-dot {
   width: 8px;
