@@ -43,9 +43,10 @@ use windows_engine::{
     build_os_migration_descriptor, build_partition_operation_plan, clone_drive_files_root,
     collect_used_drive_letters, create_drive_backup_root, detect_ventoy_exe_in,
     detect_winpe_environment, has_vtoy_efi_partition, init_multiboot_layout_root,
-    inspect_zip_backup, multiboot_categories, preview_restore_conflicts,
-    remove_multiboot_image_root, restore_drive_backup_root, run_multi_clone_migration_dry_run,
-    run_windows_deployment_dry_run, scan_multiboot_root,
+    inspect_restore_transaction, inspect_zip_backup, multiboot_categories,
+    preview_restore_conflicts, recover_restore_transaction, remove_multiboot_image_root,
+    restore_drive_backup_root, run_multi_clone_migration_dry_run, run_windows_deployment_dry_run,
+    scan_incomplete_restore_transactions, scan_multiboot_root,
     validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
     verify_ventoy_exe_pin, ActiveJobCancel, BackupArchiveSummary, BackupCreateReport,
     BackupRestoreReport, CloneMigrationPlan, CloneMode, FastCloneReport, MultiCloneExecutionReport,
@@ -910,8 +911,8 @@ pub async fn run_clone_migration(
                 "os-migration",
                 Some(source.fingerprint.clone()),
                 &target.fingerprint,
-                OperationCheckpointKind::MigrationPartitioningStarted,
-                "Worker has not yet reported partitioning complete. Revalidate target disk before retrying.",
+                OperationCheckpointKind::PreWriteCheckpoint,
+                "Desktop pre-write checkpoint saved before launching worker; worker records authoritative start and completion stages.",
                 None,
             )?;
             let mut last_percent = 1.0_f32;
@@ -1366,8 +1367,8 @@ pub async fn execute_partition_action(
                 "partition-op",
                 None,
                 &disk.fingerprint,
-                OperationCheckpointKind::PartitioningStarted,
-                "Refresh target disk inventory to verify resulting partition state before retrying.",
+                OperationCheckpointKind::PreWriteCheckpoint,
+                "Desktop pre-write checkpoint saved before launching worker; worker records authoritative start and post-op verification stages.",
                 None,
             )?;
             run_elevated_worker_cancellable(
@@ -1891,8 +1892,8 @@ pub async fn prepare_multiboot_drive(
             "ventoy-install",
             None,
             &disk.fingerprint,
-            OperationCheckpointKind::VentoyStaged,
-            "Safe to retry before Ventoy bootloader writing begins.",
+            OperationCheckpointKind::OperationApproved,
+            "Desktop recorded user approval before launching worker; worker records Ventoy bootloader write and verification stages.",
             None,
         )?;
         let report_json = run_elevated_worker_cancellable(
@@ -2406,6 +2407,193 @@ pub async fn create_drive_backup(
     .map_err(|err| PortableOsError::StorageReadError(format!("backup create failed: {err}")))?
 }
 
+/// Discovered incomplete restore transaction surfaced to the UI on startup.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncompleteRestoreTx {
+    pub tx_dir_name: String,
+    pub target_root: String,
+    pub disk_number: Option<u32>,
+    pub disk_model: Option<String>,
+    pub record_count: usize,
+    pub affected_files: usize,
+    pub tx_completed: bool,
+    pub journal_valid: bool,
+    pub status_summary: String,
+}
+
+/// Resolves a mounted drive root to a single unambiguous physical disk (fails closed on 0 or >1 matches).
+fn resolve_unambiguous_disk_for_root(
+    disks: &[DiskInfo],
+    root: &std::path::Path,
+) -> Result<DiskInfo, PortableOsError> {
+    let ch = root
+        .to_string_lossy()
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase())
+        .ok_or_else(|| {
+            PortableOsError::InvalidInput(format!("Invalid drive root `{}`.", root.display()))
+        })?;
+    let matches: Vec<&DiskInfo> = disks
+        .iter()
+        .filter(|dk| {
+            dk.partitions.iter().any(|p| {
+                p.drive_letter
+                    .as_deref()
+                    .and_then(|s| s.trim().chars().next())
+                    .map(|c| c.to_ascii_uppercase())
+                    == Some(ch)
+            })
+        })
+        .collect();
+    match matches.as_slice() {
+        [single] => Ok((*single).clone()),
+        [] => Err(PortableOsError::DiskIdentityMismatch(format!(
+            "Refusing restore operation: destination `{}` could not be mapped to a verified physical disk.",
+            root.display()
+        ))),
+        _ => Err(PortableOsError::DiskIdentityMismatch(format!(
+            "Refusing restore operation: destination `{}` matched {} physical disks (ambiguous identity).",
+            root.display(),
+            matches.len()
+        ))),
+    }
+}
+
+/// Scans all mounted non-system drive roots for incomplete `.xivig-restore-tx-*` WAL journals.
+#[tauri::command]
+pub async fn scan_incomplete_restore_txs() -> Result<Vec<IncompleteRestoreTx>, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let disks = WindowsReadOnlyStorageBackend.list_disks()?;
+        let mut found = Vec::new();
+        for disk in &disks {
+            if !disk.is_selectable_target() {
+                continue;
+            }
+            for part in &disk.partitions {
+                let Some(ref raw_letter) = part.drive_letter else {
+                    continue;
+                };
+                let Some(ch) = raw_letter.trim().chars().next() else {
+                    continue;
+                };
+                let root_str = format!(r"{}:\", ch.to_ascii_uppercase());
+                let Ok(root) = validate_live_non_system_root(&root_str) else {
+                    continue;
+                };
+                let Ok(tx_dirs) = scan_incomplete_restore_transactions(&root) else {
+                    continue;
+                };
+                for tx_dir in tx_dirs {
+                    let sum = inspect_restore_transaction(&root, &tx_dir);
+                    found.push(IncompleteRestoreTx {
+                        tx_dir_name: sum.tx_dir_name,
+                        target_root: sum.target_root,
+                        disk_number: Some(disk.fingerprint.disk_number),
+                        disk_model: Some(disk.fingerprint.model.clone()),
+                        record_count: sum.record_count,
+                        affected_files: sum.affected_files,
+                        tx_completed: sum.tx_completed,
+                        journal_valid: sum.journal_valid,
+                        status_summary: sum.status_summary,
+                    });
+                }
+            }
+        }
+        Ok(found)
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("restore tx scan failed: {err}")))?
+}
+
+/// Reconciles and recovers a single incomplete `.xivig-restore-tx-*` journal on `dst_drive_root`.
+#[tauri::command]
+pub async fn recover_restore_tx(
+    dst_drive_root: String,
+    tx_dir_name: String,
+) -> Result<String, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !tx_dir_name.starts_with(".xivig-restore-tx-")
+            || tx_dir_name.contains(['/', '\\'])
+            || tx_dir_name.contains("..")
+        {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Invalid restore transaction directory name `{tx_dir_name}`."
+            )));
+        }
+        let root = validate_live_non_system_root(&dst_drive_root)?;
+        let disks = WindowsReadOnlyStorageBackend.list_disks()?;
+        let target_disk = resolve_unambiguous_disk_for_root(&disks, &root)?;
+        let tx_dir = root.join(&tx_dir_name);
+        if !tx_dir.is_dir() {
+            return Err(PortableOsError::InvalidInput(format!(
+                "Restore transaction directory not found: `{}`.",
+                tx_dir.display()
+            )));
+        }
+        let op_id = format!("rst-rec-{}", sample_timestamp_utc().replace(':', "-"));
+        persist_operation_checkpoint_required(
+            &op_id,
+            "restore-recovery",
+            None,
+            &target_disk.fingerprint,
+            OperationCheckpointKind::RestoreCommitStarted,
+            "Reconciling incomplete restore WAL journal against destination filesystem.",
+            None,
+        )?;
+        match recover_restore_transaction(&root, &tx_dir) {
+            Ok(recovered) => {
+                let _ = persist_operation_checkpoint_required(
+                    &op_id,
+                    "restore-recovery",
+                    None,
+                    &target_disk.fingerprint,
+                    OperationCheckpointKind::RestoreRecovered,
+                    "Restore WAL reconciled and transaction cleaned up.",
+                    None,
+                );
+                let msg = format!(
+                    "Recovered {recovered} file(s) and cleaned up `{tx_dir_name}` on `{}`.",
+                    root.display()
+                );
+                multiboot_audit_record(
+                    &op_id,
+                    &root.to_string_lossy(),
+                    "Restore Recovery",
+                    "completed",
+                    false,
+                    &msg,
+                );
+                Ok(msg)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = persist_operation_checkpoint_required(
+                    &op_id,
+                    "restore-recovery",
+                    None,
+                    &target_disk.fingerprint,
+                    OperationCheckpointKind::OperationFailed,
+                    "Transaction directory retained for manual recovery.",
+                    Some(msg.clone()),
+                );
+                multiboot_audit_record(
+                    &op_id,
+                    &root.to_string_lossy(),
+                    "Restore Recovery",
+                    "recovery-required",
+                    false,
+                    &msg,
+                );
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|err| PortableOsError::StorageReadError(format!("restore recovery failed: {err}")))?
+}
+
 #[tauri::command]
 pub async fn restore_drive_backup(
     app: tauri::AppHandle,
@@ -2416,41 +2604,24 @@ pub async fn restore_drive_backup(
 ) -> Result<BackupRestoreReport, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = validate_live_non_system_root(&dst_drive_root)?;
-        if !dry_run {
-            // Finding 8: Fail closed on missing/ambiguous physical disk mapping for restore!
+        let op_id = format!("rst-{}", sample_timestamp_utc().replace(':', "-"));
+        let target_fp = if !dry_run {
+            // Finding 8 & P1: Fail closed on missing OR ambiguous physical disk mapping for restore!
             let disks = WindowsReadOnlyStorageBackend.list_disks()?;
-            let ch = root
-                .to_string_lossy()
-                .chars()
-                .next()
-                .map(|c| c.to_ascii_uppercase());
-            let target_disk = disks
-                .iter()
-                .find(|dk| {
-                    dk.partitions.iter().any(|p| {
-                        p.drive_letter
-                            .as_deref()
-                            .and_then(|s| s.trim().chars().next())
-                            .map(|c| c.to_ascii_uppercase())
-                            == ch
-                    })
-                })
-                .ok_or_else(|| {
-                    PortableOsError::DiskIdentityMismatch(format!(
-                        "Refusing restore: destination `{}` could not be mapped to a verified physical disk.",
-                        root.display()
-                    ))
-                })?;
+            let target_disk = resolve_unambiguous_disk_for_root(&disks, &root)?;
             persist_operation_checkpoint_required(
-                &format!("rst-{}", sample_timestamp_utc().replace(':', "-")),
+                &op_id,
                 "backup-restore",
                 None,
                 &target_disk.fingerprint,
-                OperationCheckpointKind::RestoreStaging,
+                OperationCheckpointKind::OperationApproved,
                 "If interrupted during commit, replay `.xivig-restore-tx-*/journal.jsonl`.",
                 None,
             )?;
-        }
+            Some(target_disk.fingerprint)
+        } else {
+            None
+        };
         let result = restore_drive_backup_root(
             std::path::Path::new(zip_path.trim()),
             &root,
@@ -2475,6 +2646,17 @@ pub async fn restore_drive_backup(
         );
         match &result {
             Ok(report) => {
+                if let Some(ref fp) = target_fp {
+                    let _ = persist_operation_checkpoint_required(
+                        &op_id,
+                        "backup-restore",
+                        None,
+                        fp,
+                        OperationCheckpointKind::RestoreCommitted,
+                        "Restore completed and WAL transaction finalized.",
+                        None,
+                    );
+                }
                 let _ = app.emit(
                     BACKUP_PROGRESS_EVENT,
                     BackupProgressEvent {
@@ -2490,7 +2672,7 @@ pub async fn restore_drive_backup(
                     },
                 );
                 multiboot_audit_record(
-                    &format!("rst-{}", sample_timestamp_utc().replace(':', "-")),
+                    &op_id,
                     &root.to_string_lossy(),
                     "USB Restore",
                     if report.mismatched_files.is_empty() {
@@ -2504,6 +2686,17 @@ pub async fn restore_drive_backup(
             }
             Err(err) => {
                 let msg = err.to_string();
+                if let Some(ref fp) = target_fp {
+                    let _ = persist_operation_checkpoint_required(
+                        &op_id,
+                        "backup-restore",
+                        None,
+                        fp,
+                        OperationCheckpointKind::OperationFailed,
+                        "Check for `.xivig-restore-tx-*` journal and run Restore Recovery.",
+                        Some(msg.clone()),
+                    );
+                }
                 let _ = app.emit(
                     BACKUP_PROGRESS_EVENT,
                     BackupProgressEvent {

@@ -21,6 +21,9 @@ mod protocol;
 use portableos_core::{constant_time_eq, hmac_sha256_hex, sha256_str};
 use portableos_errors::PortableOsError;
 use portableos_planner::build_deployment_plan;
+use portableos_recovery::{
+    record_operation_checkpoint, OperationCheckpoint, OperationCheckpointKind,
+};
 use portableos_security::{
     canonical_deployment_plan_json, compute_canonical_plan_digest, compute_progress_mac_hex,
     compute_result_mac_hex, validate_safe_input_path,
@@ -165,6 +168,40 @@ fn send_signed_progress(
             mac_hex,
         }),
     );
+}
+
+fn worker_checkpoints_log_path() -> std::path::PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("XivigOSStudio")
+        .join("worker-operation-checkpoints.jsonl")
+}
+
+/// Authoritative worker-owned durable checkpoint writer (P1 Finding 10).
+/// Survives desktop UI crashes or disconnects.
+fn worker_persist_checkpoint(
+    operation_id: &str,
+    operation_type: &str,
+    source_fp: Option<&portableos_models::DiskFingerprint>,
+    target_fp: &portableos_models::DiskFingerprint,
+    stage: OperationCheckpointKind,
+    recovery_hint: &str,
+    error_summary: Option<String>,
+) -> Result<(), PortableOsError> {
+    let cp = OperationCheckpoint {
+        operation_id: operation_id.to_string(),
+        operation_type: operation_type.to_string(),
+        source_fingerprint: source_fp.cloned(),
+        target_fingerprint: target_fp.clone(),
+        stage,
+        disk_may_be_modified: stage.disk_may_be_modified(),
+        error_summary,
+        recovery_hint: recovery_hint.to_string(),
+        timestamp_utc: now_unix_secs().to_string(),
+    };
+    record_operation_checkpoint(&worker_checkpoints_log_path(), &cp)
 }
 
 fn build_signed_result(
@@ -459,6 +496,15 @@ fn run_request(
                 plan.edition_name
             );
             confirm_elevated_destructive_op("Confirm Real Windows Deployment", &details)?;
+            worker_persist_checkpoint(
+                request_id,
+                "windows-deploy",
+                None,
+                &disk.fingerprint,
+                OperationCheckpointKind::ExecutionStarted,
+                "Worker confirmed target identity and began Windows deployment.",
+                None,
+            )?;
 
             let mut runner = RealWindowsCommandRunner::new(&plan.plan_id, &script)?;
             let report = execute_windows_deployment_real_streaming(
@@ -473,7 +519,18 @@ fn run_request(
                 Some(cancel),
                 &mut runner,
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
-            )?;
+            )
+            .inspect_err(|err| {
+                let _ = worker_persist_checkpoint(
+                    request_id,
+                    "windows-deploy",
+                    None,
+                    &disk.fingerprint,
+                    OperationCheckpointKind::OperationFailed,
+                    "Inspect target disk before retrying Windows deployment.",
+                    Some(err.to_string()),
+                );
+            })?;
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
         }
@@ -645,6 +702,15 @@ fn run_request(
                     let _ = std::fs::remove_dir_all(&stage_dir);
                     return Err(e);
                 }
+                worker_persist_checkpoint(
+                    request_id,
+                    "ventoy-install",
+                    None,
+                    &disk.fingerprint,
+                    OperationCheckpointKind::VentoyBootloaderWriting,
+                    "Staged Ventoy 1.1.19 verified; launching bootloader installer.",
+                    None,
+                )?;
                 let stage_exe = stage_dir.join("Ventoy2Disk.exe");
                 let mut cmd = std::process::Command::new(&stage_exe);
                 cmd.current_dir(&stage_dir);
@@ -749,6 +815,15 @@ fn run_request(
                 },
             );
             let drive_status = init_multiboot_layout_root(&final_root)?;
+            let _ = worker_persist_checkpoint(
+                request_id,
+                "ventoy-install",
+                None,
+                &post_disk.fingerprint,
+                OperationCheckpointKind::VentoyVerified,
+                "Ventoy VTOYEFI and target identity verified post-op.",
+                None,
+            );
             let summary = format!(
                 "Installed & verified Ventoy bootloader (`VTOYEFI`) via privileged worker on Disk {disk_num} ({}) — Secure Boot {}, sha256={}…, XIVIG layout ready.",
                 final_root.display(),
@@ -825,6 +900,15 @@ fn run_request(
                 descriptor.environment.consistency_tier
             );
             confirm_elevated_destructive_op("Confirm Real OS Migration", &details)?;
+            worker_persist_checkpoint(
+                request_id,
+                "os-migration",
+                Some(&source.fingerprint),
+                &target.fingerprint,
+                OperationCheckpointKind::MigrationPartitioningStarted,
+                "Worker revalidated source and target; beginning OS migration.",
+                None,
+            )?;
 
             let mut runner = RealWindowsCommandRunner::new(&plan.plan_id, &plan.diskpart_script)?;
             let report = execute_clone_migration_real_streaming(
@@ -834,7 +918,27 @@ fn run_request(
                 &typed_confirmation,
                 &mut runner,
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
-            )?;
+            )
+            .inspect_err(|err| {
+                let _ = worker_persist_checkpoint(
+                    request_id,
+                    "os-migration",
+                    Some(&source.fingerprint),
+                    &target.fingerprint,
+                    OperationCheckpointKind::OperationFailed,
+                    "Target may be partially modified; inspect before retrying OS migration.",
+                    Some(err.to_string()),
+                );
+            })?;
+            let _ = worker_persist_checkpoint(
+                request_id,
+                "os-migration",
+                Some(&source.fingerprint),
+                &target.fingerprint,
+                OperationCheckpointKind::MigrationVerified,
+                "OS migration completed inside worker.",
+                None,
+            );
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
         }
@@ -961,6 +1065,15 @@ fn run_request(
                 disk.fingerprint.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
             confirm_elevated_destructive_op("Confirm Real Partition Operation", &details)?;
+            worker_persist_checkpoint(
+                request_id,
+                "partition-op",
+                None,
+                &disk.fingerprint,
+                OperationCheckpointKind::PartitioningStarted,
+                "Worker revalidated disk identity; executing approved DiskPart plan.",
+                None,
+            )?;
 
             let mut report = execute_partition_operation_streaming(
                 &storage,
@@ -970,7 +1083,18 @@ fn run_request(
                 &typed_confirmation,
                 Some(cancel),
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
-            )?;
+            )
+            .inspect_err(|err| {
+                let _ = worker_persist_checkpoint(
+                    request_id,
+                    "partition-op",
+                    None,
+                    &disk.fingerprint,
+                    OperationCheckpointKind::OperationFailed,
+                    "Inspect disk layout before retrying partition operation.",
+                    Some(err.to_string()),
+                );
+            })?;
             match storage.revalidate_identity(&disk.fingerprint) {
                 Ok(post_disk) => {
                     let (ok, note) = windows_engine::verify_partition_operation_against_pre(
@@ -978,11 +1102,41 @@ fn run_request(
                     );
                     report.verified = ok;
                     report.verification_note = note;
+                    let _ = worker_persist_checkpoint(
+                        request_id,
+                        "partition-op",
+                        None,
+                        &post_disk.fingerprint,
+                        if ok {
+                            OperationCheckpointKind::PartitionVerified
+                        } else {
+                            OperationCheckpointKind::PartitionLayoutChanged
+                        },
+                        if ok {
+                            "Post-op partition layout matched approved plan."
+                        } else {
+                            "Post-op partition verification mismatch; inspect disk before proceeding."
+                        },
+                        if ok {
+                            None
+                        } else {
+                            Some(report.verification_note.clone())
+                        },
+                    );
                 }
                 Err(err) => {
                     report.verified = false;
                     report.verification_note = format!(
                         "Post-operation identity revalidation failed (RecoveryRequired): {err}"
+                    );
+                    let _ = worker_persist_checkpoint(
+                        request_id,
+                        "partition-op",
+                        None,
+                        &disk.fingerprint,
+                        OperationCheckpointKind::OperationFailed,
+                        "Post-op disk identity revalidation failed; manual inspection required.",
+                        Some(report.verification_note.clone()),
                     );
                     return Err(PortableOsError::DiskIdentityMismatch(
                         report.verification_note,

@@ -13,12 +13,13 @@ pub mod partition_ops;
 pub mod real_runner;
 
 pub use backup::{
-    clone_drive_files_root, collect_backup_tree, create_drive_backup_root, inspect_zip_backup,
-    preview_restore_conflicts, recover_restore_transaction, restore_drive_backup_root,
-    scan_incomplete_restore_transactions, BackupArchiveSummary, BackupCreateReport,
-    BackupFileEntry, BackupManifest, BackupProgress, BackupRestoreReport, BackupVerification,
-    FastCloneReport, RestoreConflictReport, RestoreJournalRecord, RestoreVerificationStatus,
-    BACKUP_FORMAT_V1, BACKUP_MANIFEST_NAME, MAX_REPORTED_MISMATCHES,
+    clone_drive_files_root, collect_backup_tree, create_drive_backup_root,
+    inspect_restore_transaction, inspect_zip_backup, preview_restore_conflicts,
+    recover_restore_transaction, restore_drive_backup_root, scan_incomplete_restore_transactions,
+    BackupArchiveSummary, BackupCreateReport, BackupFileEntry, BackupManifest, BackupProgress,
+    BackupRestoreReport, BackupVerification, FastCloneReport, RestoreConflictReport,
+    RestoreJournalRecord, RestoreTxSummary, RestoreVerificationStatus, BACKUP_FORMAT_V1,
+    BACKUP_MANIFEST_NAME, MAX_REPORTED_MISMATCHES,
 };
 use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
 pub use clone::{

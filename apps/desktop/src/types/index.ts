@@ -547,6 +547,18 @@ export interface RestoreConflictReport {
   truncated: boolean;
 }
 
+export interface IncompleteRestoreTx {
+  txDirName: string;
+  targetRoot: string;
+  diskNumber: number | null;
+  diskModel: string | null;
+  recordCount: number;
+  affectedFiles: number;
+  txCompleted: boolean;
+  journalValid: boolean;
+  statusSummary: string;
+}
+
 export interface BackupCreateReport {
   archivePath: string;
   dryRun: boolean;

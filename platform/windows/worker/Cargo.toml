@@ -25,6 +25,7 @@ portableos-core = { path = "../../../crates/portableos-core" }
 portableos-errors = { path = "../../../crates/portableos-errors" }
 portableos-models = { path = "../../../crates/portableos-models" }
 portableos-planner = { path = "../../../crates/portableos-planner" }
+portableos-recovery = { path = "../../../crates/portableos-recovery" }
 portableos-security = { path = "../../../crates/portableos-security" }
 portableos-storage = { path = "../../../crates/portableos-storage" }
 portableos-win-storage = { path = "../storage" }

@@ -1601,4 +1601,35 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn genuine_pinned_ventoy_1_1_19_stages_and_verifies_when_present() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ventoy_src = manifest_dir.join("../../../resources/ventoy");
+        if !ventoy_src.join("Ventoy2Disk.exe").is_file() {
+            // Absent on clean CI clones (resources/ventoy is gitignored); skip cleanly.
+            return;
+        }
+        let stage = std::env::temp_dir().join(format!(
+            "xivig-vtoy-genuine-stage-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir_all(&stage).unwrap();
+        for (rel, _) in PINNED_VENTOY_1_1_19_MANIFEST {
+            let src_file = ventoy_src.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let dst_file = stage.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(parent) = dst_file.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(&src_file, &dst_file)
+                .unwrap_or_else(|e| panic!("failed staging genuine Ventoy asset `{rel}`: {e}"));
+        }
+        verify_ventoy_package_manifest(&stage)
+            .expect("genuine pinned Ventoy 1.1.19 staged allowlist must verify cleanly");
+        let _ = fs::remove_dir_all(&stage);
+    }
 }

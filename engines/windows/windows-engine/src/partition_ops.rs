@@ -588,6 +588,55 @@ fn proportional_size_tolerance(target_bytes: u64) -> u64 {
     two_pct.clamp(8 * MIB, 64 * MIB)
 }
 
+fn assert_unrelated_partitions_unchanged(
+    pre_disk: &DiskInfo,
+    post_disk: &DiskInfo,
+    excluded_index: Option<u32>,
+    op_label: &str,
+) -> Option<String> {
+    for pre_p in &pre_disk.partitions {
+        let Some(idx) = pre_p.index else {
+            continue;
+        };
+        if Some(idx) == excluded_index {
+            continue;
+        }
+        let Some(post_p) = post_disk.partitions.iter().find(|p| p.index == Some(idx)) else {
+            return Some(format!(
+                "Post-op mismatch: unrelated Partition {idx} vanished during {op_label}."
+            ));
+        };
+        if post_p.offset_bytes != pre_p.offset_bytes || post_p.size_bytes != pre_p.size_bytes {
+            return Some(format!(
+                "Post-op mismatch: unrelated Partition {idx} geometry changed during {op_label} (before offset={} size={}, after offset={} size={}).",
+                pre_p.offset_bytes, pre_p.size_bytes, post_p.offset_bytes, post_p.size_bytes
+            ));
+        }
+        if post_p.filesystem != pre_p.filesystem {
+            return Some(format!(
+                "Post-op mismatch: unrelated Partition {idx} filesystem changed during {op_label} ({:?} -> {:?}).",
+                pre_p.filesystem, post_p.filesystem
+            ));
+        }
+        let pre_letter = pre_p
+            .drive_letter
+            .as_deref()
+            .and_then(|s| s.trim().chars().next())
+            .map(|c| c.to_ascii_uppercase());
+        let post_letter = post_p
+            .drive_letter
+            .as_deref()
+            .and_then(|s| s.trim().chars().next())
+            .map(|c| c.to_ascii_uppercase());
+        if post_letter != pre_letter {
+            return Some(format!(
+                "Post-op mismatch: unrelated Partition {idx} drive letter changed during {op_label} ({pre_letter:?} -> {post_letter:?})."
+            ));
+        }
+    }
+    None
+}
+
 /// Verifies a refreshed post-operation disk against the FULL pre-operation partition inventory
 /// and the approved `PartitionAction` (P0 Finding 5).
 pub fn verify_partition_operation_against_pre(
@@ -597,6 +646,7 @@ pub fn verify_partition_operation_against_pre(
 ) -> (bool, String) {
     match action {
         PartitionAction::CreatePartition {
+            kind,
             size_mb,
             filesystem,
             drive_letter,
@@ -609,7 +659,7 @@ pub fn verify_partition_operation_against_pre(
                 .iter()
                 .filter(|p| p.index.is_some_and(|i| !pre_indices.contains(&i)))
                 .collect();
-            if post_disk.partitions.len() <= pre_disk.partitions.len() || new_parts.len() != 1 {
+            if post_disk.partitions.len() != pre_disk.partitions.len() + 1 || new_parts.len() != 1 {
                 return (
                     false,
                     format!(
@@ -620,27 +670,59 @@ pub fn verify_partition_operation_against_pre(
                     ),
                 );
             }
-            for pre_p in &pre_disk.partitions {
-                if let Some(idx) = pre_p.index {
-                    let Some(post_p) = post_disk.partitions.iter().find(|p| p.index == Some(idx))
-                    else {
-                        return (
-                            false,
-                            format!("Post-op mismatch: pre-existing Partition {idx} vanished during CreatePartition."),
-                        );
-                    };
-                    if post_p.offset_bytes != pre_p.offset_bytes
-                        || post_p.size_bytes != pre_p.size_bytes
-                    {
-                        return (
-                            false,
-                            format!("Post-op mismatch: unrelated Partition {idx} geometry changed during CreatePartition."),
-                        );
-                    }
-                }
+            if let Some(msg) =
+                assert_unrelated_partitions_unchanged(pre_disk, post_disk, None, "CreatePartition")
+            {
+                return (false, msg);
             }
             let created = new_parts[0];
-            if let Some(ch) = drive_letter {
+            let expected = ExpectedPartitionState {
+                disk_fingerprint: pre_disk.fingerprint.clone(),
+                partition_number: created.index,
+                offset_bytes: Some(created.offset_bytes),
+                size_bytes: Some(
+                    size_mb
+                        .map(|m| m.saturating_mul(MIB))
+                        .unwrap_or(created.size_bytes),
+                ),
+                partition_type: Some(format!("{kind:?}")),
+                filesystem: filesystem.map(|fs_req| match fs_req {
+                    PartitionFs::Ntfs => portableos_models::FilesystemType::Ntfs,
+                    PartitionFs::Fat32 => portableos_models::FilesystemType::Fat32,
+                    PartitionFs::Exfat => portableos_models::FilesystemType::ExFat,
+                }),
+                drive_letter: *drive_letter,
+            };
+            // Reject overlapping byte ranges against pre-existing partitions.
+            let c_start = created.offset_bytes;
+            let c_end = created.offset_bytes.saturating_add(created.size_bytes);
+            for pre_p in &pre_disk.partitions {
+                let p_start = pre_p.offset_bytes;
+                let p_end = pre_p.offset_bytes.saturating_add(pre_p.size_bytes);
+                if c_start < p_end && p_start < c_end {
+                    return (
+                        false,
+                        format!(
+                            "Post-op mismatch: new Partition {:?} ({c_start}..{c_end}) overlaps existing Partition {:?} ({p_start}..{p_end}).",
+                            created.index, pre_p.index
+                        ),
+                    );
+                }
+            }
+            // Enforce 1 MiB offset alignment for partitions >= 64 MiB when offset is reported.
+            if created.offset_bytes > 0
+                && created.size_bytes >= 64 * MIB
+                && created.offset_bytes % MIB != 0
+            {
+                return (
+                    false,
+                    format!(
+                        "Post-op mismatch: new Partition {:?} offset {} bytes is not 1 MiB aligned.",
+                        created.index, created.offset_bytes
+                    ),
+                );
+            }
+            if let Some(ch) = expected.drive_letter {
                 let got = created
                     .drive_letter
                     .as_deref()
@@ -656,12 +738,7 @@ pub fn verify_partition_operation_against_pre(
                     );
                 }
             }
-            if let Some(fs_req) = filesystem {
-                let expected_fs = match fs_req {
-                    PartitionFs::Ntfs => portableos_models::FilesystemType::Ntfs,
-                    PartitionFs::Fat32 => portableos_models::FilesystemType::Fat32,
-                    PartitionFs::Exfat => portableos_models::FilesystemType::ExFat,
-                };
+            if let Some(expected_fs) = expected.filesystem {
                 if created.filesystem != expected_fs {
                     return (
                         false,
@@ -692,10 +769,12 @@ pub fn verify_partition_operation_against_pre(
             (
                 true,
                 format!(
-                    "Verified new Partition {:?} ({} MiB, {:?}, letter={:?}); {} existing partition(s) unchanged.",
+                    "Verified new Partition {:?} ({} MiB, offset={} MiB, {:?}, type={:?}, letter={:?}); {} existing partition(s) unchanged.",
                     created.index,
                     created.size_bytes / MIB,
+                    created.offset_bytes / MIB,
                     created.filesystem,
+                    expected.partition_type,
                     created.drive_letter,
                     pre_disk.partitions.len()
                 ),
@@ -716,24 +795,18 @@ pub fn verify_partition_operation_against_pre(
                     ),
                 );
             }
-            for pre_p in &pre_disk.partitions {
-                if let Some(idx) = pre_p.index {
-                    if idx != *partition_number
-                        && !post_disk.partitions.iter().any(|p| p.index == Some(idx))
-                    {
-                        return (
-                            false,
-                            format!(
-                                "Post-op mismatch: unrelated Partition {idx} vanished during DeletePartition({partition_number})."
-                            ),
-                        );
-                    }
-                }
+            if let Some(msg) = assert_unrelated_partitions_unchanged(
+                pre_disk,
+                post_disk,
+                Some(*partition_number),
+                &format!("DeletePartition({partition_number})"),
+            ) {
+                return (false, msg);
             }
             (
                 true,
                 format!(
-                    "Verified Partition {partition_number} deleted and all remaining {} partition(s) intact.",
+                    "Verified Partition {partition_number} deleted and all remaining {} partition(s) unchanged.",
                     post_disk.partitions.len()
                 ),
             )
@@ -742,6 +815,14 @@ pub fn verify_partition_operation_against_pre(
             partition_number,
             drive_letter,
         } => {
+            if let Some(msg) = assert_unrelated_partitions_unchanged(
+                pre_disk,
+                post_disk,
+                Some(*partition_number),
+                &format!("RemoveDriveLetter({partition_number})"),
+            ) {
+                return (false, msg);
+            }
             let ch = drive_letter.to_ascii_uppercase();
             match post_disk
                 .partitions
@@ -776,6 +857,14 @@ pub fn verify_partition_operation_against_pre(
             shrink_mb,
             extend,
         } => {
+            if let Some(msg) = assert_unrelated_partitions_unchanged(
+                pre_disk,
+                post_disk,
+                Some(*partition_number),
+                &format!("ResizePartition({partition_number})"),
+            ) {
+                return (false, msg);
+            }
             let Some(pre_p) = pre_disk
                 .partitions
                 .iter()
@@ -796,6 +885,15 @@ pub fn verify_partition_operation_against_pre(
                     format!("Post-op mismatch: Partition {partition_number} missing after resize."),
                 );
             };
+            if post_p.offset_bytes != pre_p.offset_bytes {
+                return (
+                    false,
+                    format!(
+                        "Post-op mismatch: Partition {partition_number} offset shifted during resize ({} -> {}).",
+                        pre_p.offset_bytes, post_p.offset_bytes
+                    ),
+                );
+            }
             if let Some(mb) = shrink_mb {
                 let shrink_bytes = mb.saturating_mul(MIB);
                 let expected = pre_p.size_bytes.saturating_sub(shrink_bytes);
@@ -830,6 +928,32 @@ pub fn verify_partition_operation_against_pre(
                     "Resize action specified neither shrink_mb nor extend.".to_string(),
                 )
             }
+        }
+        PartitionAction::FormatPartition {
+            partition_number, ..
+        } => {
+            if let Some(msg) = assert_unrelated_partitions_unchanged(
+                pre_disk,
+                post_disk,
+                Some(*partition_number),
+                &format!("FormatPartition({partition_number})"),
+            ) {
+                return (false, msg);
+            }
+            verify_partition_operation_result(post_disk, action, pre_disk.partitions.len())
+        }
+        PartitionAction::AssignDriveLetter {
+            partition_number, ..
+        } => {
+            if let Some(msg) = assert_unrelated_partitions_unchanged(
+                pre_disk,
+                post_disk,
+                Some(*partition_number),
+                &format!("AssignDriveLetter({partition_number})"),
+            ) {
+                return (false, msg);
+            }
+            verify_partition_operation_result(post_disk, action, pre_disk.partitions.len())
         }
         _ => verify_partition_operation_result(post_disk, action, pre_disk.partitions.len()),
     }
@@ -1686,5 +1810,69 @@ mod tests {
             },
         );
         assert!(!ok_del_coll);
+
+        // DeletePartition MUST reject if an unrelated partition changed filesystem or size!
+        let mut mutated_neighbor = pre2.clone();
+        mutated_neighbor.partitions.remove(1);
+        mutated_neighbor.partitions[0].filesystem =
+            if pre2.partitions[0].filesystem == portableos_models::FilesystemType::ExFat {
+                portableos_models::FilesystemType::Ntfs
+            } else {
+                portableos_models::FilesystemType::ExFat
+            };
+        let (ok_del_mut, _) = verify_partition_operation_against_pre(
+            &pre2,
+            &mutated_neighbor,
+            &PartitionAction::DeletePartition {
+                partition_number: 2,
+            },
+        );
+        assert!(!ok_del_mut);
+
+        // CreatePartition MUST reject overlapping offset range and unaligned offset!
+        let mut post_overlap = pre.clone();
+        post_overlap
+            .partitions
+            .push(portableos_models::PartitionInfo {
+                id: "p2".to_string(),
+                index: Some(2),
+                label: "OVLP".to_string(),
+                filesystem: portableos_models::FilesystemType::Ntfs,
+                role: portableos_models::PartitionRole::Data,
+                offset_bytes: pre.partitions[0].offset_bytes + 100 * MIB,
+                size_bytes: 1024 * MIB,
+                used_bytes: 0,
+                drive_letter: Some("G:".to_string()),
+                partition_guid: None,
+                is_boot: false,
+                is_system: false,
+            });
+        let (ok_overlap, _) = verify_partition_operation_against_pre(
+            &pre,
+            &post_overlap,
+            &PartitionAction::CreatePartition {
+                kind: PartitionCreateKind::Primary,
+                size_mb: Some(1024),
+                filesystem: Some(PartitionFs::Ntfs),
+                label: None,
+                drive_letter: Some('G'),
+            },
+        );
+        assert!(!ok_overlap);
+
+        // ResizePartition MUST reject shifted offset!
+        let mut shifted_resize = pre.clone();
+        shifted_resize.partitions[0].offset_bytes += MIB;
+        shifted_resize.partitions[0].size_bytes -= 2048 * MIB;
+        let (ok_shift, _) = verify_partition_operation_against_pre(
+            &pre,
+            &shifted_resize,
+            &PartitionAction::ResizePartition {
+                partition_number: 1,
+                shrink_mb: Some(2048),
+                extend: false,
+            },
+        );
+        assert!(!ok_shift);
     }
 }

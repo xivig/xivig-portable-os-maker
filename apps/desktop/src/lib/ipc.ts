@@ -10,6 +10,7 @@ import type {
   CloneMigrationPlan,
   CloneMode,
   FastCloneReport,
+  IncompleteRestoreTx,
   MultiCloneExecutionReport,
   MultiCloneMigrationPlan,
   MultibootAddReport,
@@ -1169,6 +1170,21 @@ export async function previewBackupRestoreConflicts(
   return invoke<RestoreConflictReport>("preview_backup_restore_conflicts", {
     zipPath,
     dstDriveRoot,
+  });
+}
+
+export async function scanIncompleteRestoreTxs(): Promise<IncompleteRestoreTx[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<IncompleteRestoreTx[]>("scan_incomplete_restore_txs");
+}
+
+export async function recoverRestoreTx(
+  dstDriveRoot: string,
+  txDirName: string
+): Promise<string> {
+  return invoke<string>("recover_restore_tx", {
+    dstDriveRoot,
+    txDirName,
   });
 }
 

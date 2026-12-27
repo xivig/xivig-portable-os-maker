@@ -23,15 +23,19 @@ pub enum OperationCheckpointKind {
     RestoreStaging,
     RestoreCommitStarted,
     RestoreCommitted,
+    RestoreRecovered,
     VentoyStaged,
     VentoyBootloaderWriting,
     VentoyVerified,
     PartitioningStarted,
     PartitionLayoutChanged,
+    PartitionVerified,
     MigrationPartitioningStarted,
     MigrationPartitioningCompleted,
     MigrationFileCopyCompleted,
+    MigrationVerified,
     BootVerificationFailed,
+    OperationFailed,
 }
 
 impl OperationCheckpointKind {
@@ -44,9 +48,13 @@ impl OperationCheckpointKind {
                 | Self::BackupArchiveWritten
                 | Self::BackupVerified
                 | Self::RestoreStaging
+                | Self::RestoreRecovered
                 | Self::VentoyStaged
+                | Self::VentoyVerified
                 | Self::PartitioningStarted
+                | Self::PartitionVerified
                 | Self::MigrationPartitioningStarted
+                | Self::MigrationVerified
         )
     }
 }

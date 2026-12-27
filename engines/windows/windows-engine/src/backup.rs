@@ -1033,11 +1033,26 @@ const VALID_WAL_STATES: &[&str] = &[
     "tx-complete",
 ];
 
-/// Validates strict monotonic sequence numbers, allowlisted state names, and final `tx-complete`
-/// ordering before ANY recovery action touches disk.
+/// Summary of an incomplete `.xivig-restore-tx-*` transaction discovered during startup scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreTxSummary {
+    pub tx_dir_name: String,
+    pub target_root: String,
+    pub record_count: usize,
+    pub affected_files: usize,
+    pub tx_completed: bool,
+    pub journal_valid: bool,
+    pub status_summary: String,
+}
+
+/// Validates strict monotonic sequence numbers, allowlisted state names, consistent
+/// `had_existing` flags, non-empty paths on file records, and final `tx-complete` ordering
+/// before ANY recovery action touches disk.
 fn validate_wal_records(records: &[RestoreJournalRecord]) -> Result<bool, PortableOsError> {
     let mut prev_seq = 0u64;
     let mut seen_complete_at: Option<usize> = None;
+    let mut had_existing_by_path: BTreeMap<&str, bool> = BTreeMap::new();
     for (idx, rec) in records.iter().enumerate() {
         if !VALID_WAL_STATES.contains(&rec.state.as_str()) {
             return Err(PortableOsError::SafetyViolation(format!(
@@ -1055,16 +1070,128 @@ fn validate_wal_records(records: &[RestoreJournalRecord]) -> Result<bool, Portab
         }
         prev_seq = rec.seq;
         if rec.state == "tx-complete" {
+            if !rec.rel_path.is_empty() {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: tx-complete record must have empty rel_path at line {}",
+                    idx + 1
+                )));
+            }
             seen_complete_at = Some(idx);
-        } else if seen_complete_at.is_some() {
-            return Err(PortableOsError::SafetyViolation(format!(
-                "RecoveryRequired: unexpected WAL record `{}` after tx-complete at line {}",
-                rec.state,
-                idx + 1
-            )));
+        } else {
+            if seen_complete_at.is_some() {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: unexpected WAL record `{}` after tx-complete at line {}",
+                    rec.state,
+                    idx + 1
+                )));
+            }
+            if rec.rel_path.is_empty() || safe_rel_path(&rec.rel_path).is_none() {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: invalid or empty rel_path `{}` for WAL state `{}` at line {}",
+                    rec.rel_path,
+                    rec.state,
+                    idx + 1
+                )));
+            }
+            if let Some(&prev_had) = had_existing_by_path.get(rec.rel_path.as_str()) {
+                if prev_had != rec.had_existing {
+                    return Err(PortableOsError::SafetyViolation(format!(
+                        "RecoveryRequired: contradictory had_existing flag for `{}` at line {}",
+                        rec.rel_path,
+                        idx + 1
+                    )));
+                }
+            } else {
+                had_existing_by_path.insert(rec.rel_path.as_str(), rec.had_existing);
+            }
+            if !rec.had_existing && matches!(rec.state.as_str(), "preserved" | "original-restored")
+            {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: impossible WAL state `{}` for new file `{}` at line {}",
+                    rec.state,
+                    rec.rel_path,
+                    idx + 1
+                )));
+            }
         }
     }
     Ok(seen_complete_at.is_some())
+}
+
+/// Safely inspects a `.xivig-restore-tx-*` directory without modifying disk.
+pub fn inspect_restore_transaction(dst_root: &Path, tx_dir: &Path) -> RestoreTxSummary {
+    let tx_dir_name = tx_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let target_root = dst_root.to_string_lossy().to_string();
+    let journal_path = tx_dir.join("journal.jsonl");
+    let content = match fs::read_to_string(&journal_path) {
+        Ok(c) => c,
+        Err(e) => {
+            return RestoreTxSummary {
+                tx_dir_name,
+                target_root,
+                record_count: 0,
+                affected_files: 0,
+                tx_completed: false,
+                journal_valid: false,
+                status_summary: format!("Unreadable journal.jsonl: {e}"),
+            };
+        }
+    };
+    let mut records = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<RestoreJournalRecord>(trimmed) {
+            Ok(rec) => records.push(rec),
+            Err(e) => {
+                return RestoreTxSummary {
+                    tx_dir_name,
+                    target_root,
+                    record_count: records.len(),
+                    affected_files: 0,
+                    tx_completed: false,
+                    journal_valid: false,
+                    status_summary: format!("Corrupt WAL line {}: {e}", idx + 1),
+                };
+            }
+        }
+    }
+    let affected_files = records
+        .iter()
+        .filter(|r| !r.rel_path.is_empty())
+        .map(|r| r.rel_path.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    match validate_wal_records(&records) {
+        Ok(tx_completed) => RestoreTxSummary {
+            tx_dir_name,
+            target_root,
+            record_count: records.len(),
+            affected_files,
+            tx_completed,
+            journal_valid: true,
+            status_summary: if tx_completed {
+                format!("Committed ({affected_files} file(s)); cleanup pending.")
+            } else {
+                format!("Incomplete ({affected_files} file(s), {} WAL record(s)); originals ready to reconcile.", records.len())
+            },
+        },
+        Err(e) => RestoreTxSummary {
+            tx_dir_name,
+            target_root,
+            record_count: records.len(),
+            affected_files,
+            tx_completed: false,
+            journal_valid: false,
+            status_summary: e.to_string(),
+        },
+    }
 }
 
 /// Replays an incomplete `.xivig-restore-tx-*` write-ahead journal (`journal.jsonl`) in reverse
@@ -1217,6 +1344,22 @@ pub fn recover_restore_transaction(
                     ));
                     continue;
                 }
+                if !st.rollback_intent {
+                    next_seq += 1;
+                    if let Err(e) = append_wal_record(
+                        &journal_path,
+                        &RestoreJournalRecord {
+                            seq: next_seq,
+                            rel_path: rel.clone(),
+                            had_existing: true,
+                            state: "rollback-intent".to_string(),
+                            detail: None,
+                        },
+                    ) {
+                        errors.push(format!("{rel} (wal rollback-intent): {e}"));
+                        continue;
+                    }
+                }
                 if let Err(e) = fs::remove_file(&dst) {
                     errors.push(format!("{rel} (remove replacement): {e}"));
                     continue;
@@ -1237,6 +1380,20 @@ pub fn recover_restore_transaction(
                 }
                 if let Err(e) = fs::rename(&bak, &dst) {
                     errors.push(format!("{rel} (restore original): {e}"));
+                    continue;
+                }
+                next_seq += 1;
+                if let Err(e) = append_wal_record(
+                    &journal_path,
+                    &RestoreJournalRecord {
+                        seq: next_seq,
+                        rel_path: rel.clone(),
+                        had_existing: true,
+                        state: "original-restored".to_string(),
+                        detail: None,
+                    },
+                ) {
+                    errors.push(format!("{rel} (wal original-restored): {e}"));
                     continue;
                 }
                 next_seq += 1;
@@ -1275,10 +1432,47 @@ pub fn recover_restore_transaction(
                     errors.push(format!("{rel} (wal rollback-complete): {e}"));
                     continue;
                 }
+            } else {
+                // preserved=true, !original_restored, !bak_exists, dst_exists: backup vanished unexpectedly!
+                errors.push(format!(
+                    "{rel} (contradictory state: original was preserved, backup missing, and original-restored not recorded)"
+                ));
+                continue;
             }
-        } else if dst_exists && (st.committed || st.rollback_intent) {
+        } else if dst_exists {
+            // Covers both committed new files AND crash right after rename(stage, dst) before `committed` flushed!
+            if !st.rollback_intent {
+                next_seq += 1;
+                if let Err(e) = append_wal_record(
+                    &journal_path,
+                    &RestoreJournalRecord {
+                        seq: next_seq,
+                        rel_path: rel.clone(),
+                        had_existing: false,
+                        state: "rollback-intent".to_string(),
+                        detail: None,
+                    },
+                ) {
+                    errors.push(format!("{rel} (wal rollback-intent): {e}"));
+                    continue;
+                }
+            }
             if let Err(e) = fs::remove_file(&dst) {
                 errors.push(format!("{rel} (remove partial new file): {e}"));
+                continue;
+            }
+            next_seq += 1;
+            if let Err(e) = append_wal_record(
+                &journal_path,
+                &RestoreJournalRecord {
+                    seq: next_seq,
+                    rel_path: rel.clone(),
+                    had_existing: false,
+                    state: "replacement-removed".to_string(),
+                    detail: None,
+                },
+            ) {
+                errors.push(format!("{rel} (wal replacement-removed): {e}"));
                 continue;
             }
             next_seq += 1;
@@ -2530,5 +2724,307 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dst);
         let _ = fs::remove_dir_all(&bad_dst);
+    }
+
+    #[test]
+    fn restore_wal_all_eight_crash_injection_boundaries_and_contradictory_journals() {
+        // [1/8] After intent flushed, before original is moved: dst intact, tx cleaned up.
+        let d1 = temp_dir("ci-1");
+        let t1 = d1.join(".xivig-restore-tx-1");
+        fs::create_dir_all(d1.join("XIVIG")).unwrap();
+        fs::create_dir_all(t1.join("backup")).unwrap();
+        fs::write(d1.join("XIVIG/keep.txt"), b"ORIG-1").unwrap();
+        fs::write(d1.join("XIVIG/unrelated.txt"), b"UNRELATED").unwrap();
+        append_wal_record(
+            &t1.join("journal.jsonl"),
+            &RestoreJournalRecord {
+                seq: 1,
+                rel_path: "XIVIG/keep.txt".to_string(),
+                had_existing: true,
+                state: "intent".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(recover_restore_transaction(&d1, &t1).unwrap(), 0);
+        assert_eq!(fs::read(d1.join("XIVIG/keep.txt")).unwrap(), b"ORIG-1");
+        assert_eq!(
+            fs::read(d1.join("XIVIG/unrelated.txt")).unwrap(),
+            b"UNRELATED"
+        );
+        assert!(!t1.exists());
+
+        // [2/8] After original moved to backup, before preserved record.
+        let d2 = temp_dir("ci-2");
+        let t2 = d2.join(".xivig-restore-tx-2");
+        fs::create_dir_all(t2.join("backup/XIVIG")).unwrap();
+        fs::write(t2.join("backup/XIVIG/keep.txt"), b"ORIG-2").unwrap();
+        append_wal_record(
+            &t2.join("journal.jsonl"),
+            &RestoreJournalRecord {
+                seq: 1,
+                rel_path: "XIVIG/keep.txt".to_string(),
+                had_existing: true,
+                state: "intent".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(recover_restore_transaction(&d2, &t2).unwrap(), 1);
+        assert_eq!(fs::read(d2.join("XIVIG/keep.txt")).unwrap(), b"ORIG-2");
+        assert!(!t2.exists());
+
+        // [3/8] After preserved record, before replacement move.
+        let d3 = temp_dir("ci-3");
+        let t3 = d3.join(".xivig-restore-tx-3");
+        fs::create_dir_all(t3.join("backup/XIVIG")).unwrap();
+        fs::write(t3.join("backup/XIVIG/keep.txt"), b"ORIG-3").unwrap();
+        for (seq, st) in [(1, "intent"), (2, "preserved")] {
+            append_wal_record(
+                &t3.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: "XIVIG/keep.txt".to_string(),
+                    had_existing: true,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(recover_restore_transaction(&d3, &t3).unwrap(), 1);
+        assert_eq!(fs::read(d3.join("XIVIG/keep.txt")).unwrap(), b"ORIG-3");
+        assert!(!t3.exists());
+
+        // [4/8] After replacement move, before committed record -> RecoveryRequired, backup & tx retained!
+        let d4 = temp_dir("ci-4");
+        let t4 = d4.join(".xivig-restore-tx-4");
+        fs::create_dir_all(d4.join("XIVIG")).unwrap();
+        fs::create_dir_all(t4.join("backup/XIVIG")).unwrap();
+        fs::write(t4.join("backup/XIVIG/keep.txt"), b"ORIG-4").unwrap();
+        fs::write(d4.join("XIVIG/keep.txt"), b"UNRECORDED-REPLACEMENT").unwrap();
+        for (seq, st) in [(1, "intent"), (2, "preserved")] {
+            append_wal_record(
+                &t4.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: "XIVIG/keep.txt".to_string(),
+                    had_existing: true,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        let err4 = recover_restore_transaction(&d4, &t4).unwrap_err();
+        assert!(err4.to_string().contains("RecoveryRequired"));
+        assert!(t4.exists());
+        assert_eq!(
+            fs::read(t4.join("backup/XIVIG/keep.txt")).unwrap(),
+            b"ORIG-4"
+        );
+        // Also ensure inspect_restore_transaction flags it without deleting anything.
+        let sum4 = inspect_restore_transaction(&d4, &t4);
+        assert!(sum4.journal_valid);
+        assert!(!sum4.tx_completed);
+        assert_eq!(sum4.affected_files, 1);
+
+        // [5/8] After committed record, before next file (plus new unrecorded partial file!).
+        let d5 = temp_dir("ci-5");
+        let t5 = d5.join(".xivig-restore-tx-5");
+        fs::create_dir_all(d5.join("XIVIG")).unwrap();
+        fs::create_dir_all(t5.join("backup/XIVIG")).unwrap();
+        fs::write(t5.join("backup/XIVIG/first.txt"), b"ORIG-5").unwrap();
+        fs::write(d5.join("XIVIG/first.txt"), b"NEW-5").unwrap();
+        fs::write(d5.join("XIVIG/second.txt"), b"PARTIAL-NEW").unwrap();
+        for (seq, rel, had, st) in [
+            (1, "XIVIG/first.txt", true, "intent"),
+            (2, "XIVIG/first.txt", true, "preserved"),
+            (3, "XIVIG/first.txt", true, "committed"),
+            (4, "XIVIG/second.txt", false, "intent"),
+        ] {
+            append_wal_record(
+                &t5.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: rel.to_string(),
+                    had_existing: had,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(recover_restore_transaction(&d5, &t5).unwrap(), 2);
+        assert_eq!(fs::read(d5.join("XIVIG/first.txt")).unwrap(), b"ORIG-5");
+        assert!(!d5.join("XIVIG/second.txt").exists());
+        assert!(!t5.exists());
+
+        // [6/8] During rollback after replacement-removed (bak exists, dst missing).
+        let d6 = temp_dir("ci-6");
+        let t6 = d6.join(".xivig-restore-tx-6");
+        fs::create_dir_all(t6.join("backup/XIVIG")).unwrap();
+        fs::write(t6.join("backup/XIVIG/keep.txt"), b"ORIG-6").unwrap();
+        for (seq, st) in [
+            (1, "intent"),
+            (2, "preserved"),
+            (3, "committed"),
+            (4, "rollback-intent"),
+            (5, "replacement-removed"),
+        ] {
+            append_wal_record(
+                &t6.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: "XIVIG/keep.txt".to_string(),
+                    had_existing: true,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(recover_restore_transaction(&d6, &t6).unwrap(), 1);
+        assert_eq!(fs::read(d6.join("XIVIG/keep.txt")).unwrap(), b"ORIG-6");
+        assert!(!t6.exists());
+
+        // [7/8] After original-restored, before rollback-complete (bak moved back, dst holds orig).
+        let d7 = temp_dir("ci-7");
+        let t7 = d7.join(".xivig-restore-tx-7");
+        fs::create_dir_all(d7.join("XIVIG")).unwrap();
+        fs::create_dir_all(t7.join("backup/XIVIG")).unwrap();
+        fs::write(d7.join("XIVIG/keep.txt"), b"ORIG-7").unwrap();
+        for (seq, st) in [
+            (1, "intent"),
+            (2, "preserved"),
+            (3, "committed"),
+            (4, "rollback-intent"),
+            (5, "replacement-removed"),
+            (6, "original-restored"),
+        ] {
+            append_wal_record(
+                &t7.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: "XIVIG/keep.txt".to_string(),
+                    had_existing: true,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(recover_restore_transaction(&d7, &t7).unwrap(), 0);
+        assert_eq!(fs::read(d7.join("XIVIG/keep.txt")).unwrap(), b"ORIG-7");
+        assert!(!t7.exists());
+
+        // [8/8] After tx-complete record, before tx dir cleanup: leaves committed files untouched!
+        let d8 = temp_dir("ci-8");
+        let t8 = d8.join(".xivig-restore-tx-8");
+        fs::create_dir_all(d8.join("XIVIG")).unwrap();
+        fs::create_dir_all(t8.join("backup")).unwrap();
+        fs::write(d8.join("XIVIG/keep.txt"), b"COMMITTED-8").unwrap();
+        for (seq, rel, had, st) in [
+            (1, "XIVIG/keep.txt", true, "intent"),
+            (2, "XIVIG/keep.txt", true, "preserved"),
+            (3, "XIVIG/keep.txt", true, "committed"),
+            (4, "", false, "tx-complete"),
+        ] {
+            append_wal_record(
+                &t8.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: rel.to_string(),
+                    had_existing: had,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(recover_restore_transaction(&d8, &t8).unwrap(), 0);
+        assert_eq!(fs::read(d8.join("XIVIG/keep.txt")).unwrap(), b"COMMITTED-8");
+        assert!(!t8.exists());
+
+        // Contradictory journal checks: had_existing flip & record after tx-complete & vanished backup.
+        let dc = temp_dir("ci-bad");
+        let tc = dc.join(".xivig-restore-tx-flip");
+        fs::create_dir_all(&tc).unwrap();
+        append_wal_record(
+            &tc.join("journal.jsonl"),
+            &RestoreJournalRecord {
+                seq: 1,
+                rel_path: "XIVIG/a.txt".to_string(),
+                had_existing: true,
+                state: "intent".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        append_wal_record(
+            &tc.join("journal.jsonl"),
+            &RestoreJournalRecord {
+                seq: 2,
+                rel_path: "XIVIG/a.txt".to_string(),
+                had_existing: false,
+                state: "committed".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        assert!(recover_restore_transaction(&dc, &tc).is_err());
+        assert!(tc.exists());
+
+        let ta = dc.join(".xivig-restore-tx-after");
+        fs::create_dir_all(&ta).unwrap();
+        append_wal_record(
+            &ta.join("journal.jsonl"),
+            &RestoreJournalRecord {
+                seq: 1,
+                rel_path: String::new(),
+                had_existing: false,
+                state: "tx-complete".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        append_wal_record(
+            &ta.join("journal.jsonl"),
+            &RestoreJournalRecord {
+                seq: 2,
+                rel_path: "XIVIG/a.txt".to_string(),
+                had_existing: false,
+                state: "intent".to_string(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        assert!(recover_restore_transaction(&dc, &ta).is_err());
+        assert!(ta.exists());
+
+        let tv = dc.join(".xivig-restore-tx-vanished-bak");
+        fs::create_dir_all(dc.join("XIVIG")).unwrap();
+        fs::create_dir_all(&tv).unwrap();
+        fs::write(dc.join("XIVIG/a.txt"), b"MAYBE-NEW").unwrap();
+        for (seq, st) in [(1, "intent"), (2, "preserved"), (3, "committed")] {
+            append_wal_record(
+                &tv.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: "XIVIG/a.txt".to_string(),
+                    had_existing: true,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert!(recover_restore_transaction(&dc, &tv).is_err());
+        assert!(tv.exists());
+        assert_eq!(fs::read(dc.join("XIVIG/a.txt")).unwrap(), b"MAYBE-NEW");
+
+        for p in [d1, d2, d3, d4, d5, d6, d7, d8, dc] {
+            let _ = fs::remove_dir_all(&p);
+        }
     }
 }

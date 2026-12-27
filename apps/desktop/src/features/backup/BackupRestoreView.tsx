@@ -20,7 +20,9 @@ import {
   pickRestoreImageOrZip,
   planPartitionAction,
   previewBackupRestoreConflicts,
+  recoverRestoreTx,
   restoreDriveBackup,
+  scanIncompleteRestoreTxs,
   scanMultibootDrive,
 } from "../../lib/ipc";
 import { playWarningSound } from "../../lib/sound";
@@ -29,6 +31,7 @@ import type {
   BackupArchiveSummary,
   BackupProgressEvent,
   DiskInfo,
+  IncompleteRestoreTx,
   PartitionFs,
 } from "../../types";
 
@@ -111,6 +114,58 @@ export function BackupRestoreView() {
   // Card 3: Copy drive to another drive
   const [fastClone, setFastClone] = useState(true);
   const [verifyClone, setVerifyClone] = useState(true);
+
+  // Startup incomplete restore transaction recovery
+  const [incompleteTxs, setIncompleteTxs] = useState<IncompleteRestoreTx[]>([]);
+  const [recoveringTx, setRecoveringTx] = useState<string | null>(null);
+
+  const refreshIncompleteTxs = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await scanIncompleteRestoreTxs();
+      setIncompleteTxs(list);
+    } catch {
+      // Non-fatal: drive scan errors surface in disk banner
+    }
+  };
+
+  useEffect(() => {
+    void refreshIncompleteTxs();
+  }, [disks.length]);
+
+  const handleRecoverTx = async (tx: IncompleteRestoreTx) => {
+    playWarningSound();
+    const res = await Swal.fire({
+      icon: tx.journalValid ? "warning" : "error",
+      title: tx.journalValid
+        ? "Recover Incomplete Restore?"
+        : "Invalid WAL Journal Detected",
+      text: tx.journalValid
+        ? `Reconcile ${tx.txDirName} on ${tx.targetRoot} (${tx.statusSummary})?`
+        : `${tx.statusSummary} Recovery will fail closed without deleting preserved backups.`,
+      showCancelButton: true,
+      confirmButtonText: tx.journalValid ? "Recover Original Files" : "Attempt Safe Check",
+      cancelButtonText: "Cancel",
+      reverseButtons: true,
+    });
+    if (!res.isConfirmed) return;
+    setRecoveringTx(`${tx.targetRoot}:${tx.txDirName}`);
+    try {
+      const msg = await recoverRestoreTx(tx.targetRoot, tx.txDirName);
+      pushLog(`[RECOVERED] ${msg}`);
+      await showDeploySuccessAlert("Restore Transaction Recovered", msg);
+      await refreshIncompleteTxs();
+      void refreshDisks();
+      void refreshAuditData();
+    } catch (err) {
+      const msg = formatIpcError(err);
+      pushLog(`[RECOVERY-REQUIRED] ${msg}`);
+      await showErrorAlert("Recovery Required", msg);
+      await refreshIncompleteTxs();
+    } finally {
+      setRecoveringTx(null);
+    }
+  };
 
   // Activity footer state
   const [busy, setBusy] = useState(false);
@@ -768,6 +823,72 @@ export function BackupRestoreView() {
           </div>
         </div>
       </div>
+
+      {/* Incomplete Restore WAL Recovery Alert (discovered automatically on mount) */}
+      {incompleteTxs.length > 0 && (
+        <div
+          className="xv-card p-3"
+          style={{
+            borderColor: "rgba(245, 158, 11, 0.55)",
+            background: "rgba(245, 158, 11, 0.08)",
+          }}
+        >
+          <div className="d-flex align-items-center justify-content-between gap-2 mb-2">
+            <div>
+              <div className="small fw-bold text-warning">
+                RECOVERY REQUIRED — {incompleteTxs.length} Incomplete Restore Transaction
+                {incompleteTxs.length === 1 ? "" : "s"} Found
+              </div>
+              <div className="small xv-text-secondary">
+                A previous restore was interrupted before cleanup. Reconcile the write-ahead
+                journal to restore preserved original files safely.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-outline-secondary text-nowrap"
+              onClick={() => void refreshIncompleteTxs()}
+              disabled={Boolean(recoveringTx)}
+            >
+              Rescan
+            </button>
+          </div>
+          <div className="d-flex flex-column gap-2">
+            {incompleteTxs.map((tx) => {
+              const key = `${tx.targetRoot}:${tx.txDirName}`;
+              const isRunning = recoveringTx === key;
+              return (
+                <div
+                  key={key}
+                  className="d-flex flex-wrap align-items-center justify-content-between gap-2 p-2 rounded border"
+                  style={{ borderColor: "rgba(245, 158, 11, 0.3)" }}
+                >
+                  <div className="min-w-0">
+                    <div className="small fw-semibold xv-text-primary">
+                      {tx.targetRoot}
+                      {tx.diskNumber !== null ? ` (Disk ${tx.diskNumber})` : ""} ·{" "}
+                      <code>{tx.txDirName}</code>
+                    </div>
+                    <div className="small xv-text-secondary">{tx.statusSummary}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-warning text-nowrap"
+                    onClick={() => void handleRecoverTx(tx)}
+                    disabled={Boolean(recoveringTx)}
+                  >
+                    {isRunning
+                      ? "Recovering…"
+                      : tx.txCompleted
+                        ? "Clean Up Transaction"
+                        : "Recover Original Files"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Synced Submenu Switcher (mirrors Sidebar collapsible submenu) */}
       <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
