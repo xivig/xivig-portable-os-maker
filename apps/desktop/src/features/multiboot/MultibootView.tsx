@@ -1477,33 +1477,109 @@ export function MultibootView() {
           </div>
         )}
 
-        {progress && (
-          <div className="mt-3 p-2 rounded border">
-            <div className="d-flex justify-content-between small mb-1">
-              <span className="fw-semibold xv-text-primary">
-                {progress.error
-                  ? "Failed"
-                  : progress.done
-                    ? "Completed"
-                    : `File ${progress.fileIndex}/${progress.totalFiles}`}
-              </span>
-              <span className="font-monospace">{progress.percent.toFixed(0)}%</span>
+        {progress && (() => {
+          const isErr = Boolean(progress.error);
+          const isDone = Boolean(progress.done && !isErr);
+          const clamped = Math.max(2, Math.min(100, progress.percent));
+          const bytesMatch = /\(([^)]+\/[^)]+)\)/.exec(progress.message);
+          const speedMatch = /([0-9]+(?:\.[0-9]+)?\s*MB\/s)/i.exec(progress.message);
+          const etaMatch = /ETA\s+([0-9]+m\s*[0-9]+s|[0-9]+s|[0-9]+:[0-9]+)/i.exec(progress.message);
+          const destMatch = /→\s*(.+)$/.exec(progress.message);
+          const hasChips = Boolean(bytesMatch || speedMatch || etaMatch);
+          return (
+            <div
+              className={`xv-transfer-card mt-3 ${
+                isErr ? "xv-transfer-card--error" : isDone ? "xv-transfer-card--done" : ""
+              }`}
+            >
+              <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                <div className="d-flex align-items-center gap-2 min-w-0">
+                  <span
+                    className={`xv-elite-dot ${
+                      isErr
+                        ? "xv-elite-dot--error"
+                        : isDone
+                          ? "xv-elite-dot--done"
+                          : "xv-elite-dot--running"
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span
+                    className={`xv-dt-pill flex-shrink-0 ${
+                      isErr
+                        ? "xv-dt-pill--danger"
+                        : isDone
+                          ? "xv-dt-pill--safe"
+                          : "xv-dt-pill--info"
+                    }`}
+                  >
+                    {isErr
+                      ? "Failed"
+                      : isDone
+                        ? "Completed"
+                        : `File ${progress.fileIndex}/${progress.totalFiles}`}
+                  </span>
+                  <span
+                    className="small fw-semibold xv-text-primary text-truncate"
+                    title={progress.fileName}
+                  >
+                    {progress.fileName}
+                  </span>
+                </div>
+                <span
+                  className={`xv-elite-pct flex-shrink-0 ${
+                    isErr ? "xv-elite-pct--error" : isDone ? "xv-elite-pct--done" : ""
+                  }`}
+                >
+                  {progress.percent.toFixed(0)}%
+                </span>
+              </div>
+
+              <div className="xv-elite-track">
+                <div
+                  className={`xv-elite-fill ${
+                    isErr
+                      ? "xv-elite-fill--error"
+                      : isDone
+                        ? "xv-elite-fill--done"
+                        : "xv-elite-fill--running"
+                  }`}
+                  style={{ width: `${clamped}%` }}
+                />
+              </div>
+
+              <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-2">
+                <div className="d-flex flex-wrap align-items-center gap-1">
+                  {bytesMatch?.[1] && (
+                    <span className="xv-tele-chip">{bytesMatch[1].trim()}</span>
+                  )}
+                  {speedMatch?.[1] && (
+                    <span className="xv-tele-chip xv-tele-chip--accent">
+                      {speedMatch[1].trim()}
+                    </span>
+                  )}
+                  {etaMatch?.[1] && (
+                    <span className="xv-tele-chip">ETA {etaMatch[1].trim()}</span>
+                  )}
+                  {!hasChips && (
+                    <span className="small xv-text-secondary font-monospace">
+                      {progress.message}
+                    </span>
+                  )}
+                </div>
+                {destMatch?.[1] && (
+                  <span
+                    className="small font-monospace xv-text-secondary text-truncate"
+                    style={{ maxWidth: 280, fontSize: "0.72rem" }}
+                    title={destMatch[1].trim()}
+                  >
+                    → {destMatch[1].trim()}
+                  </span>
+                )}
+              </div>
             </div>
-            <div className="progress" style={{ height: 6 }}>
-              <div
-                className={`progress-bar ${
-                  progress.error
-                    ? "bg-danger"
-                    : progress.done
-                      ? "bg-success"
-                      : "progress-bar-striped progress-bar-animated"
-                }`}
-                style={{ width: `${Math.max(2, Math.min(100, progress.percent))}%` }}
-              />
-            </div>
-            <div className="small xv-text-secondary mt-1 font-monospace">{progress.message}</div>
-          </div>
-        )}
+          );
+        })()}
 
         {lastReport && (
           <div className="mt-3 small">

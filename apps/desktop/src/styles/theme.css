@@ -1926,12 +1926,210 @@ pre,
 .xv-dt-footer {
   position: relative;
   z-index: 2;
-  margin-top: 0.25rem;
+  margin-top: 0.35rem;
   background: var(--xv-surface-card);
   border: 1px solid var(--xv-border-subtle);
-  border-radius: 12px;
-  padding: 0.65rem 0.9rem;
-  box-shadow: var(--xv-shadow-card);
+  border-radius: 14px;
+  padding: 0.72rem 0.95rem;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06), var(--xv-specular);
+  overflow: hidden;
+}
+
+.xv-dt-footer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: transparent;
+  transition: background 0.25s ease;
+}
+
+.xv-dt-footer--running {
+  border-color: var(--xv-accent-border);
+}
+
+.xv-dt-footer--running::before {
+  background: linear-gradient(90deg, var(--xv-accent) 0%, var(--xv-cyan) 50%, var(--xv-accent) 100%);
+}
+
+.xv-dt-footer--done {
+  border-color: var(--xv-success-border);
+}
+
+.xv-dt-footer--done::before {
+  background: linear-gradient(90deg, #059669 0%, #10b981 55%, #34d399 100%);
+}
+
+.xv-dt-footer--error {
+  border-color: rgba(239, 68, 68, 0.42);
+}
+
+.xv-dt-footer--error::before {
+  background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
+}
+
+/* ==================== Elite Transfer & Activity Progress ==================== */
+
+@keyframes xv-dot-pulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.35);
+    opacity: 0.65;
+  }
+}
+
+.xv-transfer-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+  padding: 0.85rem 1rem;
+  background: var(--xv-surface-card);
+  border: 1px solid var(--xv-accent-border);
+  box-shadow: 0 10px 28px rgba(79, 70, 229, 0.08), var(--xv-specular);
+}
+
+.xv-transfer-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2.5px;
+  background: linear-gradient(90deg, var(--xv-accent) 0%, var(--xv-cyan) 55%, var(--xv-accent) 100%);
+}
+
+.xv-transfer-card--done {
+  border-color: var(--xv-success-border);
+  box-shadow: 0 10px 26px rgba(16, 185, 129, 0.09), var(--xv-specular);
+}
+
+.xv-transfer-card--done::before {
+  background: linear-gradient(90deg, #059669 0%, #10b981 55%, #34d399 100%);
+}
+
+.xv-transfer-card--error {
+  border-color: rgba(239, 68, 68, 0.42);
+  box-shadow: 0 10px 26px rgba(239, 68, 68, 0.09), var(--xv-specular);
+}
+
+.xv-transfer-card--error::before {
+  background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
+}
+
+.xv-elite-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--xv-text-muted);
+}
+
+.xv-elite-dot--running {
+  background: var(--xv-accent);
+  box-shadow: 0 0 0 3px var(--xv-accent-soft);
+  animation: xv-dot-pulse 1.5s ease-in-out infinite;
+}
+
+.xv-elite-dot--done {
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
+}
+
+.xv-elite-dot--error {
+  background: #ef4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.16);
+}
+
+.xv-elite-pct {
+  font-family: var(--xv-font-mono);
+  font-weight: 800;
+  font-size: 0.92rem;
+  letter-spacing: -0.02em;
+  background: linear-gradient(90deg, var(--xv-accent) 0%, var(--xv-cyan) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.xv-elite-pct--done {
+  background: none;
+  color: #10b981;
+}
+
+.xv-elite-pct--error {
+  background: none;
+  color: #ef4444;
+}
+
+.xv-elite-track {
+  position: relative;
+  height: 8px;
+  width: 100%;
+  border-radius: var(--xv-radius-pill);
+  background: var(--xv-ring-track);
+  overflow: hidden;
+  border: 1px solid var(--xv-border-subtle);
+}
+
+.xv-elite-fill {
+  position: relative;
+  height: 100%;
+  border-radius: var(--xv-radius-pill);
+  background: linear-gradient(90deg, var(--xv-accent) 0%, #6366f1 45%, var(--xv-cyan) 100%);
+  box-shadow: 0 0 12px rgba(79, 70, 229, 0.34);
+  transition: width 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  overflow: hidden;
+}
+
+.xv-elite-fill--running::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.38) 50%,
+    transparent 100%
+  );
+  animation: xv-progress-shimmer 1.75s linear infinite;
+}
+
+.xv-elite-fill--done {
+  background: linear-gradient(90deg, #059669 0%, #10b981 55%, #34d399 100%);
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.32);
+}
+
+.xv-elite-fill--error {
+  background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.32);
+}
+
+.xv-tele-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-family: var(--xv-font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1;
+  padding: 0.26rem 0.56rem;
+  border-radius: var(--xv-radius-pill);
+  background: var(--xv-surface-subtle);
+  border: 1px solid var(--xv-border-subtle);
+  color: var(--xv-text-secondary);
+  white-space: nowrap;
+}
+
+.xv-tele-chip--accent {
+  background: var(--xv-accent-soft);
+  border-color: var(--xv-accent-border);
+  color: var(--xv-accent-bright);
 }
 
 /* ==================== Multiboot Distribution Browser ==================== */

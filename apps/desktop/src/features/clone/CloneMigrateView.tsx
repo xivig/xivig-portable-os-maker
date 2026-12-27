@@ -855,25 +855,61 @@ export function CloneMigrateView() {
         </div>
       )}
 
-      {rawProgress && (
-        <div className="xv-panel p-2 px-3 d-flex flex-column gap-1">
-          <div className="d-flex justify-content-between align-items-center gap-2">
-            <span className="fw-semibold small">{rawProgress.stageLabel}</span>
-            <span className={`xv-badge ${rawProgress.error ? "xv-badge--danger" : rawProgress.done ? "xv-badge--safe" : "xv-badge--info"}`}>
-              {rawProgress.error ? "Failed" : rawProgress.done ? "Done" : `${Math.round(rawProgress.percent)}%`}
-            </span>
+      {rawProgress && (() => {
+        const isErr = Boolean(rawProgress.error);
+        const isDone = Boolean(rawProgress.done && !isErr);
+        const pct = Math.min(100, Math.max(2, rawProgress.percent));
+        return (
+          <div
+            className={`xv-transfer-card d-flex flex-column gap-2 ${
+              isErr ? "xv-transfer-card--error" : isDone ? "xv-transfer-card--done" : ""
+            }`}
+          >
+            <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+              <div className="d-flex align-items-center gap-2 min-w-0">
+                <span
+                  className={`xv-elite-dot ${
+                    isErr ? "xv-elite-dot--error" : isDone ? "xv-elite-dot--done" : "xv-elite-dot--running"
+                  }`}
+                  aria-hidden="true"
+                />
+                <span
+                  className={`xv-dt-pill flex-shrink-0 ${
+                    isErr ? "xv-dt-pill--danger" : isDone ? "xv-dt-pill--safe" : "xv-dt-pill--info"
+                  }`}
+                >
+                  {isErr ? "Failed" : isDone ? "Done" : "Running"}
+                </span>
+                <span className="fw-semibold small xv-text-primary text-truncate">
+                  {rawProgress.stageLabel}
+                </span>
+              </div>
+              <div className="d-flex align-items-center gap-1 flex-shrink-0">
+                <span className="xv-tele-chip">{rawProgress.activeProgram}</span>
+                <span className="xv-tele-chip">{rawProgress.elapsedSeconds}s</span>
+                <span
+                  className={`xv-elite-pct ms-1 ${
+                    isErr ? "xv-elite-pct--error" : isDone ? "xv-elite-pct--done" : ""
+                  }`}
+                >
+                  {Math.round(rawProgress.percent)}%
+                </span>
+              </div>
+            </div>
+            <div className="xv-elite-track">
+              <div
+                className={`xv-elite-fill ${
+                  isErr ? "xv-elite-fill--error" : isDone ? "xv-elite-fill--done" : "xv-elite-fill--running"
+                }`}
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+            <div className="small xv-text-secondary font-monospace" style={{ overflowWrap: "anywhere" }}>
+              {rawProgress.message}
+            </div>
           </div>
-          <div className="progress" style={{ height: 6 }}>
-            <div
-              className={`progress-bar ${rawProgress.error ? "bg-danger" : rawProgress.done ? "bg-success" : ""}`}
-              style={{ width: `${Math.min(100, Math.max(2, rawProgress.percent))}%` }}
-            />
-          </div>
-          <div className="small xv-text-secondary font-monospace" style={{ overflowWrap: "anywhere" }}>
-            [{rawProgress.activeProgram}] {rawProgress.message} ({rawProgress.elapsedSeconds}s)
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {rawReport && (
         <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
@@ -1138,43 +1174,79 @@ export function CloneMigrateView() {
       {Object.keys(perTargetProgress).length > 0 && (
         <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
           <div className="xv-section-label mb-0">Live Per-Target Progress</div>
-          <div className="row g-2">
-            {Object.values(perTargetProgress).map((p) => (
-              <div key={p.planId} className="col-md-6">
-                <div className="xv-card p-2 d-flex flex-column gap-1">
-                  <div className="d-flex justify-content-between align-items-center gap-2">
-                    <span className="fw-semibold small">
-                      Disk {p.diskNumber} · {p.stageLabel}
-                    </span>
-                    <span
-                      className={`xv-badge ${
-                        p.error
-                          ? "xv-badge--danger"
-                          : p.done
-                            ? "xv-badge--safe"
-                            : "xv-badge--info"
-                      }`}
-                    >
-                      {p.error ? "Failed" : p.done ? "Done" : `${Math.round(p.percent)}%`}
-                    </span>
-                  </div>
-                  <div className="progress" style={{ height: 6 }}>
-                    <div
-                      className={`progress-bar ${
-                        p.error ? "bg-danger" : p.done ? "bg-success" : ""
-                      }`}
-                      style={{ width: `${Math.min(100, Math.max(2, p.percent))}%` }}
-                    />
-                  </div>
+          <div className="row g-2 row-cols-1 row-cols-md-2">
+            {Object.values(perTargetProgress).map((p) => {
+              const isErr = Boolean(p.error);
+              const isDone = Boolean(p.done && !isErr);
+              const pct = Math.min(100, Math.max(2, p.percent));
+              return (
+                <div key={p.planId} className="col" style={{ minWidth: 0 }}>
                   <div
-                    className="small xv-text-secondary font-monospace"
-                    style={{ overflowWrap: "anywhere" }}
+                    className={`xv-transfer-card h-100 d-flex flex-column gap-2 ${
+                      isErr ? "xv-transfer-card--error" : isDone ? "xv-transfer-card--done" : ""
+                    }`}
                   >
-                    [{p.activeProgram}] {p.message}
+                    <div className="d-flex flex-nowrap justify-content-between align-items-center gap-2">
+                      <div className="d-flex align-items-center gap-2 min-w-0">
+                        <span
+                          className={`xv-elite-dot ${
+                            isErr
+                              ? "xv-elite-dot--error"
+                              : isDone
+                                ? "xv-elite-dot--done"
+                                : "xv-elite-dot--running"
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span
+                          className={`xv-dt-pill flex-shrink-0 ${
+                            isErr
+                              ? "xv-dt-pill--danger"
+                              : isDone
+                                ? "xv-dt-pill--safe"
+                                : "xv-dt-pill--info"
+                          }`}
+                        >
+                          Disk {p.diskNumber}
+                        </span>
+                        <span className="fw-semibold small xv-text-primary text-truncate">
+                          {p.stageLabel}
+                        </span>
+                      </div>
+                      <span
+                        className={`xv-elite-pct flex-shrink-0 ${
+                          isErr ? "xv-elite-pct--error" : isDone ? "xv-elite-pct--done" : ""
+                        }`}
+                      >
+                        {isErr ? "ERR" : isDone ? "100%" : `${Math.round(p.percent)}%`}
+                      </span>
+                    </div>
+                    <div className="xv-elite-track">
+                      <div
+                        className={`xv-elite-fill ${
+                          isErr
+                            ? "xv-elite-fill--error"
+                            : isDone
+                              ? "xv-elite-fill--done"
+                              : "xv-elite-fill--running"
+                        }`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    <div className="d-flex flex-wrap align-items-center gap-1">
+                      <span className="xv-tele-chip xv-tele-chip--accent">{p.activeProgram}</span>
+                      <span
+                        className="small xv-text-secondary font-monospace text-truncate"
+                        style={{ overflowWrap: "anywhere", fontSize: "0.72rem" }}
+                        title={p.message}
+                      >
+                        {p.message}
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

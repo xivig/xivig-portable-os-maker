@@ -124,50 +124,100 @@ export function ActivityProgressBar({
           ? "xv-dt-pill--danger"
           : "xv-dt-pill--idle";
 
+  const footerToneClass =
+    state === "RUNNING"
+      ? "xv-dt-footer--running"
+      : state === "DONE"
+        ? "xv-dt-footer--done"
+        : state === "ERROR"
+          ? "xv-dt-footer--error"
+          : "";
+  const dotClass =
+    state === "RUNNING"
+      ? "xv-elite-dot--running"
+      : state === "DONE"
+        ? "xv-elite-dot--done"
+        : state === "ERROR"
+          ? "xv-elite-dot--error"
+          : "";
+  const fillClass =
+    state === "ERROR"
+      ? "xv-elite-fill--error"
+      : state === "DONE"
+        ? "xv-elite-fill--done"
+        : "xv-elite-fill--running";
+  const pctClass =
+    state === "ERROR"
+      ? "xv-elite-pct--error"
+      : state === "DONE"
+        ? "xv-elite-pct--done"
+        : "";
+
   const clamped = Math.max(0, Math.min(100, percent));
 
   return (
-    <div className="xv-dt-footer">
-      <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+    <div className={`xv-dt-footer ${footerToneClass}`}>
+      <div className="d-flex flex-wrap flex-md-nowrap align-items-center justify-content-between gap-2">
         <button
           type="button"
           className="btn btn-link p-0 text-decoration-none d-flex align-items-center gap-2 min-w-0 flex-grow-1 text-start"
           onClick={() => logLines.length > 0 && setExpanded((v) => !v)}
           title={logLines.length > 0 ? "Toggle live operation log" : "Activity status"}
         >
+          <span className={`xv-elite-dot ${dotClass}`} aria-hidden="true" />
           <span className="fw-bold small xv-text-primary text-nowrap">
-            ∿ Activity &amp; Progress
+            Activity &amp; Progress
           </span>
-          <span className={`xv-dt-pill ${pillClass}`}>{state}</span>
-          <span className="small xv-text-secondary text-truncate">{text}</span>
-          {state === "RUNNING" && (
-            <span className="small font-monospace xv-text-secondary text-nowrap ms-auto me-1">
-              {typeof speedMbps === "number" && speedMbps > 0 ? `${speedMbps.toFixed(1)} MB/s · ` : ""}
-              {typeof etaSeconds === "number" && etaSeconds > 0 ? `ETA ${formatElapsed(etaSeconds)} · ` : ""}
-              {clamped.toFixed(0)}% · {formatElapsed(elapsed)}
-            </span>
-          )}
-          {state !== "RUNNING" && logLines.length > 0 && (
-            <span className="small xv-text-secondary text-nowrap ms-auto me-1">
-              {typeof speedMbps === "number" && speedMbps > 0 && state === "DONE"
-                ? `avg ${speedMbps.toFixed(1)} MB/s · `
-                : ""}
-              {expanded ? "▾ Hide log" : `▸ Log (${logLines.length})`}
-            </span>
-          )}
+          <span className={`xv-dt-pill flex-shrink-0 ${pillClass}`}>{state}</span>
+          <span className="small xv-text-secondary text-truncate d-none d-sm-inline">
+            {text}
+          </span>
         </button>
 
-        <div className="d-flex align-items-center gap-2">
+        <div className="d-flex align-items-center gap-1 flex-shrink-0">
+          {state === "RUNNING" && (
+            <>
+              {typeof speedMbps === "number" && speedMbps > 0 && (
+                <span className="xv-tele-chip xv-tele-chip--accent">
+                  {speedMbps.toFixed(1)} MB/s
+                </span>
+              )}
+              {typeof etaSeconds === "number" && etaSeconds > 0 && (
+                <span className="xv-tele-chip">ETA {formatElapsed(etaSeconds)}</span>
+              )}
+              <span className="xv-tele-chip">{formatElapsed(elapsed)}</span>
+              <span className={`xv-elite-pct ms-1 me-1 ${pctClass}`}>
+                {clamped.toFixed(0)}%
+              </span>
+            </>
+          )}
+          {state !== "RUNNING" && logLines.length > 0 && (
+            <>
+              {typeof speedMbps === "number" && speedMbps > 0 && state === "DONE" && (
+                <span className="xv-tele-chip">avg {speedMbps.toFixed(1)} MB/s</span>
+              )}
+              <button
+                type="button"
+                className="xv-tele-chip xv-tele-chip--accent border-0"
+                style={{ cursor: "pointer" }}
+                onClick={() => setExpanded((v) => !v)}
+              >
+                {expanded ? "▾ Hide log" : `▸ Log (${logLines.length})`}
+              </button>
+            </>
+          )}
           <button
             type="button"
-            className="xv-dt-btn-outline py-1 px-3"
+            className="xv-dt-btn-outline py-1 px-3 text-nowrap"
+            style={{ fontSize: "0.74rem" }}
             onClick={() => void handleCopy()}
           >
             {copied ? "Copied!" : "Copy log"}
           </button>
           <button
             type="button"
-            className="xv-dt-btn-outline py-1 px-3"
+            className="xv-dt-btn-outline py-1 px-3 text-nowrap"
+            style={{ fontSize: "0.74rem" }}
             onClick={handleDiagnosticsClick}
             title={
               state === "RUNNING"
@@ -175,21 +225,15 @@ export function ActivityProgressBar({
                 : "Open Recovery & Diagnostics"
             }
           >
-            Diagnostics...
+            Diagnostics…
           </button>
         </div>
       </div>
 
       {(state === "RUNNING" || clamped > 0) && (
-        <div className="progress mt-2" style={{ height: 6 }}>
+        <div className="xv-elite-track mt-2">
           <div
-            className={`progress-bar ${
-              state === "ERROR"
-                ? "bg-danger"
-                : state === "DONE"
-                  ? "bg-success"
-                  : "progress-bar-striped progress-bar-animated"
-            }`}
+            className={`xv-elite-fill ${fillClass}`}
             style={{ width: `${Math.max(2, clamped)}%` }}
           />
         </div>
@@ -198,7 +242,7 @@ export function ActivityProgressBar({
       {expanded && logLines.length > 0 && (
         <pre
           className="xv-note-raw mt-2 mb-0"
-          style={{ maxHeight: 140 }}
+          style={{ maxHeight: 150 }}
         >
           {logLines.join("\n")}
         </pre>
