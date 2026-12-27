@@ -291,9 +291,11 @@ fn load_trusted_checksums() -> Vec<String> {
 
 fn verify_digest(expected: &str, actual: &str) -> Result<(), PortableOsError> {
     if expected.is_empty() || !portableos_core::constant_time_eq(expected, actual) {
-        return Err(PortableOsError::DiskIdentityMismatch(
-            "Worker-reconstructed canonical plan digest does not match approved digest".to_string(),
-        ));
+        let e_pref = &expected[..expected.len().min(12)];
+        let a_pref = &actual[..actual.len().min(12)];
+        return Err(PortableOsError::DiskIdentityMismatch(format!(
+            "Worker-reconstructed canonical plan digest does not match approved digest (expected={e_pref}…, actual={a_pref}…)"
+        )));
     }
     Ok(())
 }

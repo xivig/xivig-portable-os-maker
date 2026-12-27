@@ -10,7 +10,7 @@
 use crate::DestructiveApprovalToken;
 use portableos_core::{csprng_hex, sha256_str};
 use portableos_errors::PortableOsError;
-use portableos_models::{DeploymentPlan, DiskFingerprint};
+use portableos_models::{DeploymentPlan, DiskFingerprint, FilesystemType};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -28,14 +28,22 @@ fn now_unix_secs() -> u64 {
 }
 
 /// Serializes a `DeploymentPlan` into canonical JSON for approval digest hashing,
-/// normalizing out ONLY volatile live free-space telemetry (`before_partitions[i].used_bytes`)
-/// that drifts on active NTFS volumes between approval, execution, and UAC elevation.
-/// All identity, partition geometry, GUID, label, filesystem, compatibility, step, and
-/// target layout fields remain 100% locked under SHA-256.
+/// normalizing out ONLY volatile / UAC-privilege-dependent live telemetry on `before_partitions`:
+/// - `used_bytes` (drifts on active NTFS volumes between approval and execution).
+/// - `filesystem` and `label` on **unlettered** partitions (e.g. EFI/Recovery), because
+///   unelevated `Get-Volume` cannot inspect unlettered system partitions while the elevated
+///   worker can (`Unknown` vs `FAT32`/`NTFS`).
+///
+/// All identity, partition geometry, GUID, role, drive letter, compatibility, step, and
+/// `after_partitions` layout fields remain 100% locked under SHA-256.
 pub fn canonical_deployment_plan_json(plan: &DeploymentPlan) -> Result<String, PortableOsError> {
     let mut normalized = plan.clone();
     for part in &mut normalized.before_partitions {
         part.used_bytes = 0;
+        if part.drive_letter.is_none() {
+            part.filesystem = FilesystemType::Unknown;
+            part.label.clear();
+        }
     }
     serde_json::to_string(&normalized)
         .map_err(|e| PortableOsError::ParseError(format!("canonical plan json: {e}")))
@@ -365,6 +373,20 @@ mod tests {
         assert_ne!(
             j1, j_diff_size,
             "partition size drift MUST invalidate approval"
+        );
+
+        // Unelevated vs elevated Get-Volume drift on unlettered EFI/Recovery must match.
+        let mut p_unelev = make_plan(0, 238_970_470_400);
+        p_unelev.before_partitions[0].drive_letter = None;
+        p_unelev.before_partitions[0].filesystem = FilesystemType::Unknown;
+        p_unelev.before_partitions[0].label = "EFI".to_string();
+        let mut p_elev = p_unelev.clone();
+        p_elev.before_partitions[0].filesystem = FilesystemType::Fat32;
+        p_elev.before_partitions[0].label = "SYSTEM".to_string();
+        assert_eq!(
+            canonical_deployment_plan_json(&p_unelev).unwrap(),
+            canonical_deployment_plan_json(&p_elev).unwrap(),
+            "unlettered EFI/Recovery Get-Volume privilege drift must not break worker approval"
         );
     }
 }
