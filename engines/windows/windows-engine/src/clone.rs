@@ -932,66 +932,129 @@ fn is_live_host_system_drive(source_os_drive: &str) -> bool {
     src.eq_ignore_ascii_case(host.trim().trim_end_matches('\\'))
 }
 
-/// Collects exact full paths of all per-user `%TEMP%` folders (`<src>\Users\<user>\AppData\Local\Temp`)
-/// plus any custom `TEMP`/`TMP` directories residing on `source_os_drive` (deduplicated
-/// case-insensitively). Using explicit full paths avoids `robocopy /XD` backslash-wildcard
-/// `exit 16` crashes and never skips unrelated app directories named `Temp`.
-fn collect_user_temp_dirs(source_os_drive: &str, env_temps: &[String]) -> Vec<String> {
+/// Returns `true` only if `path` exists as a regular directory and is NOT a symlink or
+/// NTFS reparse point (junction, mount point, symlink).
+fn is_real_non_reparse_dir(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strictly validates that `candidate` is an exact, canonical per-user Windows temporary
+/// directory of the form `<source_drive>:\Users\<single-user-segment>\AppData\Local\Temp`.
+///
+/// Rejects:
+/// - Arbitrary directories (e.g. `System32`, `drivers`, `Program Files`, `CustomTemp`)
+/// - Any `..` or `.` path traversal component
+/// - Alternate path namespaces (`\\?\`, `\\.\`, UNC `\\`), forward slashes, or extra colons
+/// - Control characters, wildcards, or paths on a different drive
+fn is_safe_user_temp_exclusion(source_os_drive: &str, candidate: &str) -> bool {
+    let drive = source_os_drive.trim().trim_end_matches('\\');
+    if drive.len() != 2 || !drive.as_bytes()[0].is_ascii_alphabetic() || drive.as_bytes()[1] != b':'
+    {
+        return false;
+    }
+    let norm = candidate.trim().trim_end_matches('\\');
+    if norm.is_empty()
+        || norm.starts_with(r"\\")
+        || norm.contains('/')
+        || norm.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let parts: Vec<&str> = norm.split('\\').collect();
+    if parts.len() != 6 {
+        return false;
+    }
+    if !parts[0].eq_ignore_ascii_case(drive) {
+        return false;
+    }
+    if !parts[1].eq_ignore_ascii_case("Users")
+        || !parts[3].eq_ignore_ascii_case("AppData")
+        || !parts[4].eq_ignore_ascii_case("Local")
+        || !parts[5].eq_ignore_ascii_case("Temp")
+    {
+        return false;
+    }
+    let user_seg = parts[2];
+    if user_seg.is_empty() || user_seg == "." || user_seg == ".." {
+        return false;
+    }
+    if user_seg
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | ':' | '<' | '>' | '"' | '|'))
+    {
+        return false;
+    }
+    // Reject extra colons anywhere outside the drive prefix.
+    if parts[1..].iter().any(|p| p.contains(':')) {
+        return false;
+    }
+    true
+}
+
+/// Collects strictly validated, deterministic, non-reparse per-user temp directories
+/// (`<src>\Users\<user>\AppData\Local\Temp`) residing on `source_os_drive`.
+///
+/// Unrestricted `TEMP`/`TMP` environment variables are intentionally **never** accepted
+/// as exclusions so an untrusted environment cannot skip system files, drivers, or user data.
+fn collect_user_temp_dirs(source_os_drive: &str) -> Vec<String> {
     let base = source_os_drive.trim().trim_end_matches('\\');
-    if base.is_empty() {
+    if base.len() != 2 || !base.as_bytes()[0].is_ascii_alphabetic() || base.as_bytes()[1] != b':' {
         return Vec::new();
     }
-    let prefix = format!(r"{base}\");
+    let users_dir = std::path::PathBuf::from(format!(r"{base}\Users"));
+    if !is_real_non_reparse_dir(&users_dir) {
+        return Vec::new();
+    }
     let mut out: Vec<String> = Vec::new();
-    let mut push_unique = |candidate: String| {
-        let norm = candidate.trim().trim_end_matches('\\').to_string();
-        if norm.len() <= prefix.len() {
-            return;
-        }
-        if !norm[..prefix.len()].eq_ignore_ascii_case(&prefix) {
-            return;
-        }
-        if !out.iter().any(|e| e.eq_ignore_ascii_case(&norm)) {
-            out.push(norm);
-        }
-    };
-
-    let users_dir = std::path::PathBuf::from(format!(r"{prefix}Users"));
     if let Ok(entries) = std::fs::read_dir(&users_dir) {
         for entry in entries.flatten() {
             let user_path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&user_path) else {
-                continue;
-            };
-            // Skip legacy compatibility junctions (`All Users`, `Default User`, etc.).
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if !is_real_non_reparse_dir(&user_path) {
                 continue;
             }
-            let temp_path = user_path.join("AppData").join("Local").join("Temp");
-            if temp_path.is_dir() {
-                push_unique(temp_path.to_string_lossy().to_string());
+            let appdata = user_path.join("AppData");
+            let local = appdata.join("Local");
+            let temp_path = local.join("Temp");
+            if !is_real_non_reparse_dir(&appdata)
+                || !is_real_non_reparse_dir(&local)
+                || !is_real_non_reparse_dir(&temp_path)
+            {
+                continue;
+            }
+            let text = temp_path.to_string_lossy().to_string();
+            if is_safe_user_temp_exclusion(base, &text)
+                && !out.iter().any(|e| e.eq_ignore_ascii_case(&text))
+            {
+                out.push(text);
             }
         }
     }
-
-    for env_val in env_temps {
-        push_unique(env_val.clone());
-    }
+    out.sort_by_key(|p| p.to_ascii_lowercase());
     out
 }
 
-/// Appends explicit per-user `%TEMP%` exclusions right inside the `robocopy /XD` section
-/// (at execution time, preserving deterministic canonical plan digests) and returns their
-/// drive-relative suffixes so empty `Temp` folders can be recreated on the target volume.
+/// Appends strictly validated per-user `AppData\Local\Temp` exclusions right inside the
+/// `robocopy /XD` section and returns their drive-relative suffixes so empty `Temp` folders
+/// can be recreated and logged on the target volume.
 fn append_user_temp_exclusions(cmd: &mut PlannedCommand, source_os_drive: &str) -> Vec<String> {
     if cmd.stage != "mirror-os-files" || !cmd.program.eq_ignore_ascii_case("robocopy.exe") {
         return Vec::new();
     }
-    let env_temps: Vec<String> = ["TEMP", "TMP"]
-        .into_iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .collect();
-    let dirs = collect_user_temp_dirs(source_os_drive, &env_temps);
+    let dirs = collect_user_temp_dirs(source_os_drive);
     if dirs.is_empty() {
         return Vec::new();
     }
@@ -1015,7 +1078,41 @@ fn append_user_temp_exclusions(cmd: &mut PlannedCommand, source_os_drive: &str) 
             cmd.args.insert(pos, d);
         }
     }
+    rels.reverse();
     rels
+}
+
+/// Recreates excluded temporary directories on the migrated target OS volume.
+/// Returns `Err` if the required `Windows\Temp` directory cannot be created, and returns
+/// any warning notes for per-user temp directories that failed recreation.
+fn recreate_excluded_temp_dirs(
+    os_letter: char,
+    skipped_temp_rels: &[String],
+) -> Result<Vec<String>, PortableOsError> {
+    let win_temp = format!(r"{os_letter}:\Windows\Temp");
+    std::fs::create_dir_all(&win_temp).map_err(|e| {
+        PortableOsError::SafetyViolation(format!(
+            "Failed to recreate required target directory `{win_temp}`: {e}"
+        ))
+    })?;
+    let mut notes = Vec::new();
+    for rel in skipped_temp_rels {
+        let dst = format!(r"{os_letter}:\{rel}");
+        if let Err(e) = std::fs::create_dir_all(&dst) {
+            tracing::warn!(path = %dst, error = %e, "Failed to recreate excluded per-user Temp dir");
+            notes.push(format!(
+                "Warning: failed to recreate excluded temp dir `{dst}` ({e})."
+            ));
+        }
+    }
+    if !skipped_temp_rels.is_empty() {
+        notes.push(format!(
+            "Excluded {} validated per-user AppData\\Local\\Temp folder(s) plus Windows\\Temp: {}",
+            skipped_temp_rels.len(),
+            skipped_temp_rels.join(", ")
+        ));
+    }
+    Ok(notes)
 }
 
 fn rewrite_robocopy_source(cmd: &mut PlannedCommand, vss_mount_path: &str) {
@@ -1224,28 +1321,48 @@ fn is_valid_vss_mount_path(path: &std::path::Path) -> bool {
 }
 
 /// Parses `robocopy.exe /L /B /BYTES /NJH /NJS /NP /NDL` output into `UPPER_NAME -> size_bytes`.
+///
+/// Matches locale-agnostically by ignoring `*`-prefixed extra lines and reading the byte count
+/// immediately preceding the full file path (`<localized label>\t<bytes>\t<path>`).
 fn parse_robocopy_list_hive_sizes(stdout: &str) -> std::collections::BTreeMap<String, u64> {
     let mut out = std::collections::BTreeMap::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
-        // Format: "New File\t<bytes>\t<full_path>" or "*EXTRA File..." (ignore extras).
-        let Some(rest) = trimmed.strip_prefix("New File") else {
+        if trimmed.is_empty() || trimmed.starts_with('*') {
+            continue;
+        }
+        // Standard `/L /B /BYTES /NJH /NJS /NP /NDL` row is tab-delimited:
+        //   "<localized status>\t<integer bytes>\t<full path>"
+        let tab_cols: Vec<&str> = trimmed
+            .split('\t')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect();
+        let parsed_pair = if tab_cols.len() >= 3 {
+            let size_tok = tab_cols[tab_cols.len() - 2];
+            let path_tok = tab_cols[tab_cols.len() - 1];
+            size_tok
+                .replace(',', "")
+                .parse::<u64>()
+                .ok()
+                .map(|sz| (sz, path_tok))
+        } else {
+            None
+        };
+        let Some((size, path_tok)) = parsed_pair else {
             continue;
         };
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() >= 2 {
-            if let Ok(size) = parts[0].replace(',', "").parse::<u64>() {
-                let name = parts[1..].join(" ");
-                let base = name
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or(&name)
-                    .trim()
-                    .to_ascii_uppercase();
-                if !base.is_empty() {
-                    out.insert(base, size);
-                }
-            }
+        if !path_tok.contains('\\') && !path_tok.contains('/') {
+            continue;
+        }
+        let base = path_tok
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(path_tok)
+            .trim()
+            .to_ascii_uppercase();
+        if !base.is_empty() {
+            out.insert(base, size);
         }
     }
     out
@@ -1255,7 +1372,7 @@ fn parse_robocopy_list_hive_sizes(stdout: &str) -> std::collections::BTreeMap<St
 fn probe_hives_via_robocopy_backup_list(
     config_dir: &std::path::Path,
     hives: &[&str],
-) -> std::collections::BTreeMap<String, u64> {
+) -> Result<std::collections::BTreeMap<String, u64>, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let dummy_dst = std::env::temp_dir().join(format!(
@@ -1280,27 +1397,34 @@ fn probe_hives_via_robocopy_backup_list(
     let exe = std::path::PathBuf::from(system_root)
         .join("System32")
         .join("robocopy.exe");
-    match std::process::Command::new(exe)
+    let out = std::process::Command::new(exe)
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-    {
-        Ok(out) => parse_robocopy_list_hive_sizes(&String::from_utf8_lossy(&out.stdout)),
-        Err(_) => std::collections::BTreeMap::new(),
+        .map_err(|e| format!("failed to launch robocopy backup probe: {e}"))?;
+    let code = out.status.code().unwrap_or(-1);
+    if !(0..=3).contains(&code) {
+        return Err(format!("robocopy backup probe exited with code {code}"));
     }
+    Ok(parse_robocopy_list_hive_sizes(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
 }
 
-fn verify_critical_windows_hives(os_letter: char) -> Result<(), PortableOsError> {
+fn verify_critical_windows_hives(os_letter: char) -> Result<String, PortableOsError> {
     let config_dir = std::path::PathBuf::from(format!(r"{os_letter}:\Windows\System32\config"));
     let required = ["SYSTEM", "SOFTWARE", "SAM", "SECURITY", "DEFAULT"];
     let mut problems: Vec<String> = Vec::new();
     let mut access_denied: Vec<&str> = Vec::new();
+    let mut methods: Vec<String> = Vec::new();
     for hive in required {
         let p = config_dir.join(hive);
         match std::fs::metadata(&p) {
-            Ok(m) if m.is_file() && m.len() > 0 => {}
+            Ok(m) if m.is_file() && m.len() > 0 => {
+                methods.push(format!("{hive}:metadata"));
+            }
             Ok(m) if m.len() == 0 => problems.push(format!("{hive} (empty 0 bytes)")),
             Ok(_) => problems.push(format!("{hive} (not a regular file)")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1314,14 +1438,22 @@ fn verify_critical_windows_hives(os_letter: char) -> Result<(), PortableOsError>
     }
     #[cfg(windows)]
     if !access_denied.is_empty() {
-        let backup_sizes = probe_hives_via_robocopy_backup_list(&config_dir, &access_denied);
-        for hive in access_denied {
-            match backup_sizes.get(&hive.to_ascii_uppercase()).copied() {
-                Some(0) => problems.push(format!("{hive} (empty 0 bytes)")),
-                Some(_) => {}
-                None => problems.push(format!(
-                    "{hive} (access denied; backup probe did not confirm presence)"
-                )),
+        match probe_hives_via_robocopy_backup_list(&config_dir, &access_denied) {
+            Ok(backup_sizes) => {
+                for hive in access_denied {
+                    match backup_sizes.get(&hive.to_ascii_uppercase()).copied() {
+                        Some(0) => problems.push(format!("{hive} (empty 0 bytes)")),
+                        Some(_) => methods.push(format!("{hive}:robocopy-backup-list")),
+                        None => problems.push(format!(
+                            "{hive} (access denied; backup probe did not confirm presence)"
+                        )),
+                    }
+                }
+            }
+            Err(err) => {
+                for hive in access_denied {
+                    problems.push(format!("{hive} (access denied; {err})"));
+                }
             }
         }
     }
@@ -1335,7 +1467,10 @@ fn verify_critical_windows_hives(os_letter: char) -> Result<(), PortableOsError>
             problems.join(", ")
         )));
     }
-    Ok(())
+    Ok(format!(
+        "Critical Registry hive presence verified on {os_letter}:\\ ({})",
+        methods.join(", ")
+    ))
 }
 
 /// Safely reconciles orphaned Xivig-owned VSS snapshots left behind by a previous crashed worker.
@@ -1747,11 +1882,9 @@ where
         commands_run.push(cmd_to_run.clone());
         outputs.push(out);
         if cmd_to_run.stage == "mirror-os-files" {
-            let _ = std::fs::create_dir_all(format!(r"{os_letter}:\Windows\Temp"));
-            for rel in &skipped_temp_rels {
-                let _ = std::fs::create_dir_all(format!(r"{os_letter}:\{rel}"));
-            }
-            verify_critical_windows_hives(os_letter)?;
+            let temp_notes = recreate_excluded_temp_dirs(os_letter, &skipped_temp_rels)?;
+            outputs.extend(temp_notes);
+            outputs.push(verify_critical_windows_hives(os_letter)?);
         }
     }
 
@@ -2064,11 +2197,10 @@ where
                         cmds_run.push(cmd_to_run.clone());
                         outs.push(out_text);
                         if cmd_to_run.stage == "mirror-os-files" {
-                            let _ = std::fs::create_dir_all(format!(r"{os_letter}:\Windows\Temp"));
-                            for rel in &skipped_temp_rels {
-                                let _ = std::fs::create_dir_all(format!(r"{os_letter}:\{rel}"));
-                            }
-                            verify_critical_windows_hives(os_letter)?;
+                            let temp_notes =
+                                recreate_excluded_temp_dirs(os_letter, &skipped_temp_rels)?;
+                            outs.extend(temp_notes);
+                            outs.push(verify_critical_windows_hives(os_letter)?);
                         }
                     }
                     Ok(())
@@ -2559,34 +2691,46 @@ mod tests {
         forged_dev.device_object = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy99".to_string();
         assert!(!verify_vss_record_authentic(&key_a, &forged_dev));
 
-        // Backup-mode robocopy /L /B hive listing parser.
+        // Backup-mode robocopy /L /B hive listing parser (English + localized labels).
         let sample = "\t    New File  \t\t12345678\tW:\\Windows\\System32\\config\\SYSTEM\r\n\
-                      \t    New File  \t\t87654321\tW:\\Windows\\System32\\config\\SOFTWARE\r\n\
-                      \t    New File  \t\t0\tW:\\Windows\\System32\\config\\DEFAULT\r\n";
+                      \t    Nouveau fichier\t\t87654321\tW:\\Windows\\System32\\config\\SOFTWARE\r\n\
+                      \t    Neue Datei\t\t0\tW:\\Windows\\System32\\config\\DEFAULT\r\n\
+                      \t  *EXTRA File\t\t999\tW:\\Windows\\System32\\config\\SAM\r\n";
         let sizes = parse_robocopy_list_hive_sizes(sample);
         assert_eq!(sizes.get("SYSTEM"), Some(&12_345_678));
         assert_eq!(sizes.get("SOFTWARE"), Some(&87_654_321));
         assert_eq!(sizes.get("DEFAULT"), Some(&0));
         assert_eq!(sizes.get("SAM"), None);
 
-        // `%TEMP%` exclusion collector deduplicates, ignores other drives, and stays clean.
-        let envs = vec![
-            r"C:\Users\Alice\AppData\Local\Temp\".to_string(),
-            r"c:\users\alice\appdata\local\temp".to_string(),
-            r"C:\CustomTemp".to_string(),
-            r"D:\OtherDriveTemp".to_string(),
-        ];
-        let collected = collect_user_temp_dirs("C:", &envs);
-        assert!(collected
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(r"C:\CustomTemp")));
-        assert!(!collected
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(r"D:\OtherDriveTemp")));
-        let alice_hits = collected
-            .iter()
-            .filter(|p| p.eq_ignore_ascii_case(r"C:\Users\Alice\AppData\Local\Temp"))
-            .count();
-        assert_eq!(alice_hits, 1);
+        // Strict per-user temp exclusion validator rejects system, driver, traversal, and arbitrary paths.
+        assert!(is_safe_user_temp_exclusion(
+            "C:",
+            r"C:\Users\Alice\AppData\Local\Temp"
+        ));
+        assert!(is_safe_user_temp_exclusion(
+            "c:",
+            r"C:\Users\defaultuser0\AppData\Local\Temp\"
+        ));
+        for forbidden in [
+            r"C:\Windows\System32",
+            r"C:\Windows\System32\drivers",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\Users\Alice",
+            r"C:\Users\Alice\..\Windows\System32",
+            r"C:\Users\Alice\AppData\Local\Temp\..\Roaming",
+            r"C:\Users\Alice\AppData\Local\Temp\SubDir",
+            r"\\?\C:\Users\Alice\AppData\Local\Temp",
+            r"\\.\C:\Users\Alice\AppData\Local\Temp",
+            r"\\server\share\Users\Alice\AppData\Local\Temp",
+            r"C:\CustomTemp",
+            r"D:\Users\Alice\AppData\Local\Temp",
+            r"C:/Users/Alice/AppData/Local/Temp",
+        ] {
+            assert!(
+                !is_safe_user_temp_exclusion("C:", forbidden),
+                "MUST reject unsafe exclusion path: {forbidden}"
+            );
+        }
     }
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { formatErrorDetails, type ErrorStatPill } from "../lib/errorFormatter";
 
 interface FormattedErrorCardProps {
@@ -20,7 +20,9 @@ function pillClass(tone: ErrorStatPill["tone"]): string {
 }
 
 export function FormattedErrorCard({ raw, compact = false }: FormattedErrorCardProps) {
+  const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
+  const panelId = useId();
   const parsed = formatErrorDetails(raw);
 
   const handleCopy = async () => {
@@ -78,23 +80,32 @@ export function FormattedErrorCard({ raw, compact = false }: FormattedErrorCardP
         </div>
       )}
 
-      <details className="xv-err-details">
-        <summary className="xv-err-details-summary">
-          <span>Technical details</span>
+      <div className="xv-err-details">
+        <div className="xv-err-details-bar">
+          <button
+            type="button"
+            className="xv-err-details-toggle"
+            aria-expanded={expanded}
+            aria-controls={panelId}
+            onClick={() => setExpanded((prev) => !prev)}
+          >
+            <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+            <span>Technical details</span>
+          </button>
           <button
             type="button"
             className="xv-err-copy-btn"
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              void handleCopy();
-            }}
+            onClick={() => void handleCopy()}
           >
             {copied ? "Copied" : "Copy"}
           </button>
-        </summary>
-        <pre className="xv-err-pre">{parsed.details}</pre>
-      </details>
+        </div>
+        {expanded && (
+          <pre id={panelId} className="xv-err-pre">
+            {parsed.details}
+          </pre>
+        )}
+      </div>
     </div>
   );
 }

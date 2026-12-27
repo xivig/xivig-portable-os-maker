@@ -111,13 +111,13 @@ export function formatErrorDetails(raw: string): FormattedError {
     if (has1920 && isWinApps) {
       pills.push({ label: "ERROR 1920", tone: "warn" });
       return {
-        title: "AppX Stub Files Skipped by Windows",
+        title: "WindowsApps Access Error (ERROR 1920)",
         summary:
           stats.filesCopied && stats.filesTotal && stats.filesFailed
-            ? `${stats.filesCopied} of ${stats.filesTotal} files copied, but ${stats.filesFailed} WindowsApps execution-alias stub(s) returned ERROR 1920.`
-            : "Windows returned ERROR 1920 on AppData\\Local\\Microsoft\\WindowsApps reparse stubs during copy.",
+            ? `${stats.filesCopied} of ${stats.filesTotal} files copied, and ${stats.filesFailed} item(s) inside WindowsApps returned ERROR 1920 (not classified as harmless without reparse-tag verification).`
+            : "Windows returned ERROR 1920 for one or more paths referencing WindowsApps (reparse-tag identity was not confirmed as benign).",
         recommendation:
-          "Install Xivig OS Studio v1.3.15+ — it safely recognizes these 0-byte AppExecLink stubs while keeping all real apps intact.",
+          "Inspect Technical Details below to check whether the failing paths are IO_REPARSE_TAG_APPEXEC_LINK stubs or real files/permissions requiring attention.",
         pills,
         details: trimmed,
       };

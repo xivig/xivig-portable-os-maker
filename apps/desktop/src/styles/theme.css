@@ -3206,6 +3206,32 @@ pre,
   padding-top: 0.45rem;
 }
 
+.xv-err-details-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.xv-err-details-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border: 0;
+  background: transparent;
+  padding: 0.08rem 0;
+  cursor: pointer;
+  font-size: 0.71rem;
+  font-weight: 600;
+  color: var(--xv-text-secondary);
+  transition: color 0.14s ease;
+}
+
+.xv-err-details-toggle:hover,
+.xv-err-details-toggle:focus-visible {
+  color: var(--xv-text-primary);
+}
+
 .xv-err-details-summary {
   display: flex;
   align-items: center;

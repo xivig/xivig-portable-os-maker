@@ -12,6 +12,28 @@
 
 use std::fs::File;
 
+/// Reparse tag for Windows AppX/MSIX execution alias stubs (`IO_REPARSE_TAG_APPEXEC_LINK`).
+pub const IO_REPARSE_TAG_APPEXEC_LINK: u32 = 0x8000_001B;
+
+/// Reparse-point attributes read directly from directory metadata (`FindFirstFileW`) without
+/// opening or following the target object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathReparseInfo {
+    pub is_dir: bool,
+    pub is_reparse_point: bool,
+    pub reparse_tag: Option<u32>,
+}
+
+impl PathReparseInfo {
+    /// Returns `true` only when the object is a non-directory reparse point carrying
+    /// `IO_REPARSE_TAG_APPEXEC_LINK` (`0x8000_001B`).
+    pub fn is_appexec_link_stub(&self) -> bool {
+        !self.is_dir
+            && self.is_reparse_point
+            && self.reparse_tag == Some(IO_REPARSE_TAG_APPEXEC_LINK)
+    }
+}
+
 /// Hardware identity and geometry read directly from an opened physical-disk handle.
 ///
 /// `physical_sector_size` is explicitly `Option<u64>`: when Windows cannot report an
@@ -68,10 +90,15 @@ pub fn read_c_string_at(buf: &[u8], offset: usize) -> Option<String> {
 
 #[cfg(windows)]
 mod win {
-    use super::{format_windows_guid, read_c_string_at, OpenedDiskIdentity};
+    use super::{format_windows_guid, read_c_string_at, OpenedDiskIdentity, PathReparseInfo};
     use std::ffi::c_void;
     use std::fs::File;
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
     const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
     const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
@@ -95,6 +122,66 @@ mod win {
             lp_bytes_returned: *mut u32,
             lp_overlapped: *mut c_void,
         ) -> i32;
+
+        fn FindFirstFileW(
+            lp_file_name: *const u16,
+            lp_find_file_data: *mut Win32FindDataW,
+        ) -> *mut c_void;
+        fn FindClose(h_find_file: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct Win32FindDataW {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        dw_reserved0: u32,
+        dw_reserved1: u32,
+        c_file_name: [u16; 260],
+        c_alternate_file_name: [u16; 14],
+    }
+
+    pub(super) fn probe_path_reparse_info(path: &str) -> Result<PathReparseInfo, String> {
+        let wide: Vec<u16> = std::ffi::OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut data = std::mem::MaybeUninit::<Win32FindDataW>::zeroed();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `data` is valid writable storage for
+        // `WIN32_FIND_DATAW`. Handle is immediately closed on success before returning.
+        let handle = unsafe { FindFirstFileW(wide.as_ptr(), data.as_mut_ptr()) };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "FindFirstFileW failed for `{path}`: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `FindFirstFileW` succeeded, so `data` is initialized and `handle` is valid.
+        let info = unsafe {
+            let d = data.assume_init();
+            let _ = FindClose(handle);
+            let is_dir = (d.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let is_reparse_point = (d.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            PathReparseInfo {
+                is_dir,
+                is_reparse_point,
+                reparse_tag: if is_reparse_point {
+                    Some(d.dw_reserved0)
+                } else {
+                    None
+                },
+            }
+        };
+        Ok(info)
     }
 
     #[repr(C)]
@@ -344,6 +431,17 @@ pub fn query_opened_disk_identity(file: &File) -> Result<OpenedDiskIdentity, Str
 #[cfg(not(windows))]
 pub fn query_opened_disk_identity(_file: &File) -> Result<OpenedDiskIdentity, String> {
     Err("Opened-handle DeviceIoControl identity queries are supported only on Windows.".to_string())
+}
+
+/// Probes directory-entry attributes and reparse tag for `path` without opening or following it.
+#[cfg(windows)]
+pub fn probe_path_reparse_info(path: &str) -> Result<PathReparseInfo, String> {
+    win::probe_path_reparse_info(path)
+}
+
+#[cfg(not(windows))]
+pub fn probe_path_reparse_info(_path: &str) -> Result<PathReparseInfo, String> {
+    Err("Reparse-tag probing is supported only on Windows.".to_string())
 }
 
 #[cfg(test)]

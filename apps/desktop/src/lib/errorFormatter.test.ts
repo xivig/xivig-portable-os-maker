@@ -9,13 +9,13 @@ describe("formatErrorDetails", () => {
       "Copying File C:\\Users\\ABCD\\AppData\\Local\\Microsoft\\WindowsApps\\ShellMcpServers.Packaging.exe " +
       "Files : 157116 157074 4 0 38 0 Bytes : 30.879 g 25.942 g 4.937 g 0 0 0";
     const f = formatErrorDetails(raw);
-    expect(f.title).toBe("AppX Stub Files Skipped by Windows");
+    expect(f.title).toBe("WindowsApps Access Error (ERROR 1920)");
     expect(f.pills.map((p) => p.label)).toContain("Recovery Required");
     expect(f.pills.map((p) => p.label)).toContain("Exit 9");
     expect(f.pills.map((p) => p.label)).toContain("38 failed");
     expect(f.pills.map((p) => p.label)).toContain("25.942 g copied");
     expect(f.summary).toContain("157074 of 157116");
-    expect(f.recommendation).toContain("v1.3.15+");
+    expect(f.recommendation).toContain("IO_REPARSE_TAG_APPEXEC_LINK");
     expect(f.details).toBe(raw);
   });
 

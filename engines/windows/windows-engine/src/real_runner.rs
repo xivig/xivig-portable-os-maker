@@ -1368,10 +1368,17 @@ impl RealWindowsCommandRunner {
             )));
         }
 
-        let complete_msg = if let Some(skipped) = benign_appexec_skipped {
+        let complete_msg = if let Some(ref skipped) = benign_appexec_skipped {
+            let preview = skipped
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
             format!(
-                "Completed {} (exit {code}; skipped {skipped} AppX execution alias reparse stub(s) in AppData\\Local\\Microsoft\\WindowsApps)",
-                cmd.program
+                "Completed {} (exit {code}; skipped {} verified IO_REPARSE_TAG_APPEXEC_LINK stub(s): {preview})",
+                cmd.program,
+                skipped.len()
             )
         } else {
             format!("Completed {} (exit {code})", cmd.program)
@@ -1383,7 +1390,13 @@ impl RealWindowsCommandRunner {
             message: complete_msg,
         });
 
-        Ok(if tail.is_empty() {
+        Ok(if let Some(ref skipped) = benign_appexec_skipped {
+            format!(
+                "{tail}\n[Verified AppExecLink stubs skipped ({})]:\n{}",
+                skipped.len(),
+                skipped.join("\n")
+            )
+        } else if tail.is_empty() {
             format!("OK (exit {code})")
         } else {
             tail
@@ -1391,7 +1404,9 @@ impl RealWindowsCommandRunner {
     }
 }
 
-/// Parses the `FAILED` file count (column 5 of 6) from Robocopy's `Files :` summary line.
+/// Parses the `FAILED` file count (column 5 of 6) from Robocopy's final `Files :` summary line.
+/// Requires exact 6 numeric columns (`Total Copied Skipped Mismatch FAILED Extras`) to avoid
+/// misinterpreting truncated or malformed lines.
 fn parse_robocopy_failed_count(lines: &[String]) -> Option<usize> {
     for line in lines.iter().rev() {
         let trimmed = line.trim();
@@ -1401,44 +1416,94 @@ fn parse_robocopy_failed_count(lines: &[String]) -> Option<usize> {
         else {
             continue;
         };
-        let cols: Vec<usize> = rest
-            .split_whitespace()
-            .filter_map(|tok| tok.replace(',', "").parse::<usize>().ok())
-            .collect();
-        if cols.len() >= 5 {
-            return Some(cols[4]);
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() != 6 {
+            return None;
         }
+        let cols: Option<Vec<usize>> = tokens
+            .iter()
+            .map(|tok| tok.replace(',', "").parse::<usize>().ok())
+            .collect();
+        let cols = cols?;
+        return Some(cols[4]);
     }
     None
 }
 
-/// Returns `true` ONLY for Windows AppX execution alias reparse-point stub failures
-/// (`ERROR 1920` / `0x00000780`) inside `\AppData\Local\Microsoft\WindowsApps\`.
-fn is_benign_appexeclink_error_line(line: &str) -> bool {
-    let has_1920 = line.contains("ERROR 1920") || line.contains("0x00000780");
-    let lower = line.to_ascii_lowercase();
-    let in_user_windows_apps = lower.contains(r"\appdata\local\microsoft\windowsapps\");
-    has_1920 && in_user_windows_apps
+/// Extracts the exact failing file path from a Robocopy `ERROR 1920 ... Copying File <path>` line.
+fn extract_robocopy_copy_error_path(line: &str) -> Option<String> {
+    let idx = line.find("Copying File ")?;
+    let mut rest = line[idx + "Copying File ".len()..].trim();
+    for suffix in [
+        "The file cannot be accessed by the system.",
+        "The system cannot find the file specified.",
+        "Access is denied.",
+    ] {
+        if let Some(stripped) = rest.strip_suffix(suffix) {
+            rest = stripped.trim();
+        }
+    }
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
 }
 
-/// If EVERY single Robocopy failure is a benign AppX execution alias stub (`ERROR 1920` inside
-/// `\AppData\Local\Microsoft\WindowsApps\`) and zero failures were truncated, returns `Some(count)`.
-fn only_benign_appexeclink_failures(
+/// Returns `true` only when the filesystem object at `path` exists as a non-directory reparse
+/// point carrying `IO_REPARSE_TAG_APPEXEC_LINK` (`0x8000_001B`).
+fn is_verified_appexec_link_stub(path: &str) -> bool {
+    portableos_win_raw_handle_id::probe_path_reparse_info(path)
+        .map(|info| info.is_appexec_link_stub())
+        .unwrap_or(false)
+}
+
+/// Returns `Some(path)` only for `ERROR 1920` / `0x00000780` lines inside
+/// `\AppData\Local\Microsoft\WindowsApps\` whose actual filesystem object passes `verify_stub`.
+fn verified_appexeclink_error_path(
+    line: &str,
+    verify_stub: &impl Fn(&str) -> bool,
+) -> Option<String> {
+    let has_1920 = line.contains("ERROR 1920") || line.contains("0x00000780");
+    if !has_1920 {
+        return None;
+    }
+    let path = extract_robocopy_copy_error_path(line)?;
+    let lower = path.to_ascii_lowercase();
+    if !lower.contains(r"\appdata\local\microsoft\windowsapps\") {
+        return None;
+    }
+    if verify_stub(&path) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// If EVERY single Robocopy failure is positively verified by `verify_stub` as an
+/// `IO_REPARSE_TAG_APPEXEC_LINK` reparse stub inside `\AppData\Local\Microsoft\WindowsApps\`
+/// and zero failures were truncated, returns `Some(verified_paths)`.
+fn only_benign_appexeclink_failures_with(
     error_lines: &[String],
     summary_lines: &[String],
-) -> Option<usize> {
+    verify_stub: impl Fn(&str) -> bool,
+) -> Option<Vec<String>> {
     let failed = parse_robocopy_failed_count(summary_lines)?;
     if failed == 0 || error_lines.len() != failed {
         return None;
     }
-    if error_lines
-        .iter()
-        .all(|l| is_benign_appexeclink_error_line(l))
-    {
-        Some(failed)
-    } else {
-        None
+    let mut verified = Vec::with_capacity(error_lines.len());
+    for line in error_lines {
+        verified.push(verified_appexeclink_error_path(line, &verify_stub)?);
     }
+    Some(verified)
+}
+
+fn only_benign_appexeclink_failures(
+    error_lines: &[String],
+    summary_lines: &[String],
+) -> Option<Vec<String>> {
+    only_benign_appexeclink_failures_with(error_lines, summary_lines, is_verified_appexec_link_stub)
 }
 
 impl CommandRunner for RealWindowsCommandRunner {
@@ -1707,7 +1772,7 @@ mod tests {
     }
 
     #[test]
-    fn allows_only_exact_appexeclink_error_1920_failures() {
+    fn allows_only_exact_verified_appexeclink_error_1920_failures() {
         let summary = vec![
             "   Files :    157116    157074         4         0         2         0".to_string(),
             "   Bytes :   30.879 g  25.942 g   4.937 g         0         0         0".to_string(),
@@ -1716,12 +1781,36 @@ mod tests {
             r"2026/12/28 08:10:24 ERROR 1920 (0x00000780) Copying File C:\Users\ABCD\AppData\Local\Temp\xivig-vss-1\Users\defaultuser0\AppData\Local\Microsoft\WindowsApps\MicrosoftWindows.Client.Core_cw5n1h2txyewy\ShellMcpServers.Packaging.exe The file cannot be accessed by the system.".to_string(),
             r"2026/12/28 08:15:16 ERROR 1920 (0x00000780) Copying File C:\Users\ABCD\AppData\Local\Temp\xivig-vss-1\Windows\System32\config\systemprofile\AppData\Local\Microsoft\WindowsApps\ActionsMcpHost.exe The file cannot be accessed by the system.".to_string(),
         ];
-        assert_eq!(only_benign_appexeclink_failures(&benign, &summary), Some(2));
+        // Succeeds ONLY when actual reparse-tag verifier confirms every path.
+        let skipped = only_benign_appexeclink_failures_with(&benign, &summary, |_| true).unwrap();
+        assert_eq!(skipped.len(), 2);
+        assert!(skipped[0].ends_with("ShellMcpServers.Packaging.exe"));
+
+        // Regular file / wrong reparse tag inside WindowsApps MUST fail closed.
+        assert_eq!(
+            only_benign_appexeclink_failures_with(&benign, &summary, |p| !p
+                .contains("ActionsMcpHost")),
+            None
+        );
 
         // Truncated/mismatched error count MUST fail closed.
         assert_eq!(
-            only_benign_appexeclink_failures(&benign[..1], &summary),
+            only_benign_appexeclink_failures_with(&benign[..1], &summary, |_| true),
             None
+        );
+
+        // Missing summary, truncated column count, or localized summary without `Files :` fail closed.
+        assert_eq!(parse_robocopy_failed_count(&[]), None);
+        assert_eq!(
+            parse_robocopy_failed_count(&["   Files : 100 98 0 0 2".to_string()]),
+            None
+        );
+        assert_eq!(
+            parse_robocopy_failed_count(&[
+                "   Files : 10 10 0 0 0 0".to_string(),
+                "   Files : 1,571,160 1,571,158 0 0 2 0".to_string(),
+            ]),
+            Some(2)
         );
 
         // Any ERROR 32 or file outside AppData\Local\Microsoft\WindowsApps MUST fail closed.
@@ -1729,14 +1818,17 @@ mod tests {
             benign[0].clone(),
             r"2026/12/28 08:16:00 ERROR 32 (0x00000020) Copying File C:\Windows\System32\config\SYSTEM".to_string(),
         ];
-        assert_eq!(only_benign_appexeclink_failures(&mixed, &summary), None);
+        assert_eq!(
+            only_benign_appexeclink_failures_with(&mixed, &summary, |_| true),
+            None
+        );
 
         let prog_files = vec![
             benign[0].clone(),
             r"2026/12/28 08:16:00 ERROR 1920 (0x00000780) Copying File C:\Program Files\WindowsApps\Pkg\App.exe".to_string(),
         ];
         assert_eq!(
-            only_benign_appexeclink_failures(&prog_files, &summary),
+            only_benign_appexeclink_failures_with(&prog_files, &summary, |_| true),
             None
         );
     }
