@@ -589,35 +589,36 @@ export function PartitionsView() {
 
       {/* Action Selector + Parameters */}
       <div className="xv-panel d-flex flex-column gap-3">
-        <div className="xv-segmented xv-segmented--wrap" role="tablist" aria-label="Partition actions">
-          {ACTION_TABS.map((t, idx) => {
+        <div
+          className="xv-segmented xv-segmented--wrap gap-1"
+          role="tablist"
+          aria-label="Partition actions"
+        >
+          {ACTION_TABS.map((t) => {
             const active = tab === t.id;
+            const isDestructive = t.id === "delete-partition" || t.id === "clean-disk";
             return (
-              <div key={t.id} className="d-inline-flex align-items-center">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  className={`xv-segmented-btn ${
-                    active ? "xv-segmented-btn--active-safe" : ""
-                  }`}
-                  onClick={() => {
-                    setTab(t.id);
-                    setPlan(null);
-                    setResult(null);
-                    setError(null);
-                  }}
-                >
-                  <span>{t.label}</span>
-                </button>
-                {idx < ACTION_TABS.length - 1 && (
-                  <span className="xv-seg-arrow" aria-hidden="true">
-                    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M4.5 2.5 8 6l-3.5 3.5" />
-                    </svg>
-                  </span>
-                )}
-              </div>
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`xv-segmented-btn ${
+                  active
+                    ? isDestructive
+                      ? "xv-segmented-btn--active-danger"
+                      : "xv-segmented-btn--active-safe"
+                    : ""
+                }`}
+                onClick={() => {
+                  setTab(t.id);
+                  setPlan(null);
+                  setResult(null);
+                  setError(null);
+                }}
+              >
+                <span>{t.label}</span>
+              </button>
             );
           })}
         </div>
