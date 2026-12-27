@@ -1395,6 +1395,14 @@ where
                     plan.target_fingerprint.disk_number, plan.target_fingerprint.model
                 )));
             }
+            if err_lower.contains("non-empty removable disk") {
+                return Err(PortableOsError::StorageReadError(format!(
+                    "Disk {} ({}) is a removable drive with existing partitions (`VDS_E_DISK_NOT_EMPTY_REMOVABLE`). Windows blocks this operation until the drive is empty — run 'Clean Disk' on Disk {} first (erases all data on that drive), click 'Refresh Disks', then retry. Original error: {err_text}",
+                    plan.target_fingerprint.disk_number,
+                    plan.target_fingerprint.model,
+                    plan.target_fingerprint.disk_number
+                )));
+            }
             if err_lower.contains("the label is illegal") {
                 return Err(PortableOsError::InvalidInput(format!(
                     "Windows DiskPart rejected the volume label (`The label is illegal`). Use 1–11 ASCII letters/digits for FAT32/exFAT (up to 32 for NTFS) with no spaces or symbols. Original error: {err_text}"

@@ -183,6 +183,21 @@ export function formatErrorDetails(raw: string): FormattedError {
     };
   }
 
+  // 3.6. DiskPart non-empty removable disk (0x8004255B / -2147211941)
+  if (/-2147211941|0x8004255b|non-empty removable disk/i.test(body)) {
+    pills.push({ label: "Exit -2147211941", tone: "danger" });
+    pills.push({ label: "VDS 0x8004255B", tone: "warn" });
+    return {
+      title: "Removable Disk Must Be Cleaned First",
+      summary:
+        "Windows Virtual Disk Service cannot run this operation on a removable drive that still contains partitions.",
+      recommendation:
+        "Run Clean Disk on that removable drive first (erases all data on the drive), click Refresh Disks, and then retry the convert or partition action.",
+      pills,
+      details: trimmed,
+    };
+  }
+
   // 4. Generic BCDBoot / DiskPart / worker errors
   const toolMatch = /`?([a-z0-9_-]+\.exe)`?\s+failed\s*\(exit\s*(-?\d+)\)/i.exec(body);
   if (toolMatch) {
@@ -190,10 +205,30 @@ export function formatErrorDetails(raw: string): FormattedError {
     const exitCode = toolMatch[2] ?? "?";
     pills.push({ label: `Exit ${exitCode}`, tone: "danger" });
     const afterColon = body.slice(toolMatch.index + toolMatch[0].length).replace(/^:\s*/, "").trim();
-    const firstSentence = afterColon.split(/\r?\n/)[0]?.trim() || afterColon;
+    let firstSentence = afterColon.split(/\r?\n/)[0]?.trim() || afterColon;
+    if (tool.toLowerCase() === "diskpart.exe") {
+      const meaningful = afterColon
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(
+          (l) =>
+            l.length > 0 &&
+            !/^Microsoft DiskPart version/i.test(l) &&
+            !/^Copyright \(C\) Microsoft/i.test(l) &&
+            !/^On computer:/i.test(l) &&
+            !/^Disk \d+ is now the selected disk\.?$/i.test(l) &&
+            !/^Virtual Disk Service error:?$/i.test(l)
+        );
+      if (meaningful.length > 0) {
+        firstSentence = meaningful[0]!;
+      }
+    }
     return {
       title: `${tool} Failed (Exit ${exitCode})`,
-      summary: firstSentence.length > 180 ? `${firstSentence.slice(0, 180)}…` : firstSentence || "Command returned a non-zero exit code.",
+      summary:
+        firstSentence.length > 180
+          ? `${firstSentence.slice(0, 180)}…`
+          : firstSentence || "Command returned a non-zero exit code.",
       recommendation: "Expand Technical Details for the exact command output and retry after resolving the cause.",
       pills,
       details: trimmed,

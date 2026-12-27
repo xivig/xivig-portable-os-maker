@@ -51,4 +51,30 @@ describe("formatErrorDetails", () => {
     expect(f.summary).toContain("not independently re-verified");
     expect(f.recommendation).toContain("RESCAN");
   });
+
+  it("formats non-empty removable disk (0x8004255B) and skips DiskPart banner lines", () => {
+    const raw =
+      "storage-read-error: Failed to read storage metadata: `diskpart.exe` failed (exit -2147211941):\n" +
+      "Microsoft DiskPart version 10.0.26100.1150\n" +
+      "Copyright (C) Microsoft Corporation.\n" +
+      "On computer: ABC\n" +
+      "Disk 7 is now the selected disk.\n" +
+      "Virtual Disk Service error:\n" +
+      "The operation is not supported on a non-empty removable disk.";
+    const f = formatErrorDetails(raw);
+    expect(f.title).toBe("Removable Disk Must Be Cleaned First");
+    expect(f.pills.map((p) => p.label)).toContain("VDS 0x8004255B");
+    expect(f.recommendation).toContain("Clean Disk");
+
+    const genericDp =
+      "`diskpart.exe` failed (exit -2147211000):\n" +
+      "Microsoft DiskPart version 10.0.26100.1150\n" +
+      "Copyright (C) Microsoft Corporation.\n" +
+      "On computer: ABC\n" +
+      "Disk 7 is now the selected disk.\n" +
+      "Virtual Disk Service error:\n" +
+      "The disk is write protected.";
+    const g = formatErrorDetails(genericDp);
+    expect(g.summary).toBe("The disk is write protected.");
+  });
 });
