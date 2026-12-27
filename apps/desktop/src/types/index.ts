@@ -317,6 +317,11 @@ export interface GptRelocationSummary {
   protectiveMbrUpdated: boolean;
 }
 
+export interface DiskSectorGeometry {
+  logicalSectorSize: number;
+  physicalSectorSize: number;
+}
+
 export interface RawDiskClonePlan {
   planId: string;
   sourceFingerprint: DiskFingerprint;
@@ -325,6 +330,8 @@ export interface RawDiskClonePlan {
   sourcePartitionCount: number;
   sourceCapacityBytes: number;
   targetCapacityBytes: number;
+  sourceSectorGeometry?: DiskSectorGeometry | null;
+  targetSectorGeometry?: DiskSectorGeometry | null;
   chunkSizeBytes: number;
   requiresGptRelocation: boolean;
   verifyReadback: boolean;

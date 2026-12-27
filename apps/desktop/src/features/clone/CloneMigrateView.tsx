@@ -922,6 +922,9 @@ export function CloneMigrateView() {
               <span className="xv-tele-sub">
                 {formatBytesGiB(rawPlan.sourceCapacityBytes)} · {rawPlan.sourcePartitionStyle} ·{" "}
                 {rawPlan.sourcePartitionCount} part(s)
+                {rawPlan.sourceSectorGeometry
+                  ? ` · ${rawPlan.sourceSectorGeometry.logicalSectorSize}B/${rawPlan.sourceSectorGeometry.physicalSectorSize}B`
+                  : ""}
               </span>
             </div>
             <div className="xv-tele-kpi xv-tele-kpi--elite">
@@ -932,6 +935,9 @@ export function CloneMigrateView() {
               <span className="xv-tele-sub text-truncate">
                 {formatBytesGiB(rawPlan.targetCapacityBytes)} · SN:{" "}
                 {formatDiskSerial(rawPlan.targetFingerprint.serial)}
+                {rawPlan.targetSectorGeometry
+                  ? ` · ${rawPlan.targetSectorGeometry.logicalSectorSize}B/${rawPlan.targetSectorGeometry.physicalSectorSize}B`
+                  : ""}
               </span>
             </div>
             <div className="xv-tele-kpi xv-tele-kpi--elite">

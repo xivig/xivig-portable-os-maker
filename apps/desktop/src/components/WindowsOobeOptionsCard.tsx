@@ -58,6 +58,20 @@ export function WindowsOobeOptionsCard({
 }: Props) {
   const [showPassword, setShowPassword] = useState(false);
 
+  const handleGeneratePassword = () => {
+    const alphabet =
+      "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*-_";
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const pwd = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+    setShowPassword(true);
+    onChange({
+      ...value,
+      allowBlankPassword: false,
+      localAccountPassword: pwd,
+    });
+  };
+
   return (
     <div
       className="rounded-3 p-2 px-3 d-flex flex-column gap-2"
@@ -168,6 +182,15 @@ export function WindowsOobeOptionsCard({
             >
               {showPassword ? "Hide" : "Show"}
             </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-outline-primary py-0 px-2"
+              disabled={disabled}
+              onClick={handleGeneratePassword}
+              title="Generate a random 16-character one-time password"
+            >
+              Generate
+            </button>
             <label className="form-check small d-flex align-items-center gap-1 mb-0" style={{ cursor: disabled ? "not-allowed" : "pointer" }}>
               <input
                 id={`${idPrefix}-oobe-blank-ack`}
@@ -193,8 +216,8 @@ export function WindowsOobeOptionsCard({
 
       <div className="xv-text-secondary" style={{ fontSize: "0.7rem" }}>
         {mode === "deploy"
-          ? "Written atomically to Windows\\Panther\\unattend.xml after DISM apply. Passwords are never logged to audit history. BypassNRO is best-effort and may vary by Windows build."
-          : "Writes ventoy/unattend/<iso>.xml and merges auto_install into ventoy.json (never auto-wipes disks). Passwords are never logged; BypassNRO is best-effort across Windows builds."}
+          ? "Written atomically to Windows\\Panther\\unattend.xml after DISM apply. Warning: Windows Setup requires the password in plaintext inside unattend.xml until setup finishes — never share or back up that file, and rotate the password after first login. Never logged to audit history."
+          : "Writes ventoy/unattend/<iso>.xml and merges auto_install into ventoy.json (never auto-wipes disks). Warning: Windows Setup requires the password in plaintext inside that XML on the USB drive — treat the USB as sensitive and avoid copying/backing up ventoy/unattend/."}
       </div>
     </div>
   );

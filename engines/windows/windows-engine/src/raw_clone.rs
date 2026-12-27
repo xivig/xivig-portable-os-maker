@@ -164,6 +164,10 @@ pub struct RawDiskClonePlan {
     pub source_partition_count: usize,
     pub source_capacity_bytes: u64,
     pub target_capacity_bytes: u64,
+    #[serde(default)]
+    pub source_sector_geometry: Option<DiskSectorGeometry>,
+    #[serde(default)]
+    pub target_sector_geometry: Option<DiskSectorGeometry>,
     pub chunk_size_bytes: usize,
     pub requires_gpt_relocation: bool,
     pub verify_readback: bool,
@@ -285,6 +289,40 @@ pub fn build_raw_disk_clone_plan(
         );
     }
 
+    // Bind exact logical/physical sector geometry into the approved plan & canonical digest
+    // whenever querying real Windows physical disks.
+    #[cfg(windows)]
+    let (source_sector_geometry, target_sector_geometry) = {
+        let is_real_pair = source
+            .fingerprint
+            .device_id
+            .to_ascii_uppercase()
+            .starts_with(r"\\.\PHYSICALDRIVE")
+            && target
+                .fingerprint
+                .device_id
+                .to_ascii_uppercase()
+                .starts_with(r"\\.\PHYSICALDRIVE");
+        if is_real_pair {
+            let sg = query_disk_sector_geometry(source.fingerprint.disk_number).ok();
+            let dg = query_disk_sector_geometry(target.fingerprint.disk_number).ok();
+            if let (Some(s), Some(d)) = (sg, dg) {
+                match validate_sector_geometry_compatibility(s, d) {
+                    Ok(geom_warnings) => warnings.extend(geom_warnings),
+                    Err(err) => errors.push(err.to_string()),
+                }
+            }
+            (sg, dg)
+        } else {
+            (None, None)
+        }
+    };
+    #[cfg(not(windows))]
+    let (source_sector_geometry, target_sector_geometry): (
+        Option<DiskSectorGeometry>,
+        Option<DiskSectorGeometry>,
+    ) = (None, None);
+
     let source_is_live_os = source.is_system_disk || source.is_boot_disk;
     let requires_live_os_ack = source_is_live_os || !env.is_winpe;
     if source_is_live_os {
@@ -348,6 +386,8 @@ pub fn build_raw_disk_clone_plan(
         source_partition_count: source.partitions.len(),
         source_capacity_bytes: source.fingerprint.capacity_bytes,
         target_capacity_bytes: target.fingerprint.capacity_bytes,
+        source_sector_geometry,
+        target_sector_geometry,
         chunk_size_bytes: RAW_CLONE_CHUNK_BYTES,
         requires_gpt_relocation,
         verify_readback,
@@ -1118,6 +1158,14 @@ where
             plan.errors.join("; ")
         )));
     }
+    // P1-5: Production executor independently enforces mandatory read-back verification
+    // even if a caller bypasses planner/frontend checks.
+    if !plan.verify_readback {
+        return Err(PortableOsError::SafetyViolation(
+            "Refusing real raw disk clone without mandatory full SHA-256 read-back verification."
+                .to_string(),
+        ));
+    }
     if typed_confirmation.trim() != plan.confirmation_phrase {
         return Err(PortableOsError::SafetyViolation(format!(
             "Confirmation phrase mismatch (expected `{}`)",
@@ -1231,6 +1279,28 @@ where
         let src_geom = query_disk_sector_geometry(src_final.fingerprint.disk_number)?;
         let dst_geom = query_disk_sector_geometry(dst_final.fingerprint.disk_number)?;
         let _ = validate_sector_geometry_compatibility(src_geom, dst_geom)?;
+        if let Some(approved_src) = plan.source_sector_geometry {
+            if src_geom != approved_src {
+                return Err(PortableOsError::DiskIdentityMismatch(format!(
+                    "Source sector geometry drifted after approval (approved {}B/{}B, live {}B/{}B).",
+                    approved_src.logical_sector_size,
+                    approved_src.physical_sector_size,
+                    src_geom.logical_sector_size,
+                    src_geom.physical_sector_size
+                )));
+            }
+        }
+        if let Some(approved_dst) = plan.target_sector_geometry {
+            if dst_geom != approved_dst {
+                return Err(PortableOsError::DiskIdentityMismatch(format!(
+                    "Target sector geometry drifted after approval (approved {}B/{}B, live {}B/{}B).",
+                    approved_dst.logical_sector_size,
+                    approved_dst.physical_sector_size,
+                    dst_geom.logical_sector_size,
+                    dst_geom.physical_sector_size
+                )));
+            }
+        }
     }
     let src_post_open = storage.revalidate_identity(&src_final.fingerprint)?;
     let dst_post_open = storage.revalidate_identity(&dst_final.fingerprint)?;
@@ -1297,18 +1367,24 @@ where
         .ok();
     let post_count = post_disk.as_ref().map(|d| d.partitions.len());
 
+    let verification_passed = copy_verified && layout_verified;
+    let status = if verification_passed {
+        "completed-verified"
+    } else {
+        "recovery-required"
+    };
     let mut notes = vec![format!(
-        "Raw sector-by-sector clone completed: {bytes_copied} bytes copied from Disk {} to Disk {}.",
+        "Raw sector-by-sector copy finished ({bytes_copied} bytes copied from Disk {} to Disk {}). copy_verified={copy_verified}, layout_verified={layout_verified}, boot_verified=false (cold boot not yet tested).",
         source.fingerprint.disk_number, target.fingerprint.disk_number
     )];
-    if plan.verify_readback {
-        notes.push(format!(
-            "Full read-back SHA-256 verified ({bytes_verified} bytes): {source_sha256}"
-        ));
-    } else {
-        notes.push(format!(
-            "Read-back verification was skipped by request. Source stream SHA-256: {source_sha256}"
-        ));
+    notes.push(format!(
+        "Full read-back SHA-256 verification ({bytes_verified} bytes): {source_sha256}"
+    ));
+    if !verification_passed {
+        notes.push(
+            "WARNING: Copy or final GPT/MBR layout verification did not pass. Do not trust or boot from this target disk."
+                .to_string(),
+        );
     }
     if let Some(ref g) = gpt_relocation {
         notes.push(format!(
@@ -1324,7 +1400,7 @@ where
     Ok(RawDiskCloneReport {
         plan_id: plan.plan_id.clone(),
         dry_run: false,
-        status: "completed".to_string(),
+        status: status.to_string(),
         identity_revalidated: true,
         bytes_copied,
         bytes_verified,
@@ -1332,7 +1408,7 @@ where
         target_sha256,
         copy_verified,
         layout_verified,
-        verification_passed: copy_verified && layout_verified,
+        verification_passed,
         gpt_relocation,
         post_clone_partition_count: post_count,
         elapsed_seconds: started.elapsed().as_secs(),
@@ -1741,5 +1817,27 @@ mod tests {
             physical_sector_size: 1024,
         };
         assert!(validate_sector_geometry_compatibility(weird, weird).is_err());
+    }
+
+    #[test]
+    fn real_executor_rejects_unverified_plan_even_if_marked_compatible() {
+        let storage = portableos_storage::SimulatedStorageBackend::default();
+        let cap = 1024 * 1024 * 1024;
+        let src = mk_disk(0, "uid-s", cap, PartitionStyle::Gpt, false, false);
+        let dst = mk_disk(1, "uid-d", cap, PartitionStyle::Gpt, false, false);
+        let mut plan = build_raw_disk_clone_plan(&src, &dst, offline_env(), false).unwrap();
+        // Force compatible=true to simulate a direct worker/API call bypassing planner validation.
+        plan.compatible = true;
+        plan.errors.clear();
+        let err = execute_raw_disk_clone_real(
+            &storage,
+            &plan,
+            &plan.confirmation_phrase,
+            true,
+            true,
+            None,
+            |_| {},
+        );
+        assert!(matches!(err, Err(PortableOsError::SafetyViolation(_))));
     }
 }

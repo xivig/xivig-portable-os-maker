@@ -3,6 +3,14 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.9] - 2026-12-27
+### Security
+- **Fail-Closed Legacy Anchor Key Migration:** Upgrading a legacy 64-hex `restore-tx-anchor.key` to `dpapi-v1:` now fails closed on DPAPI sealing, temp write/sync, atomic rename, or `icacls` ACL errors (never silently returning a plaintext key after a failed upgrade).
+- **Mandatory Recovery/Restore Checkpoint Propagation:** Eliminated all ignored `let _ = persist_operation_checkpoint_required(...)` calls in restore and restore-recovery. Logs distinct `recovery-completed-checkpoint-failed` / `restore-completed-checkpoint-failed` audit records and surfaces explicit errors if mandatory completion persistence fails.
+- **Raw Clone Sector Geometry Bound Into Approval (`experimental-destructive-tools`):** Added `source_sector_geometry` / `target_sector_geometry` to `RawDiskClonePlan` (digest-bound, displayed in the confirmation UI, and verified post-open against drift).
+- **Independent Raw Clone Verification Gate:** `execute_raw_disk_clone_real()` now rejects `!plan.verify_readback` directly regardless of caller/planner validation, separates `completed-verified` vs `recovery-required`, and explicitly reports `copy_verified`, `layout_verified`, and `boot_verified=false`.
+- **OOBE Plaintext Exposure Warning & Password Generator:** Added a one-click 16-char `crypto.getRandomValues` password generator and explicit warnings about temporary plaintext password storage inside `unattend.xml` (`Windows\Panther\` and `ventoy/unattend/`).
+
 ## [1.3.8] - 2026-12-27
 ### Fixed
 - **Standalone Static-CRT Worker (`VCRUNTIME140.dll` fix):** Added `.cargo/config.toml` with `+crt-static` for `x86_64-pc-windows-msvc` so `xivig-os-worker.exe` has zero dependency on `VCRUNTIME140.dll` / `MSVCP140.dll` (verified via `dumpbin /dependents`) and runs on clean Windows 10/11 PCs without the VC++ Redistributable.

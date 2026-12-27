@@ -2932,26 +2932,41 @@ fn load_or_create_anchor_key() -> Result<[u8; 32], PortableOsError> {
                 ));
             }
         }
-        // Non-breaking legacy upgrade: accept existing 64-hex key and re-seal at rest with DPAPI.
+        // Non-breaking legacy upgrade: re-seal existing 64-hex key atomically with DPAPI
+        // and fail closed if sealing, atomic replacement, or ACL restriction fails.
         let key = parse_hex_key_32(trimmed)?;
         #[cfg(windows)]
-        if let Ok(sealed) = dpapi_protect_current_user(trimmed) {
+        {
+            let sealed = dpapi_protect_current_user(trimmed).map_err(|e| {
+                PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: failed migrating legacy plaintext anchor key to DPAPI ({e})."
+                ))
+            })?;
             let tmp = path.with_extension("key.dpapi-tmp");
-            if let Ok(mut f) = std::fs::File::create(&tmp) {
-                if f.write_all(sealed.as_bytes())
-                    .and_then(|_| f.sync_all())
-                    .is_ok()
-                {
-                    drop(f);
-                    if std::fs::rename(&tmp, &path).is_ok() {
-                        let _ = restrict_anchor_acl(&path);
-                    } else {
-                        let _ = std::fs::remove_file(&tmp);
-                    }
-                } else {
-                    let _ = std::fs::remove_file(&tmp);
-                }
+            let mut f = std::fs::File::create(&tmp).map_err(|e| {
+                PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: failed creating temporary DPAPI anchor key ({e})."
+                ))
+            })?;
+            if let Err(e) = f.write_all(sealed.as_bytes()).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: failed flushing temporary DPAPI anchor key ({e})."
+                )));
             }
+            drop(f);
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: failed atomically replacing legacy anchor key ({e})."
+                )));
+            }
+            restrict_anchor_acl(&path).map_err(|e| {
+                PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: failed restricting ACL on migrated DPAPI anchor key ({e})."
+                ))
+            })?;
         }
         return Ok(key);
     }
@@ -3481,7 +3496,7 @@ pub async fn recover_restore_tx(
         )?;
         match recover_restore_transaction(&root, &tx_dir) {
             Ok(recovered) => {
-                let _ = persist_operation_checkpoint_required(
+                if let Err(cp_err) = persist_operation_checkpoint_required(
                     &op_id,
                     "restore-recovery",
                     None,
@@ -3489,7 +3504,21 @@ pub async fn recover_restore_tx(
                     OperationCheckpointKind::RestoreRecovered,
                     "Restore WAL reconciled and transaction cleaned up.",
                     None,
-                );
+                ) {
+                    let warn_msg = format!(
+                        "Filesystem recovered {recovered} file(s) on `{}`, but mandatory completion checkpoint failed: {cp_err}",
+                        root.display()
+                    );
+                    multiboot_audit_record(
+                        &op_id,
+                        &root.to_string_lossy(),
+                        "Restore Recovery",
+                        "recovery-completed-checkpoint-failed",
+                        false,
+                        &warn_msg,
+                    );
+                    return Err(PortableOsError::StorageReadError(warn_msg));
+                }
                 let msg = format!(
                     "Recovered {recovered} file(s) and cleaned up `{tx_dir_name}` on `{}`.",
                     root.display()
@@ -3505,8 +3534,8 @@ pub async fn recover_restore_tx(
                 Ok(msg)
             }
             Err(err) => {
-                let msg = err.to_string();
-                let _ = persist_operation_checkpoint_required(
+                let mut msg = err.to_string();
+                if let Err(cp_err) = persist_operation_checkpoint_required(
                     &op_id,
                     "restore-recovery",
                     None,
@@ -3514,7 +3543,9 @@ pub async fn recover_restore_tx(
                     OperationCheckpointKind::OperationFailed,
                     "Transaction directory retained for manual recovery.",
                     Some(msg.clone()),
-                );
+                ) {
+                    msg = format!("{msg} | checkpoint error: {cp_err}");
+                }
                 multiboot_audit_record(
                     &op_id,
                     &root.to_string_lossy(),
@@ -3674,7 +3705,7 @@ pub async fn restore_drive_backup(
                     }
                 }
                 if let Some(ref fp) = target_fp {
-                    let _ = persist_operation_checkpoint_required(
+                    if let Err(cp_err) = persist_operation_checkpoint_required(
                         &op_id,
                         "backup-restore",
                         None,
@@ -3682,7 +3713,21 @@ pub async fn restore_drive_backup(
                         OperationCheckpointKind::RestoreCommitted,
                         "Restore completed and WAL transaction finalized.",
                         None,
-                    );
+                    ) {
+                        let warn_msg = format!(
+                            "Restore completed on `{}`, but mandatory final checkpoint failed: {cp_err}",
+                            root.display()
+                        );
+                        multiboot_audit_record(
+                            &op_id,
+                            &root.to_string_lossy(),
+                            "USB Restore",
+                            "restore-completed-checkpoint-failed",
+                            dry_run,
+                            &warn_msg,
+                        );
+                        return Err(PortableOsError::StorageReadError(warn_msg));
+                    }
                 }
                 let _ = app.emit(
                     BACKUP_PROGRESS_EVENT,
@@ -3712,9 +3757,9 @@ pub async fn restore_drive_backup(
                 );
             }
             Err(err) => {
-                let msg = err.to_string();
+                let mut msg = err.to_string();
                 if let Some(ref fp) = target_fp {
-                    let _ = persist_operation_checkpoint_required(
+                    if let Err(cp_err) = persist_operation_checkpoint_required(
                         &op_id,
                         "backup-restore",
                         None,
@@ -3722,7 +3767,9 @@ pub async fn restore_drive_backup(
                         OperationCheckpointKind::OperationFailed,
                         "Check for `.xivig-restore-tx-*` journal and run Restore Recovery.",
                         Some(msg.clone()),
-                    );
+                    ) {
+                        msg = format!("{msg} | checkpoint error: {cp_err}");
+                    }
                 }
                 let _ = app.emit(
                     BACKUP_PROGRESS_EVENT,
