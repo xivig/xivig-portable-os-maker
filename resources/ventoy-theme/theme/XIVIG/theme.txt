@@ -10,8 +10,8 @@ terminal-box: "term_bkg_*.png"
   top = 18%
   height = 65%
   item_color = "#e2e8f0"
-  selected_item_color = "#38bdf8"
-  item_height = 36
+  selected_item_color = "#ffffff"
+  item_height = 38
   item_padding = 14
   item_spacing = 4
   icon_width = 28

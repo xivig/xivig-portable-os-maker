@@ -821,10 +821,28 @@ pub fn merge_xivig_ventoy_json(existing_raw: &str) -> Result<String, PortableOsE
             .get("file")
             .and_then(|v| v.as_str())
             .is_some_and(|s| s.eq_ignore_ascii_case("/ventoy/theme/YUMI/theme.txt"));
+        let is_xivig_theme = is_legacy_yumi
+            || !theme_obj.contains_key("file")
+            || theme_obj
+                .get("file")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("/ventoy/theme/XIVIG/theme.txt"));
         if !theme_obj.contains_key("file") || is_legacy_yumi {
             theme_obj.insert(
                 "file".to_string(),
                 serde_json::Value::String("/ventoy/theme/XIVIG/theme.txt".to_string()),
+            );
+        }
+        if is_xivig_theme && !theme_obj.contains_key("gfxmode") {
+            theme_obj.insert(
+                "gfxmode".to_string(),
+                serde_json::Value::String("max".to_string()),
+            );
+        }
+        if is_xivig_theme && !theme_obj.contains_key("display_mode") {
+            theme_obj.insert(
+                "display_mode".to_string(),
+                serde_json::Value::String("GUI".to_string()),
             );
         }
         if !theme_obj.contains_key("ventoy_color") || is_legacy_yumi {
@@ -912,6 +930,8 @@ pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, P
             ],
             "theme": {
                 "file": "/ventoy/theme/XIVIG/theme.txt",
+                "gfxmode": "max",
+                "display_mode": "GUI",
                 "ventoy_color": "#38bdf8"
             },
             "persistence": []
@@ -1642,6 +1662,8 @@ mod tests {
         .unwrap();
         let mv: serde_json::Value = serde_json::from_str(&migrated).unwrap();
         assert_eq!(mv["theme"]["file"], "/ventoy/theme/XIVIG/theme.txt");
+        assert_eq!(mv["theme"]["gfxmode"], "max");
+        assert_eq!(mv["theme"]["display_mode"], "GUI");
         assert_eq!(mv["theme"]["ventoy_color"], "#38bdf8");
     }
 

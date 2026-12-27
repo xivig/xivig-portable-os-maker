@@ -5,6 +5,8 @@
   ],
   "theme": {
     "file": "/ventoy/theme/XIVIG/theme.txt",
+    "gfxmode": "max",
+    "display_mode": "GUI",
     "ventoy_color": "#38bdf8"
   },
   "persistence": []
