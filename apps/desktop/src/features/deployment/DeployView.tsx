@@ -379,6 +379,9 @@ export function DeployView() {
           oobeOptions: toWindowsOobePayload(oobeState),
         });
         setDryRunReport(report);
+        setOobeState((prev) =>
+          prev.localAccountPassword ? { ...prev, localAccountPassword: "" } : prev
+        );
         void refreshAuditData();
         void showDeploySuccessAlert(
           "Windows Deployment Completed",

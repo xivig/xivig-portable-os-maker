@@ -356,6 +356,7 @@ export interface RawDiskCloneReport {
   targetSha256: string | null;
   copyVerified: boolean;
   layoutVerified: boolean;
+  bootVerified?: boolean;
   verificationPassed: boolean;
   gptRelocation: GptRelocationSummary | null;
   postClonePartitionCount: number | null;

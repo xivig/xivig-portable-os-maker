@@ -195,6 +195,8 @@ pub struct RawDiskCloneReport {
     pub target_sha256: Option<String>,
     pub copy_verified: bool,
     pub layout_verified: bool,
+    #[serde(default)]
+    pub boot_verified: bool,
     pub verification_passed: bool,
     pub gpt_relocation: Option<GptRelocationSummary>,
     pub post_clone_partition_count: Option<usize>,
@@ -289,8 +291,8 @@ pub fn build_raw_disk_clone_plan(
         );
     }
 
-    // Bind exact logical/physical sector geometry into the approved plan & canonical digest
-    // whenever querying real Windows physical disks.
+    // P0-2: Bind exact logical/physical sector geometry into the approved plan & canonical digest
+    // whenever querying real Windows physical disks. Never fail open with `None` if a query fails.
     #[cfg(windows)]
     let (source_sector_geometry, target_sector_geometry) = {
         let is_real_pair = source
@@ -304,8 +306,26 @@ pub fn build_raw_disk_clone_plan(
                 .to_ascii_uppercase()
                 .starts_with(r"\\.\PHYSICALDRIVE");
         if is_real_pair {
-            let sg = query_disk_sector_geometry(source.fingerprint.disk_number).ok();
-            let dg = query_disk_sector_geometry(target.fingerprint.disk_number).ok();
+            let sg = match query_disk_sector_geometry(source.fingerprint.disk_number) {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    errors.push(format!(
+                        "Failed querying source Disk {} sector geometry (refusing to plan blindly): {err}",
+                        source.fingerprint.disk_number
+                    ));
+                    None
+                }
+            };
+            let dg = match query_disk_sector_geometry(target.fingerprint.disk_number) {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    errors.push(format!(
+                        "Failed querying target Disk {} sector geometry (refusing to plan blindly): {err}",
+                        target.fingerprint.disk_number
+                    ));
+                    None
+                }
+            };
             if let (Some(s), Some(d)) = (sg, dg) {
                 match validate_sector_geometry_compatibility(s, d) {
                     Ok(geom_warnings) => warnings.extend(geom_warnings),
@@ -366,9 +386,35 @@ pub fn build_raw_disk_clone_plan(
         );
     }
 
+    // P1-4: Derive a content-addressed immutable plan ID so two plans on the same disk numbers
+    // with different identities, capacities, sector geometry, or verification flags cannot collide.
+    let mut id_hasher = Sha256::new();
+    let id_material = format!(
+        "xv-raw-plan-v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{:?}|{}|{}",
+        source.fingerprint.disk_number,
+        source.fingerprint.device_id,
+        source.fingerprint.unique_id,
+        source.fingerprint.serial.as_deref().unwrap_or(""),
+        source.fingerprint.capacity_bytes,
+        target.fingerprint.disk_number,
+        target.fingerprint.device_id,
+        target.fingerprint.unique_id,
+        target.fingerprint.serial.as_deref().unwrap_or(""),
+        source.partition_style,
+        target.fingerprint.capacity_bytes,
+        requires_gpt_relocation,
+        source_sector_geometry,
+        target_sector_geometry,
+        verify_readback,
+        env.is_winpe,
+    );
+    id_hasher.update(id_material.as_bytes());
+    let plan_hash_hex = hex_digest(&id_hasher.finalize());
     let plan_id = format!(
-        "raw-clone-d{}-to-d{}",
-        source.fingerprint.disk_number, target.fingerprint.disk_number
+        "raw-clone-d{}-to-d{}-{}",
+        source.fingerprint.disk_number,
+        target.fingerprint.disk_number,
+        &plan_hash_hex[..8]
     );
     let confirmation_phrase = format!("RAW CLONE DISK {}", target.fingerprint.disk_number);
     let cleanup_diskpart_script =
@@ -1087,6 +1133,7 @@ pub fn run_raw_disk_clone_dry_run<S: StorageProvider, F: FnMut(RawCloneProgress)
         target_sha256: None,
         copy_verified: false,
         layout_verified: false,
+        boot_verified: false,
         verification_passed: false,
         gpt_relocation: None,
         post_clone_partition_count: None,
@@ -1163,6 +1210,15 @@ where
     if !plan.verify_readback {
         return Err(PortableOsError::SafetyViolation(
             "Refusing real raw disk clone without mandatory full SHA-256 read-back verification."
+                .to_string(),
+        ));
+    }
+    // P0-2: Real Windows physical clones must ALWAYS carry approved source & target sector
+    // geometries BEFORE touching DiskPart `clean` or opening raw handles.
+    #[cfg(windows)]
+    if plan.source_sector_geometry.is_none() || plan.target_sector_geometry.is_none() {
+        return Err(PortableOsError::SafetyViolation(
+            "Refusing real raw disk clone: approved plan is missing required source/target sector geometry."
                 .to_string(),
         ));
     }
@@ -1276,30 +1332,36 @@ where
     // workspace forbids (`unsafe_code = "forbid"`).
     #[cfg(windows)]
     {
+        let approved_src = plan.source_sector_geometry.ok_or_else(|| {
+            PortableOsError::SafetyViolation(
+                "Approved plan is missing required source sector geometry.".to_string(),
+            )
+        })?;
+        let approved_dst = plan.target_sector_geometry.ok_or_else(|| {
+            PortableOsError::SafetyViolation(
+                "Approved plan is missing required target sector geometry.".to_string(),
+            )
+        })?;
         let src_geom = query_disk_sector_geometry(src_final.fingerprint.disk_number)?;
         let dst_geom = query_disk_sector_geometry(dst_final.fingerprint.disk_number)?;
         let _ = validate_sector_geometry_compatibility(src_geom, dst_geom)?;
-        if let Some(approved_src) = plan.source_sector_geometry {
-            if src_geom != approved_src {
-                return Err(PortableOsError::DiskIdentityMismatch(format!(
-                    "Source sector geometry drifted after approval (approved {}B/{}B, live {}B/{}B).",
-                    approved_src.logical_sector_size,
-                    approved_src.physical_sector_size,
-                    src_geom.logical_sector_size,
-                    src_geom.physical_sector_size
-                )));
-            }
+        if src_geom != approved_src {
+            return Err(PortableOsError::DiskIdentityMismatch(format!(
+                "Source sector geometry drifted after approval (approved {}B/{}B, live {}B/{}B).",
+                approved_src.logical_sector_size,
+                approved_src.physical_sector_size,
+                src_geom.logical_sector_size,
+                src_geom.physical_sector_size
+            )));
         }
-        if let Some(approved_dst) = plan.target_sector_geometry {
-            if dst_geom != approved_dst {
-                return Err(PortableOsError::DiskIdentityMismatch(format!(
-                    "Target sector geometry drifted after approval (approved {}B/{}B, live {}B/{}B).",
-                    approved_dst.logical_sector_size,
-                    approved_dst.physical_sector_size,
-                    dst_geom.logical_sector_size,
-                    dst_geom.physical_sector_size
-                )));
-            }
+        if dst_geom != approved_dst {
+            return Err(PortableOsError::DiskIdentityMismatch(format!(
+                "Target sector geometry drifted after approval (approved {}B/{}B, live {}B/{}B).",
+                approved_dst.logical_sector_size,
+                approved_dst.physical_sector_size,
+                dst_geom.logical_sector_size,
+                dst_geom.physical_sector_size
+            )));
         }
     }
     let src_post_open = storage.revalidate_identity(&src_final.fingerprint)?;
@@ -1408,6 +1470,7 @@ where
         target_sha256,
         copy_verified,
         layout_verified,
+        boot_verified: false,
         verification_passed,
         gpt_relocation,
         post_clone_partition_count: post_count,
@@ -1839,5 +1902,40 @@ mod tests {
             |_| {},
         );
         assert!(matches!(err, Err(PortableOsError::SafetyViolation(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_executor_rejects_missing_sector_geometry_and_plan_id_binds_content() {
+        let storage = portableos_storage::SimulatedStorageBackend::default();
+        let cap = 1024 * 1024 * 1024;
+        let src = mk_disk(0, "uid-s", cap, PartitionStyle::Gpt, false, false);
+        let dst_a = mk_disk(1, "uid-d-a", cap, PartitionStyle::Gpt, false, false);
+        let dst_b = mk_disk(1, "uid-d-b", cap * 2, PartitionStyle::Gpt, false, false);
+        let mut plan_a = build_raw_disk_clone_plan(&src, &dst_a, offline_env(), true).unwrap();
+        let plan_b = build_raw_disk_clone_plan(&src, &dst_b, offline_env(), true).unwrap();
+
+        assert!(plan_a.plan_id.starts_with("raw-clone-d0-to-d1-"));
+        assert_ne!(
+            plan_a.plan_id, plan_b.plan_id,
+            "same disk numbers with different identity/capacity must produce distinct plan IDs"
+        );
+
+        // Simulate a stale/tampered plan missing approved sector geometry.
+        plan_a.source_sector_geometry = None;
+        plan_a.target_sector_geometry = None;
+        let err = execute_raw_disk_clone_real(
+            &storage,
+            &plan_a,
+            &plan_a.confirmation_phrase,
+            true,
+            true,
+            None,
+            |_| {},
+        );
+        assert!(
+            matches!(err, Err(PortableOsError::SafetyViolation(ref m)) if m.contains("sector geometry")),
+            "expected missing sector geometry rejection, got {err:?}"
+        );
     }
 }

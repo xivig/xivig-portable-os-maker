@@ -1154,13 +1154,22 @@ export function CloneMigrateView() {
                     : "Copy Unverified"}
               </span>
               {!rawReport.dryRun && (
-                <span
-                  className={`xv-badge xv-cm-pill-sm ${
-                    rawReport.layoutVerified ? "xv-badge--safe" : "xv-badge--danger"
-                  }`}
-                >
-                  {rawReport.layoutVerified ? "Layout Verified" : "Layout Failed"}
-                </span>
+                <>
+                  <span
+                    className={`xv-badge xv-cm-pill-sm ${
+                      rawReport.layoutVerified ? "xv-badge--safe" : "xv-badge--danger"
+                    }`}
+                  >
+                    {rawReport.layoutVerified ? "Layout Verified" : "Layout Failed"}
+                  </span>
+                  <span
+                    className={`xv-badge xv-cm-pill-sm ${
+                      rawReport.bootVerified ? "xv-badge--safe" : "xv-badge--warn"
+                    }`}
+                  >
+                    {rawReport.bootVerified ? "Boot Verified" : "Boot Unverified"}
+                  </span>
+                </>
               )}
             </div>
           </div>

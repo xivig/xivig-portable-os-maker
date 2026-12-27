@@ -61,14 +61,25 @@ export function WindowsOobeOptionsCard({
   const handleGeneratePassword = () => {
     const alphabet =
       "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*-_";
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    const pwd = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+    // Rejection sampling eliminates modulo bias when mapping CSPRNG bytes to the alphabet.
+    const limit = Math.floor(256 / alphabet.length) * alphabet.length;
+    const chars: string[] = [];
+    const buf = new Uint8Array(32);
+    while (chars.length < 16) {
+      crypto.getRandomValues(buf);
+      for (let i = 0; i < buf.length && chars.length < 16; i += 1) {
+        const b = buf[i];
+        if (b !== undefined && b < limit) {
+          const ch = alphabet[b % alphabet.length];
+          if (ch !== undefined) chars.push(ch);
+        }
+      }
+    }
     setShowPassword(true);
     onChange({
       ...value,
       allowBlankPassword: false,
-      localAccountPassword: pwd,
+      localAccountPassword: chars.join(""),
     });
   };
 
@@ -187,10 +198,24 @@ export function WindowsOobeOptionsCard({
               className="btn btn-sm btn-outline-primary py-0 px-2"
               disabled={disabled}
               onClick={handleGeneratePassword}
-              title="Generate a random 16-character one-time password"
+              title="Generate an unbiased random 16-character one-time password"
             >
               Generate
             </button>
+            {value.localAccountPassword && (
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary py-0 px-2"
+                disabled={disabled}
+                onClick={() => {
+                  setShowPassword(false);
+                  onChange({ ...value, localAccountPassword: "" });
+                }}
+                title="Clear password from memory"
+              >
+                Clear
+              </button>
+            )}
             <label className="form-check small d-flex align-items-center gap-1 mb-0" style={{ cursor: disabled ? "not-allowed" : "pointer" }}>
               <input
                 id={`${idPrefix}-oobe-blank-ack`}

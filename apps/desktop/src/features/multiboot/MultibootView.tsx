@@ -395,7 +395,12 @@ export function MultibootView() {
       setStatus(report.driveStatus);
       void refreshAuditData();
       if (report.failedCount === 0) {
-        if (!dryRun) setQueue([]);
+        if (!dryRun) {
+          setQueue([]);
+          setOobeState((prev) =>
+            prev.localAccountPassword ? { ...prev, localAccountPassword: "" } : prev
+          );
+        }
         await showDeploySuccessAlert(
           dryRun ? "Multiboot Dry-Run Passed" : "Multiboot Images Added",
           `${report.addedCount} added, ${report.skippedCount} skipped on ${report.driveRoot}.`
