@@ -1057,7 +1057,58 @@ impl RealWindowsCommandRunner {
     }
 
     /// Cancellable variant allowing immediate user abort via `ActiveJobCancel`.
+    /// Automatically refreshes a stale Windows Virtual Disk Service (VDS) cache with a read-only
+    /// `diskpart RESCAN` and retries **once** if `diskpart.exe` fails with `VDS_E_OBJECT_OUT_OF_DATE`
+    /// (`-2147211946` / `0x80042556`) **before** any mutating directive has completed.
     pub fn execute_streaming_cancellable<F>(
+        &mut self,
+        cmd: &PlannedCommand,
+        cancel: Option<&ActiveJobCancel>,
+        on_progress: &mut F,
+    ) -> Result<String, PortableOsError>
+    where
+        F: FnMut(ProgressUpdate),
+    {
+        match self.execute_streaming_cancellable_once(cmd, cancel, on_progress) {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                let msg = err.to_string();
+                let is_diskpart = cmd.program.eq_ignore_ascii_case("diskpart.exe");
+                if is_diskpart
+                    && !cancel.is_some_and(|c| c.is_cancelled())
+                    && is_diskpart_stale_vds_cache_text(&msg)
+                    && !diskpart_already_mutated_disk(&msg)
+                {
+                    tracing::warn!(
+                        stage = %cmd.stage,
+                        "DiskPart reported stale VDS cache (0x80042556); running read-only RESCAN and retrying once"
+                    );
+                    on_progress(ProgressUpdate {
+                        stage: cmd.stage.clone(),
+                        program: cmd.program.clone(),
+                        stage_percent: Some(25.0),
+                        message: "Windows VDS cache was out of date — running diskpart RESCAN and retrying once…".to_string(),
+                    });
+                    if let Err(rescan_err) = run_diskpart_rescan() {
+                        return Err(PortableOsError::StorageReadError(format!(
+                            "{msg} (Auto-RESCAN failed: {rescan_err})"
+                        )));
+                    }
+                    // Retry the exact same approved, hash-verified script once.
+                    return self
+                        .execute_streaming_cancellable_once(cmd, cancel, on_progress)
+                        .map_err(|retry_err| {
+                            PortableOsError::StorageReadError(format!(
+                                "{retry_err} (Hint: VDS cache remained stale after auto-RESCAN. Click Refresh Disks, restart the Virtual Disk service, or reboot and retry.)"
+                            ))
+                        });
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_streaming_cancellable_once<F>(
         &mut self,
         cmd: &PlannedCommand,
         cancel: Option<&ActiveJobCancel>,
@@ -1402,6 +1453,62 @@ impl RealWindowsCommandRunner {
             tail
         })
     }
+}
+
+fn is_diskpart_stale_vds_cache_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.contains("-2147211946")
+        || lower.contains("0x80042556")
+        || lower.contains("service's cache has become corrupt")
+        || lower.contains("referenced an object which is not up-to-date")
+}
+
+fn diskpart_already_mutated_disk(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "succeeded in cleaning",
+        "successfully formatted",
+        "successfully created",
+        "successfully deleted",
+        "successfully converted",
+        "successfully assigned",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn run_diskpart_rescan() -> Result<(), String> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "xivig-diskpart-rescan-{}-{nonce}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, "rescan\r\nexit\r\n")
+        .map_err(|e| format!("failed writing rescan script: {e}"))?;
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let exe_path = PathBuf::from(system_root)
+        .join("System32")
+        .join("diskpart.exe");
+    let mut cmd = Command::new(&exe_path);
+    cmd.args(["/s", &tmp.to_string_lossy()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output();
+    let _ = std::fs::remove_file(&tmp);
+    let out = out.map_err(|e| format!("failed launching diskpart.exe rescan: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "diskpart rescan exited with code {}",
+            out.status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(())
 }
 
 /// Parses the `FAILED` file count (column 5 of 6) from Robocopy's final `Files :` summary line.
@@ -1876,5 +1983,20 @@ mod tests {
             only_benign_appexeclink_failures_with(&dup_lines, &summary, |_| false),
             None
         );
+    }
+
+    #[test]
+    fn detects_stale_vds_cache_and_guards_against_retrying_mutated_disks() {
+        let stale = "`diskpart.exe` failed (exit -2147211946): Disk 0 is now the selected disk. Virtual Disk Service error: The service's cache has become corrupt. DiskPart has referenced an object which is not up-to-date.";
+        assert!(is_diskpart_stale_vds_cache_text(stale));
+        assert!(!diskpart_already_mutated_disk(stale));
+
+        let mutated = "DiskPart succeeded in cleaning the disk. Virtual Disk Service error: The service's cache has become corrupt.";
+        assert!(is_diskpart_stale_vds_cache_text(mutated));
+        assert!(diskpart_already_mutated_disk(mutated));
+
+        assert!(!is_diskpart_stale_vds_cache_text(
+            "`diskpart.exe` failed (exit 5): Access is denied."
+        ));
     }
 }

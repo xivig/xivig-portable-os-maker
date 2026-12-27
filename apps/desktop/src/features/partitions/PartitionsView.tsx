@@ -1012,7 +1012,7 @@ export function PartitionsView() {
             <span className="small xv-text-secondary">
               {dryRun
                 ? "Dry-Run validates the DiskPart script without modifying the disk."
-                : `Destructive · executes ${plan.summary} on Disk ${plan.targetFingerprint.diskNumber}.`}
+                : `Destructive · ${plan.summary}.`}
             </span>
             <button
               type="button"

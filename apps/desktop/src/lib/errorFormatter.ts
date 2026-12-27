@@ -164,6 +164,25 @@ export function formatErrorDetails(raw: string): FormattedError {
     };
   }
 
+  // 3.5. DiskPart stale Virtual Disk Service (VDS) cache (0x80042556 / -2147211946)
+  if (
+    /-2147211946|0x80042556|cache has become corrupt|object which is not up-to-date/i.test(
+      body
+    )
+  ) {
+    pills.push({ label: "Exit -2147211946", tone: "danger" });
+    pills.push({ label: "VDS 0x80042556", tone: "warn" });
+    return {
+      title: "Virtual Disk Service Cache Out of Date",
+      summary:
+        "Windows DiskPart reported a stale Virtual Disk Service cache after recent disk changes (no partition layout was corrupted).",
+      recommendation:
+        "Click Refresh Disks and retry (v1.3.20+ automatically runs a read-only diskpart RESCAN and retries once). If it persists, restart the Virtual Disk service or reboot.",
+      pills,
+      details: trimmed,
+    };
+  }
+
   // 4. Generic BCDBoot / DiskPart / worker errors
   const toolMatch = /`?([a-z0-9_-]+\.exe)`?\s+failed\s*\(exit\s*(-?\d+)\)/i.exec(body);
   if (toolMatch) {

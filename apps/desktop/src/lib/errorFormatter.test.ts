@@ -38,4 +38,16 @@ describe("formatErrorDetails", () => {
     expect(f.pills.map((p) => p.label)).toContain("ERROR 32");
     expect(f.recommendation).toContain("Volume Shadow Copy");
   });
+
+  it("formats DiskPart stale VDS cache (0x80042556) errors cleanly", () => {
+    const raw =
+      "storage-read-error: Failed to read storage metadata: `diskpart.exe` failed (exit -2147211946): " +
+      "Disk 0 is now the selected disk. Virtual Disk Service error: The service's cache has become corrupt. " +
+      "DiskPart has referenced an object which is not up-to-date.";
+    const f = formatErrorDetails(raw);
+    expect(f.title).toBe("Virtual Disk Service Cache Out of Date");
+    expect(f.pills.map((p) => p.label)).toContain("Exit -2147211946");
+    expect(f.pills.map((p) => p.label)).toContain("VDS 0x80042556");
+    expect(f.recommendation).toContain("RESCAN");
+  });
 });

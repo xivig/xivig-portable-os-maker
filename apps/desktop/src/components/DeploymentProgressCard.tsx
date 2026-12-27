@@ -5,6 +5,7 @@ import {
   parseTransferMetrics,
   type TransferStatusKind,
 } from "../lib/transferTelemetry";
+import { FormattedErrorCard } from "./FormattedErrorCard";
 import type { DeploymentProgressEvent } from "../types";
 
 const MAX_SPEED_SAMPLES = 40;
@@ -562,19 +563,23 @@ export function DeploymentProgressCard({
         </div>
       )}
 
-      {/* Live console readout */}
-      <div
-        className={`xv-deploy-log font-monospace small ${
-          isError ? "xv-deploy-log--error" : "xv-text-secondary"
-        }`}
-      >
-        <span className="xv-deploy-log-prompt" aria-hidden="true">
-          {isError ? "!" : isDone ? "✓" : "›"}
-        </span>
-        <span style={{ overflowWrap: "anywhere", minWidth: 0 }}>
-          {progress?.message ?? "Preparing deployment pipeline…"}
-        </span>
-      </div>
+      {/* Live console readout or structured error card */}
+      {isError && progress?.error ? (
+        <FormattedErrorCard raw={progress.error} compact />
+      ) : (
+        <div
+          className={`xv-deploy-log font-monospace small ${
+            isError ? "xv-deploy-log--error" : "xv-text-secondary"
+          }`}
+        >
+          <span className="xv-deploy-log-prompt" aria-hidden="true">
+            {isError ? "!" : isDone ? "✓" : "›"}
+          </span>
+          <span style={{ overflowWrap: "anywhere", minWidth: 0 }}>
+            {progress?.message ?? "Preparing deployment pipeline…"}
+          </span>
+        </div>
+      )}
     </div>
   );
 }
