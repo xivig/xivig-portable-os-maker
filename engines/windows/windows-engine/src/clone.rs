@@ -964,7 +964,8 @@ impl VssSnapshotGuard {
         let ps = format!(
             "$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{{ Volume = '{drive}\\'; Context = 'ClientAccessible' }} -ErrorAction Stop; \
              if ($r.ReturnValue -ne 0) {{ throw \"VSS Create returned $($r.ReturnValue)\" }}; \
-             $s = Get-CimInstance -ClassName Win32_ShadowCopy -Filter \"ID='$($r.ShadowID)'\" -ErrorAction Stop; \
+             $s = Get-CimInstance -ClassName Win32_ShadowCopy -ErrorAction Stop | Where-Object {{ $_.ID -eq $r.ShadowID }} | Select-Object -First 1; \
+             if (-not $s) {{ throw \"Created VSS shadow $($r.ShadowID) not found\" }}; \
              [Console]::Out.Write(\"$($s.ID)|$($s.DeviceObject)\")"
         );
         let out = std::process::Command::new(
@@ -995,28 +996,18 @@ impl VssSnapshotGuard {
             .unwrap_or(0);
         let link_path = std::env::temp_dir().join(format!("xivig-vss-{nanos}"));
         let target_with_slash = format!(r"{device_obj}\");
-        let link_str = link_path.to_string_lossy().to_string();
-        let mk = std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/d", &link_str, &target_with_slash])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let mk = std::os::windows::fs::symlink_dir(&target_with_slash, &link_path);
         match mk {
-            Ok(res) if res.status.success() => Ok(Some(Self {
+            Ok(()) => Ok(Some(Self {
                 shadow_id,
                 link_path,
             })),
-            Ok(res) => {
-                let err_txt = String::from_utf8_lossy(&res.stderr).trim().to_string();
-                Self::delete_shadow(&shadow_id);
-                Err(format!(
-                    "Failed mounting VSS symlink `{link_str}`: {err_txt}"
-                ))
-            }
             Err(e) => {
                 Self::delete_shadow(&shadow_id);
-                Err(format!("Failed spawning mklink for VSS mount: {e}"))
+                Err(format!(
+                    "Failed mounting VSS symlink `{}`: {e}",
+                    link_path.display()
+                ))
             }
         }
     }
@@ -1034,7 +1025,7 @@ impl VssSnapshotGuard {
             return;
         };
         let ps = format!(
-            "Get-CimInstance -ClassName Win32_ShadowCopy -Filter \"ID='{id}'\" -ErrorAction SilentlyContinue | Remove-CimInstance -ErrorAction SilentlyContinue"
+            "Get-CimInstance -ClassName Win32_ShadowCopy -ErrorAction SilentlyContinue | Where-Object {{ $_.ID -eq '{id}' }} | Remove-CimInstance -ErrorAction SilentlyContinue"
         );
         let _ = std::process::Command::new(
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
