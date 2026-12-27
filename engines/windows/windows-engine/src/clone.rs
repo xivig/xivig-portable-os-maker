@@ -940,22 +940,173 @@ fn rewrite_robocopy_source(cmd: &mut PlannedCommand, vss_mount_path: &str) {
     }
 }
 
-/// Durable ownership record persisted before mounting a Xivig-owned VSS shadow copy so
-/// stale snapshots can be safely reconciled after crash, forced kill, or power loss without
-/// ever touching arbitrary system shadow copies.
+/// Authenticated ownership record persisted with mandatory ACLs and `sync_all()` inside
+/// `%ProgramData%\XivigOSStudio\vss-records` before mounting a Xivig-owned VSS shadow copy.
+/// Reconciliation verifies HMAC-SHA256 using the Admin/SYSTEM-only key, rejects reparse points,
+/// ignores `active_instance_id` (avoiding PID reuse races), and checks `DeviceObject` equality
+/// in PowerShell before deleting any shadow copy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VssOwnershipRecord {
     operation_id: String,
     shadow_id: String,
     source_volume: String,
+    device_object: String,
     mount_path: String,
     created_unix_secs: u64,
+    worker_instance_id: String,
     worker_pid: u32,
+    mac_hex: String,
 }
 
 fn vss_records_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("xivig-vss-records")
+    #[cfg(windows)]
+    {
+        if let Ok(pd) = std::env::var("ProgramData") {
+            let trimmed = pd.trim();
+            if !trimmed.is_empty() {
+                return std::path::PathBuf::from(trimmed)
+                    .join("XivigOSStudio")
+                    .join("vss-records");
+            }
+        }
+        std::path::PathBuf::from(r"C:\ProgramData\XivigOSStudio\vss-records")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::temp_dir().join("xivig-vss-records")
+    }
+}
+
+fn vss_records_key_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("vss-records.key")
+}
+
+#[cfg(windows)]
+fn reject_vss_reparse_point(path: &std::path::Path, label: &str) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "Failed inspecting {label} `{}`: {e}",
+                path.display()
+            ))
+        }
+    };
+    if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(format!(
+            "Refusing symlink/reparse point at {label} `{}`.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn restrict_vss_admin_system_acl(path: &std::path::Path, is_dir: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let target = path.to_string_lossy().to_string();
+    let grant_sys = if is_dir {
+        "*S-1-5-18:(OI)(CI)F"
+    } else {
+        "*S-1-5-18:F"
+    };
+    let grant_adm = if is_dir {
+        "*S-1-5-32-544:(OI)(CI)F"
+    } else {
+        "*S-1-5-32-544:F"
+    };
+    let out = std::process::Command::new("icacls.exe")
+        .args([&target, "/inheritance:r", "/grant:r", grant_sys, grant_adm])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed invoking icacls for VSS path `{target}`: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "Failed securing VSS path `{target}` with SYSTEM/Administrators ACL (exit {:?}): {err}",
+            out.status.code()
+        ));
+    }
+    Ok(())
+}
+
+fn parse_vss_key_32(hex: &str) -> Result<[u8; 32], String> {
+    let t = hex.trim();
+    if t.len() != 64 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("VSS records HMAC key must be exactly 64 hex chars.".to_string());
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&t[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "Invalid hex byte in VSS records key.".to_string())?;
+    }
+    Ok(out)
+}
+
+fn compute_vss_record_mac(key: &[u8; 32], rec: &VssOwnershipRecord) -> String {
+    let payload = format!(
+        "xv-vss-rec-v1|{}|{}|{}|{}|{}|{}|{}|{}",
+        rec.operation_id,
+        rec.shadow_id,
+        rec.source_volume,
+        rec.device_object,
+        rec.mount_path,
+        rec.created_unix_secs,
+        rec.worker_instance_id,
+        rec.worker_pid,
+    );
+    portableos_core::hmac_sha256_hex(key, payload.as_bytes())
+}
+
+fn verify_vss_record_authentic(key: &[u8; 32], rec: &VssOwnershipRecord) -> bool {
+    let expected = compute_vss_record_mac(key, rec);
+    portableos_core::constant_time_eq(
+        &expected.to_ascii_lowercase(),
+        &rec.mac_hex.trim().to_ascii_lowercase(),
+    )
+}
+
+#[cfg(windows)]
+fn load_or_create_vss_key(
+    dir: &std::path::Path,
+    create_if_missing: bool,
+) -> Result<Option<[u8; 32]>, String> {
+    use std::io::Write as _;
+    reject_vss_reparse_point(dir, "VSS records dir")?;
+    let key_path = vss_records_key_path(dir);
+    reject_vss_reparse_point(&key_path, "VSS records key")?;
+    if key_path.is_file() {
+        let raw = std::fs::read_to_string(&key_path)
+            .map_err(|e| format!("Failed reading VSS records key: {e}"))?;
+        return Ok(Some(parse_vss_key_32(&raw)?));
+    }
+    if !create_if_missing {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed creating VSS records dir `{}`: {e}", dir.display()))?;
+    restrict_vss_admin_system_acl(dir, true)?;
+    let key_hex = portableos_core::csprng_hex::<32>()
+        .map_err(|e| format!("Failed generating VSS HMAC key: {e}"))?;
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&key_path)
+        .map_err(|e| format!("Failed creating VSS records key: {e}"))?;
+    f.write_all(key_hex.as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| format!("Failed flushing VSS records key: {e}"))?;
+    drop(f);
+    restrict_vss_admin_system_acl(&key_path, false)?;
+    Ok(Some(parse_vss_key_32(&key_hex)?))
 }
 
 fn is_valid_vss_mount_path(path: &std::path::Path) -> bool {
@@ -987,18 +1138,37 @@ fn verify_critical_windows_hives(os_letter: char) -> Result<(), PortableOsError>
 }
 
 /// Safely reconciles orphaned Xivig-owned VSS snapshots left behind by a previous crashed worker.
-/// Never touches arbitrary system snapshots — strictly checks record schema, GUID format,
-/// `xivig-vss-` mount basename, and `worker_pid != current_pid`.
+/// Never touches arbitrary system snapshots — requires Admin/SYSTEM-ACL dir, rejects reparse
+/// points, verifies HMAC-SHA256 against the protected key, skips `active_instance_id`, and
+/// checks `DeviceObject` equality before deleting any shadow copy.
 #[cfg(windows)]
-fn reconcile_stale_vss_snapshots() {
+fn reconcile_stale_vss_snapshots(active_instance_id: &str) {
     let dir = vss_records_dir();
+    if !dir.exists() {
+        return;
+    }
+    if let Err(e) = reject_vss_reparse_point(&dir, "VSS records dir") {
+        tracing::warn!(error = %e, "Aborting stale VSS reconciliation");
+        return;
+    }
+    let key = match load_or_create_vss_key(&dir, false) {
+        Ok(Some(k)) => k,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "Aborting stale VSS reconciliation — key unavailable");
+            return;
+        }
+    };
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
-    let my_pid = std::process::id();
     for entry in entries.flatten() {
         let rec_path = entry.path();
         if rec_path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Err(e) = reject_vss_reparse_point(&rec_path, "VSS ownership record") {
+            tracing::warn!(error = %e, "Skipping unsafe VSS record");
             continue;
         }
         let Ok(raw) = std::fs::read_to_string(&rec_path) else {
@@ -1008,10 +1178,20 @@ fn reconcile_stale_vss_snapshots() {
             tracing::warn!(path = %rec_path.display(), "Skipping malformed VSS ownership record during reconciliation");
             continue;
         };
-        if rec.worker_pid == my_pid {
+        if !verify_vss_record_authentic(&key, &rec) {
+            tracing::warn!(
+                path = %rec_path.display(),
+                "Refusing unauthenticated/forged VSS ownership record during reconciliation"
+            );
+            continue;
+        }
+        if rec.worker_instance_id == active_instance_id {
             continue;
         }
         let Some(valid_id) = validate_vss_shadow_id(&rec.shadow_id) else {
+            continue;
+        };
+        let Some(valid_dev) = validate_vss_device_object(&rec.device_object) else {
             continue;
         };
         let mount = std::path::PathBuf::from(&rec.mount_path);
@@ -1020,8 +1200,10 @@ fn reconcile_stale_vss_snapshots() {
                 tracing::warn!(path = %mount.display(), error = %e, "Failed removing stale VSS mount symlink");
             }
         }
-        VssSnapshotGuard::delete_shadow(&valid_id);
-        let _ = std::fs::remove_file(&rec_path);
+        VssSnapshotGuard::delete_shadow(&valid_id, &valid_dev);
+        if let Err(e) = std::fs::remove_file(&rec_path) {
+            tracing::warn!(path = %rec_path.display(), error = %e, "Failed removing reconciled VSS record");
+        }
     }
 }
 
@@ -1031,10 +1213,11 @@ fn reconcile_stale_vss_snapshots() {
 /// `ERROR 32 (being used by another process)` or `ERROR: RETRY LIMIT EXCEEDED`.
 ///
 /// Always removes ONLY the symlink via `fs::remove_dir` (never `remove_dir_all`!) and deletes
-/// the exact validated `ShadowID` on drop. Also persists a durable `VssOwnershipRecord` for
-/// crash-resilient stale-snapshot reconciliation on next run.
+/// the exact validated `(ShadowID, DeviceObject)` on drop. Fails closed if the secured,
+/// HMAC-authenticated `VssOwnershipRecord` cannot be persisted before mounting.
 struct VssSnapshotGuard {
     shadow_id: String,
+    device_object: String,
     link_path: std::path::PathBuf,
     record_path: std::path::PathBuf,
 }
@@ -1049,12 +1232,20 @@ impl VssSnapshotGuard {
         operation_id: &str,
         source_os_drive: &str,
     ) -> Result<Option<Self>, String> {
+        use std::io::Write as _;
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if !is_live_host_system_drive(source_os_drive) {
             return Ok(None);
         }
-        reconcile_stale_vss_snapshots();
+        let instance_id = portableos_core::csprng_hex::<16>()
+            .map_err(|e| format!("Failed generating VSS worker instance nonce: {e}"))?;
+        reconcile_stale_vss_snapshots(&instance_id);
+
+        let rec_dir = vss_records_dir();
+        let key = load_or_create_vss_key(&rec_dir, true)?
+            .ok_or_else(|| "VSS records HMAC key could not be initialized.".to_string())?;
+
         let drive = source_os_drive
             .trim()
             .trim_end_matches('\\')
@@ -1093,32 +1284,55 @@ impl VssSnapshotGuard {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let link_path = std::env::temp_dir().join(format!("xivig-vss-{nanos}"));
-        let rec_dir = vss_records_dir();
-        let _ = std::fs::create_dir_all(&rec_dir);
         let record_path = rec_dir.join(format!("{nanos}.json"));
-        let ownership = VssOwnershipRecord {
+        let mut ownership = VssOwnershipRecord {
             operation_id: operation_id.to_string(),
             shadow_id: shadow_id.clone(),
             source_volume: drive,
+            device_object: device_obj.clone(),
             mount_path: link_path.to_string_lossy().to_string(),
             created_unix_secs: (nanos / 1_000_000_000) as u64,
+            worker_instance_id: instance_id,
             worker_pid: std::process::id(),
+            mac_hex: String::new(),
         };
-        if let Ok(json) = serde_json::to_string_pretty(&ownership) {
-            if let Err(e) = std::fs::write(&record_path, json) {
-                tracing::warn!(path = %record_path.display(), error = %e, "Failed persisting VSS ownership record");
-            }
+        ownership.mac_hex = compute_vss_record_mac(&key, &ownership);
+        let json = serde_json::to_string_pretty(&ownership).map_err(|e| {
+            Self::delete_shadow(&shadow_id, &device_obj);
+            format!("Failed serializing VSS ownership record: {e}")
+        })?;
+        // Fail closed: durable, flushed, ACL-restricted ownership record is MANDATORY before mounting.
+        if let Err(e) = (|| -> Result<(), String> {
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&record_path)
+                .map_err(|err| format!("open: {err}"))?;
+            f.write_all(json.as_bytes())
+                .and_then(|_| f.sync_all())
+                .map_err(|err| format!("flush: {err}"))?;
+            drop(f);
+            restrict_vss_admin_system_acl(&record_path, false)
+        })() {
+            let _ = std::fs::remove_file(&record_path);
+            Self::delete_shadow(&shadow_id, &device_obj);
+            return Err(format!(
+                "Failed persisting secured VSS ownership record `{}` ({e}); deleted snapshot.",
+                record_path.display()
+            ));
         }
+
         let target_with_slash = format!(r"{device_obj}\");
         let mk = std::os::windows::fs::symlink_dir(&target_with_slash, &link_path);
         match mk {
             Ok(()) => Ok(Some(Self {
                 shadow_id,
+                device_object: device_obj,
                 link_path,
                 record_path,
             })),
             Err(e) => {
-                Self::delete_shadow(&shadow_id);
+                Self::delete_shadow(&shadow_id, &device_obj);
                 let _ = std::fs::remove_file(&record_path);
                 Err(format!(
                     "Failed mounting VSS symlink `{}`: {e}",
@@ -1137,14 +1351,17 @@ impl VssSnapshotGuard {
     }
 
     #[cfg(windows)]
-    fn delete_shadow(shadow_id: &str) {
+    fn delete_shadow(shadow_id: &str, expected_device_object: &str) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let Some(id) = validate_vss_shadow_id(shadow_id) else {
             return;
         };
+        let Some(dev) = validate_vss_device_object(expected_device_object) else {
+            return;
+        };
         let ps = format!(
-            "Get-CimInstance -ClassName Win32_ShadowCopy -ErrorAction SilentlyContinue | Where-Object {{ $_.ID -eq '{id}' }} | Remove-CimInstance -ErrorAction SilentlyContinue"
+            "Get-CimInstance -ClassName Win32_ShadowCopy -ErrorAction SilentlyContinue | Where-Object {{ ($_.ID -eq '{id}') -and ($_.DeviceObject.TrimEnd('\\') -eq '{dev}') }} | Remove-CimInstance -ErrorAction SilentlyContinue"
         );
         let _ = std::process::Command::new(
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
@@ -1173,7 +1390,7 @@ impl Drop for VssSnapshotGuard {
             }
         }
         #[cfg(windows)]
-        Self::delete_shadow(&self.shadow_id);
+        Self::delete_shadow(&self.shadow_id, &self.device_object);
         if let Err(e) = std::fs::remove_file(&self.record_path) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
@@ -1334,9 +1551,9 @@ where
 
     let used_vss_snapshot = vss_guard.is_some();
     outputs.push(if used_vss_snapshot {
-        "Snapshot-backed migration: mirrored from temporary read-only Windows VSS snapshot; critical Registry hives verified.".to_string()
+        "Snapshot-backed migration (VSS used): critical Registry hive files present & non-empty (structural integrity, boot configuration, and cold boot require separate verification).".to_string()
     } else {
-        "Direct Robocopy fallback (NO VSS snapshot): critical Registry hives verified on target, but open application files may not be application-consistent. Use WinPE for strict offline migration.".to_string()
+        "Direct Robocopy fallback (NO VSS snapshot): critical Registry hive files present & non-empty, but open application files may not be consistent and bootability is not guaranteed. Use WinPE for strict offline migration.".to_string()
     });
 
     Ok(CloneExecutionReport {
@@ -2097,5 +2314,29 @@ mod tests {
         let dp_orig = dp.args.clone();
         rewrite_robocopy_source(&mut dp, r"C:\Temp\xivig-vss-test");
         assert_eq!(dp.args, dp_orig);
+
+        // VSS ownership records must authenticate with HMAC and reject forged/tampered fields.
+        let key_a = [0x33u8; 32];
+        let key_b = [0x44u8; 32];
+        let mut rec = VssOwnershipRecord {
+            operation_id: "op-1".to_string(),
+            shadow_id: "{12345678-1234-5678-9abc-def011223344}".to_string(),
+            source_volume: "C:".to_string(),
+            device_object: r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy12".to_string(),
+            mount_path: r"C:\Temp\xivig-vss-1".to_string(),
+            created_unix_secs: 1_700_000_000,
+            worker_instance_id: "abcd1234".to_string(),
+            worker_pid: 9999,
+            mac_hex: String::new(),
+        };
+        rec.mac_hex = compute_vss_record_mac(&key_a, &rec);
+        assert!(verify_vss_record_authentic(&key_a, &rec));
+        assert!(!verify_vss_record_authentic(&key_b, &rec));
+        let mut forged = rec.clone();
+        forged.shadow_id = "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".to_string();
+        assert!(!verify_vss_record_authentic(&key_a, &forged));
+        let mut forged_dev = rec;
+        forged_dev.device_object = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy99".to_string();
+        assert!(!verify_vss_record_authentic(&key_a, &forged_dev));
     }
 }

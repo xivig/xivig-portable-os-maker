@@ -57,17 +57,26 @@ pub struct DiskSectorGeometry {
 
 fn parse_gpt_guid_from_unique_id(unique_id: &str) -> Option<String> {
     let s = unique_id.trim();
+    let bytes = s.as_bytes();
     let zero_guid = "{00000000-0000-0000-0000-000000000000}";
-    if s.len() == 38
-        && s.starts_with('{')
-        && s.ends_with('}')
-        && s[1..37].chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-        && !s.eq_ignore_ascii_case(zero_guid)
-    {
-        Some(s.to_ascii_lowercase())
-    } else {
-        None
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return None;
     }
+    let body = &s[1..37];
+    let parts: Vec<&str> = body.split('-').collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let expected_lens = [8, 4, 4, 4, 12];
+    for (part, want_len) in parts.iter().zip(expected_lens.iter()) {
+        if part.len() != *want_len || !part.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    if s.eq_ignore_ascii_case(zero_guid) {
+        return None;
+    }
+    Some(s.to_ascii_lowercase())
 }
 
 fn parse_mbr_signature_from_unique_id(unique_id: &str) -> Option<u32> {
@@ -2550,5 +2559,48 @@ mod tests {
             None
         )
         .is_err());
+
+        // Strict 8-4-4-4-12 GUID parser regression checks.
+        assert_eq!(
+            parse_gpt_guid_from_unique_id("  {12345678-1234-5678-9ABC-DEF011223344}  "),
+            Some("{12345678-1234-5678-9abc-def011223344}".to_string())
+        );
+        assert!(parse_gpt_guid_from_unique_id("{12345678123456789abcdef011223344}").is_none());
+        assert!(parse_gpt_guid_from_unique_id("{1234567-81234-5678-9abc-def011223344}").is_none());
+        assert!(parse_gpt_guid_from_unique_id("{12345678-1234-5678-9abg-def011223344}").is_none());
+        assert!(parse_gpt_guid_from_unique_id("{00000000-0000-0000-0000-000000000000}").is_none());
+
+        // Mutating explicit identity fields MUST alter full plan_digest.
+        let src_g = mk_disk(
+            0,
+            "{11111111-2222-3333-4444-555555555555}",
+            cap,
+            PartitionStyle::Gpt,
+            false,
+            false,
+        );
+        let dst_g1 = mk_disk(
+            1,
+            "{66666666-7777-8888-9999-aaaaaaaaaaaa}",
+            cap,
+            PartitionStyle::Gpt,
+            false,
+            false,
+        );
+        let dst_g2 = mk_disk(
+            1,
+            "{bbbbbbbb-7777-8888-9999-aaaaaaaaaaaa}",
+            cap,
+            PartitionStyle::Gpt,
+            false,
+            false,
+        );
+        let pg1 = build_raw_disk_clone_plan(&src_g, &dst_g1, offline_env(), true).unwrap();
+        let pg2 = build_raw_disk_clone_plan(&src_g, &dst_g2, offline_env(), true).unwrap();
+        assert_ne!(pg1.plan_digest, pg2.plan_digest);
+        assert_eq!(
+            pg1.target_expected_gpt_guid.as_deref(),
+            Some("{66666666-7777-8888-9999-aaaaaaaaaaaa}")
+        );
     }
 }
