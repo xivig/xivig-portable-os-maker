@@ -923,23 +923,49 @@ pub fn verify_partition_operation_against_pre(
                     .as_deref()
                     .and_then(|s| s.trim().chars().next())
                     .map(|c| c.to_ascii_uppercase());
-                let matched = post_disk.partitions.iter().any(|post_p| {
-                    let post_letter = post_p
-                        .drive_letter
-                        .as_deref()
-                        .and_then(|s| s.trim().chars().next())
-                        .map(|c| c.to_ascii_uppercase());
-                    post_p.offset_bytes == pre_p.offset_bytes
-                        && post_p.size_bytes == pre_p.size_bytes
-                        && post_p.filesystem == pre_p.filesystem
-                        && post_letter == pre_letter
-                });
-                if !matched {
+                let pre_guid = pre_p
+                    .partition_guid
+                    .as_deref()
+                    .map(|g| g.trim().trim_matches(['{', '}']).to_ascii_uppercase())
+                    .filter(|g| !g.is_empty());
+                let matches: Vec<_> = post_disk
+                    .partitions
+                    .iter()
+                    .filter(|post_p| {
+                        let post_letter = post_p
+                            .drive_letter
+                            .as_deref()
+                            .and_then(|s| s.trim().chars().next())
+                            .map(|c| c.to_ascii_uppercase());
+                        let post_guid = post_p
+                            .partition_guid
+                            .as_deref()
+                            .map(|g| g.trim().trim_matches(['{', '}']).to_ascii_uppercase())
+                            .filter(|g| !g.is_empty());
+                        let guid_ok = match (&pre_guid, &post_guid) {
+                            (Some(pg), Some(qg)) => pg == qg,
+                            (Some(_), None) => false,
+                            _ => true,
+                        };
+                        post_p.offset_bytes == pre_p.offset_bytes
+                            && post_p.size_bytes == pre_p.size_bytes
+                            && post_p.filesystem == pre_p.filesystem
+                            && post_p.role == pre_p.role
+                            && post_letter == pre_letter
+                            && guid_ok
+                    })
+                    .collect();
+                if matches.len() != 1 {
                     return (
                         false,
                         format!(
-                            "Post-op mismatch: surviving Partition {:?} (offset={}, size={}, {:?}, letter={pre_letter:?}) was missing or mutated during DeletePartition({partition_number}).",
-                            pre_p.index, pre_p.offset_bytes, pre_p.size_bytes, pre_p.filesystem
+                            "Post-op mismatch: surviving Partition {:?} (offset={}, size={}, {:?}, role={:?}, guid={pre_guid:?}, letter={pre_letter:?}) matched {} post-op partition(s) (expected exactly 1).",
+                            pre_p.index,
+                            pre_p.offset_bytes,
+                            pre_p.size_bytes,
+                            pre_p.filesystem,
+                            pre_p.role,
+                            matches.len()
                         ),
                     );
                 }

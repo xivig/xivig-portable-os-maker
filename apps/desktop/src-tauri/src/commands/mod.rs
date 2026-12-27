@@ -2416,15 +2416,82 @@ pub async fn create_drive_backup(
     .map_err(|err| PortableOsError::StorageReadError(format!("backup create failed: {err}")))?
 }
 
-fn restore_tx_anchors_path() -> PathBuf {
+fn restore_tx_anchors_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("XivigOSStudio").join("restore-tx-anchors.jsonl")
+    base.join("XivigOSStudio")
 }
 
-/// Off-volume authenticated anchor linking a restore transaction's `tx-meta.json` SHA-256
-/// outside the removable destination volume (P0 Finding 3).
+fn restore_tx_anchors_path() -> PathBuf {
+    restore_tx_anchors_dir().join("restore-tx-anchors.jsonl")
+}
+
+fn restore_tx_anchor_key_path() -> PathBuf {
+    restore_tx_anchors_dir().join("restore-tx-anchor.key")
+}
+
+fn load_or_create_anchor_key() -> Result<[u8; 32], PortableOsError> {
+    use std::io::Write as _;
+    let path = restore_tx_anchor_key_path();
+    if path.is_file() {
+        let hex = std::fs::read_to_string(&path).map_err(|e| {
+            PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: cannot read anchor key `{}` ({e}).",
+                path.display()
+            ))
+        })?;
+        let trimmed = hex.trim();
+        if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: malformed off-volume anchor key `{}`.",
+                path.display()
+            )));
+        }
+        let mut out = [0u8; 32];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).map_err(|_| {
+                PortableOsError::SafetyViolation("Invalid hex byte in anchor key.".to_string())
+            })?;
+        }
+        return Ok(out);
+    }
+    let key_hex = portableos_core::csprng_hex::<32>()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            PortableOsError::StorageReadError(format!("anchor key dir create failed: {e}"))
+        })?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| PortableOsError::StorageReadError(format!("anchor key create failed: {e}")))?;
+    f.write_all(key_hex.as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| PortableOsError::StorageReadError(format!("anchor key flush failed: {e}")))?;
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    Ok(out)
+}
+
+fn compute_anchor_mac(key: &[u8; 32], anchor: &RestoreTxAnchor) -> String {
+    let payload = format!(
+        "xv-rst-anchor-v1|{}|{}|{}|{}|{}|{}",
+        anchor.operation_id,
+        anchor.target_root,
+        anchor.disk_unique_id,
+        anchor.meta_sha256.to_ascii_lowercase(),
+        anchor.journal_sha256.to_ascii_lowercase(),
+        anchor.created_utc
+    );
+    portableos_core::hmac_sha256_hex(key, payload.as_bytes())
+}
+
+/// HMAC-authenticated off-volume anchor binding BOTH `tx-meta.json` AND `journal.jsonl`
+/// SHA-256 digests outside the removable destination volume (Rev 7 P0-1 & P0-3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RestoreTxAnchor {
@@ -2432,18 +2499,22 @@ struct RestoreTxAnchor {
     target_root: String,
     disk_unique_id: String,
     meta_sha256: String,
+    journal_sha256: String,
     created_utc: String,
+    mac_hex: String,
 }
 
-fn persist_restore_tx_anchor(anchor: &RestoreTxAnchor) -> Result<(), PortableOsError> {
+fn persist_restore_tx_anchor(mut anchor: RestoreTxAnchor) -> Result<(), PortableOsError> {
     use std::io::Write as _;
+    let key = load_or_create_anchor_key()?;
+    anchor.mac_hex = compute_anchor_mac(&key, &anchor);
     let path = restore_tx_anchors_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             PortableOsError::StorageReadError(format!("anchor dir create failed: {e}"))
         })?;
     }
-    let mut line = serde_json::to_string(anchor)
+    let mut line = serde_json::to_string(&anchor)
         .map_err(|e| PortableOsError::ParseError(format!("anchor serialize failed: {e}")))?;
     line.push('\n');
     let mut f = std::fs::OpenOptions::new()
@@ -2459,31 +2530,63 @@ fn persist_restore_tx_anchor(anchor: &RestoreTxAnchor) -> Result<(), PortableOsE
 fn verify_restore_tx_anchor(
     operation_id: &str,
     live_meta_sha256: &str,
+    live_journal_sha256: &str,
 ) -> Result<(), PortableOsError> {
+    let key_path = restore_tx_anchor_key_path();
+    if !key_path.is_file() {
+        return Err(PortableOsError::SafetyViolation(
+            "RecoveryRequired: off-volume anchor key missing — refusing unauthenticated recovery."
+                .to_string(),
+        ));
+    }
+    let key = load_or_create_anchor_key()?;
     let path = restore_tx_anchors_path();
     let content = std::fs::read_to_string(&path).map_err(|e| {
         PortableOsError::SafetyViolation(format!(
-            "RecoveryRequired: off-volume restore anchor log missing/unreadable ({e}). Refusing unauthenticated tx-meta.json."
+            "RecoveryRequired: off-volume restore anchor log missing/unreadable ({e}). Refusing unauthenticated recovery."
         ))
     })?;
     for line in content.lines().rev() {
-        let Ok(anchor) = serde_json::from_str::<RestoreTxAnchor>(line.trim()) else {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
-        };
+        }
+        let anchor: RestoreTxAnchor = serde_json::from_str(trimmed).map_err(|e| {
+            PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: malformed off-volume anchor line ({e})."
+            ))
+        })?;
         if anchor.operation_id == operation_id {
-            if portableos_core::constant_time_eq(
+            let expected_mac = compute_anchor_mac(&key, &anchor);
+            if !portableos_core::constant_time_eq(
+                &expected_mac.to_ascii_lowercase(),
+                &anchor.mac_hex.trim().to_ascii_lowercase(),
+            ) {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: off-volume anchor HMAC verification FAILED for `{operation_id}` (tampered anchor)."
+                )));
+            }
+            if !portableos_core::constant_time_eq(
                 &anchor.meta_sha256.to_ascii_lowercase(),
                 &live_meta_sha256.to_ascii_lowercase(),
             ) {
-                return Ok(());
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: `tx-meta.json` SHA-256 does not match authenticated anchor for `{operation_id}`."
+                )));
             }
-            return Err(PortableOsError::SafetyViolation(format!(
-                "RecoveryRequired: tx-meta.json SHA-256 does not match off-volume anchor for `{operation_id}` (possible tampering)."
-            )));
+            if !portableos_core::constant_time_eq(
+                &anchor.journal_sha256.to_ascii_lowercase(),
+                &live_journal_sha256.to_ascii_lowercase(),
+            ) {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: `journal.jsonl` SHA-256 does not match authenticated anchor for `{operation_id}` (journal tampering detected)."
+                )));
+            }
+            return Ok(());
         }
     }
     Err(PortableOsError::SafetyViolation(format!(
-        "RecoveryRequired: no off-volume anchor record found for restore operation `{operation_id}`."
+        "RecoveryRequired: no authenticated off-volume anchor record found for restore operation `{operation_id}`."
     )))
 }
 
@@ -2594,12 +2697,14 @@ pub async fn scan_incomplete_restore_txs() -> Result<Vec<IncompleteRestoreTx>, P
 }
 
 /// Reconciles and recovers a single incomplete `.xivig-restore-tx-*` journal on `dst_drive_root`.
+/// Both scan-time digests (`expected_meta_sha256`, `expected_journal_sha256`) and the
+/// HMAC-authenticated off-volume anchor are MANDATORY (Rev 7 P0-1, P0-2, P0-3).
 #[tauri::command]
 pub async fn recover_restore_tx(
     dst_drive_root: String,
     tx_dir_name: String,
-    expected_meta_sha256: Option<String>,
-    expected_journal_sha256: Option<String>,
+    expected_meta_sha256: String,
+    expected_journal_sha256: String,
 ) -> Result<String, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
         if !tx_dir_name.starts_with(".xivig-restore-tx-")
@@ -2634,29 +2739,39 @@ pub async fn recover_restore_tx(
                 tx_dir.display()
             ))
         })?;
+        let exp_m = expected_meta_sha256.trim();
+        let exp_j = expected_journal_sha256.trim();
+        if exp_m.len() != 64 || !exp_m.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(PortableOsError::SafetyViolation(
+                "RecoveryRequired: missing or malformed mandatory `expected_meta_sha256` from recovery scan."
+                    .to_string(),
+            ));
+        }
+        if exp_j.len() != 64 || !exp_j.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(PortableOsError::SafetyViolation(
+                "RecoveryRequired: missing or malformed mandatory `expected_journal_sha256` from recovery scan."
+                    .to_string(),
+            ));
+        }
         let live_meta_sha = portableos_core::sha256_file_hex(&tx_dir.join("tx-meta.json"))?;
         let live_journal_sha = portableos_core::sha256_file_hex(&tx_dir.join("journal.jsonl"))?;
-        if let Some(ref exp_m) = expected_meta_sha256 {
-            if !portableos_core::constant_time_eq(
-                &live_meta_sha.to_ascii_lowercase(),
-                &exp_m.trim().to_ascii_lowercase(),
-            ) {
-                return Err(PortableOsError::SafetyViolation(
-                    "RecoveryRequired: `tx-meta.json` changed since recovery scan; rescan before recovering."
-                        .to_string(),
-                ));
-            }
+        if !portableos_core::constant_time_eq(
+            &live_meta_sha.to_ascii_lowercase(),
+            &exp_m.to_ascii_lowercase(),
+        ) {
+            return Err(PortableOsError::SafetyViolation(
+                "RecoveryRequired: `tx-meta.json` changed since recovery scan; rescan before recovering."
+                    .to_string(),
+            ));
         }
-        if let Some(ref exp_j) = expected_journal_sha256 {
-            if !portableos_core::constant_time_eq(
-                &live_journal_sha.to_ascii_lowercase(),
-                &exp_j.trim().to_ascii_lowercase(),
-            ) {
-                return Err(PortableOsError::SafetyViolation(
-                    "RecoveryRequired: `journal.jsonl` changed since recovery scan; rescan before recovering."
-                        .to_string(),
-                ));
-            }
+        if !portableos_core::constant_time_eq(
+            &live_journal_sha.to_ascii_lowercase(),
+            &exp_j.to_ascii_lowercase(),
+        ) {
+            return Err(PortableOsError::SafetyViolation(
+                "RecoveryRequired: `journal.jsonl` changed since recovery scan; rescan before recovering."
+                    .to_string(),
+            ));
         }
         let ch = root
             .to_string_lossy()
@@ -2683,10 +2798,8 @@ pub async fn recover_restore_tx(
             live_part_guid,
             Some(&root.to_string_lossy()),
         )?;
-        // Also verify against off-volume anchor when recorded!
-        if std::path::Path::new(&restore_tx_anchors_path()).is_file() {
-            verify_restore_tx_anchor(&meta.operation_id, &live_meta_sha)?;
-        }
+        // Rev 7 P0-1 & P0-3: Off-volume HMAC-authenticated anchor is ALWAYS mandatory (fail closed)!
+        verify_restore_tx_anchor(&meta.operation_id, &live_meta_sha, &live_journal_sha)?;
         let op_id = format!("rst-rec-{}", sample_timestamp_utc().replace(':', "-"));
         persist_operation_checkpoint_required(
             &op_id,
@@ -2851,16 +2964,21 @@ pub async fn restore_drive_backup(
                     // Record off-volume anchor for any retained tx-meta.json (e.g. cleanup-required).
                     if let Ok(tx_dirs) = scan_incomplete_restore_transactions(&root) {
                         for td in tx_dirs {
-                            if let Ok(sha) =
-                                portableos_core::sha256_file_hex(&td.join("tx-meta.json"))
-                            {
-                                let _ = persist_restore_tx_anchor(&RestoreTxAnchor {
+                            if let (Ok(m_sha), Ok(j_sha)) = (
+                                portableos_core::sha256_file_hex(&td.join("tx-meta.json")),
+                                portableos_core::sha256_file_hex(&td.join("journal.jsonl")),
+                            ) {
+                                if let Err(ae) = persist_restore_tx_anchor(RestoreTxAnchor {
                                     operation_id: binding.operation_id.clone(),
                                     target_root: binding.target_root.clone(),
                                     disk_unique_id: binding.disk_unique_id.clone(),
-                                    meta_sha256: sha,
+                                    meta_sha256: m_sha,
+                                    journal_sha256: j_sha,
                                     created_utc: sample_timestamp_utc(),
-                                });
+                                    mac_hex: String::new(),
+                                }) {
+                                    tracing::error!(error = %ae, "Failed persisting off-volume restore anchor");
+                                }
                             }
                         }
                     }
@@ -2910,16 +3028,21 @@ pub async fn restore_drive_backup(
                         for td in tx_dirs {
                             if let Ok(Some(m)) = read_restore_tx_metadata(&td) {
                                 if m.operation_id == binding.operation_id {
-                                    if let Ok(sha) =
-                                        portableos_core::sha256_file_hex(&td.join("tx-meta.json"))
-                                    {
-                                        let _ = persist_restore_tx_anchor(&RestoreTxAnchor {
+                                    if let (Ok(m_sha), Ok(j_sha)) = (
+                                        portableos_core::sha256_file_hex(&td.join("tx-meta.json")),
+                                        portableos_core::sha256_file_hex(&td.join("journal.jsonl")),
+                                    ) {
+                                        if let Err(ae) = persist_restore_tx_anchor(RestoreTxAnchor {
                                             operation_id: m.operation_id,
                                             target_root: m.target_root,
                                             disk_unique_id: m.disk_unique_id,
-                                            meta_sha256: sha,
+                                            meta_sha256: m_sha,
+                                            journal_sha256: j_sha,
                                             created_utc: sample_timestamp_utc(),
-                                        });
+                                            mac_hex: String::new(),
+                                        }) {
+                                            tracing::error!(error = %ae, "Failed persisting off-volume restore anchor after failure");
+                                        }
                                     }
                                 }
                             }
@@ -2972,5 +3095,31 @@ mod tests {
                 fixture.id
             );
         }
+    }
+
+    #[test]
+    fn anchor_mac_detects_tampered_meta_or_journal_and_wrong_key() {
+        let key_a = [0x11u8; 32];
+        let key_b = [0x22u8; 32];
+        let mut anchor = RestoreTxAnchor {
+            operation_id: "rst-1".to_string(),
+            target_root: r"E:\".to_string(),
+            disk_unique_id: "UID-1".to_string(),
+            meta_sha256: "a".repeat(64),
+            journal_sha256: "b".repeat(64),
+            created_utc: "unix:1700000000".to_string(),
+            mac_hex: String::new(),
+        };
+        anchor.mac_hex = compute_anchor_mac(&key_a, &anchor);
+        assert_eq!(anchor.mac_hex, compute_anchor_mac(&key_a, &anchor));
+        assert_ne!(anchor.mac_hex, compute_anchor_mac(&key_b, &anchor));
+
+        let mut tampered_j = anchor.clone();
+        tampered_j.journal_sha256 = "c".repeat(64);
+        assert_ne!(anchor.mac_hex, compute_anchor_mac(&key_a, &tampered_j));
+
+        let mut tampered_m = anchor.clone();
+        tampered_m.meta_sha256 = "d".repeat(64);
+        assert_ne!(anchor.mac_hex, compute_anchor_mac(&key_a, &tampered_m));
     }
 }

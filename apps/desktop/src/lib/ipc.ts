@@ -1181,14 +1181,14 @@ export async function scanIncompleteRestoreTxs(): Promise<IncompleteRestoreTx[]>
 export async function recoverRestoreTx(
   dstDriveRoot: string,
   txDirName: string,
-  expectedMetaSha256?: string | null,
-  expectedJournalSha256?: string | null
+  expectedMetaSha256: string,
+  expectedJournalSha256: string
 ): Promise<string> {
   return invoke<string>("recover_restore_tx", {
     dstDriveRoot,
     txDirName,
-    expectedMetaSha256: expectedMetaSha256 ?? null,
-    expectedJournalSha256: expectedJournalSha256 ?? null,
+    expectedMetaSha256,
+    expectedJournalSha256,
   });
 }
 

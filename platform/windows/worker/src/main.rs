@@ -555,7 +555,7 @@ fn run_request(
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
             )
             .inspect_err(|err| {
-                let _ = worker_persist_checkpoint(
+                if let Err(cp_err) = worker_persist_checkpoint(
                     request_id,
                     "windows-deploy",
                     None,
@@ -563,7 +563,9 @@ fn run_request(
                     OperationCheckpointKind::OperationFailed,
                     "Inspect target disk before retrying Windows deployment.",
                     Some(err.to_string()),
-                );
+                ) {
+                    eprintln!("worker-checkpoint-failure [windows-deploy/{request_id}]: {cp_err}");
+                }
             })?;
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
@@ -972,7 +974,7 @@ fn run_request(
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
             )
             .inspect_err(|err| {
-                let _ = worker_persist_checkpoint(
+                if let Err(cp_err) = worker_persist_checkpoint(
                     request_id,
                     "os-migration",
                     Some(&source.fingerprint),
@@ -980,7 +982,9 @@ fn run_request(
                     OperationCheckpointKind::OperationFailed,
                     "Target may be partially modified; inspect before retrying OS migration.",
                     Some(err.to_string()),
-                );
+                ) {
+                    eprintln!("worker-checkpoint-failure [os-migration/{request_id}]: {cp_err}");
+                }
             })?;
             worker_persist_checkpoint(
                 request_id,
@@ -1142,7 +1146,7 @@ fn run_request(
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
             )
             .inspect_err(|err| {
-                let _ = worker_persist_checkpoint(
+                if let Err(cp_err) = worker_persist_checkpoint(
                     request_id,
                     "partition-op",
                     None,
@@ -1150,7 +1154,9 @@ fn run_request(
                     OperationCheckpointKind::OperationFailed,
                     "Inspect disk layout before retrying partition operation.",
                     Some(err.to_string()),
-                );
+                ) {
+                    eprintln!("worker-checkpoint-failure [partition-op/{request_id}]: {cp_err}");
+                }
             })?;
             match storage.revalidate_identity(&disk.fingerprint) {
                 Ok(post_disk) => {
@@ -1207,7 +1213,7 @@ fn run_request(
                     report.verification_note = format!(
                         "Post-operation identity revalidation failed (RecoveryRequired): {err}"
                     );
-                    let _ = worker_persist_checkpoint(
+                    if let Err(cp_err) = worker_persist_checkpoint(
                         request_id,
                         "partition-op",
                         None,
@@ -1215,7 +1221,14 @@ fn run_request(
                         OperationCheckpointKind::OperationFailed,
                         "Post-op disk identity revalidation failed; manual inspection required.",
                         Some(report.verification_note.clone()),
-                    );
+                    ) {
+                        eprintln!(
+                            "worker-checkpoint-failure [partition-op-reval/{request_id}]: {cp_err}"
+                        );
+                        report.verification_note.push_str(&format!(
+                            " (Additionally failed persisting failure checkpoint: {cp_err})"
+                        ));
+                    }
                     return Err(PortableOsError::DiskIdentityMismatch(
                         report.verification_note,
                     ));

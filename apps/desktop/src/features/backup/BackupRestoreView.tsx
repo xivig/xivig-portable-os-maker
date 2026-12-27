@@ -160,6 +160,13 @@ export function BackupRestoreView() {
       reverseButtons: true,
     });
     if (!res.isConfirmed) return;
+    if (!tx.metaSha256 || !tx.journalSha256) {
+      await showErrorAlert(
+        "Missing Transaction Digests",
+        "This transaction is missing mandatory tx-meta.json or journal.jsonl SHA-256 digests from the scan (legacy or unreadable transaction). Manual inspection is required."
+      );
+      return;
+    }
     setRecoveringTx(`${tx.targetRoot}:${tx.txDirName}`);
     try {
       const msg = await recoverRestoreTx(

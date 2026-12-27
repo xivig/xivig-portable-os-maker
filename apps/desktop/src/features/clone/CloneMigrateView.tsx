@@ -343,17 +343,17 @@ export function CloneMigrateView() {
             <div className="col-md-6">
               <button
                 type="button"
-                className={`xv-mode-card p-2 px-3 ${mode === "disk-clone" ? "xv-mode-card--active" : ""}`}
-                aria-pressed={mode === "disk-clone"}
-                onClick={() => {
-                  setMode("disk-clone");
-                  setPlan(null);
-                  setReport(null);
-                }}
+                className="xv-mode-card p-2 px-3 opacity-50"
+                aria-pressed={false}
+                disabled
+                title="True sector/partition-aware Disk Clone (Gate 0.7) is hard-blocked in the backend until implemented."
               >
-                <div className="fw-semibold small mb-0">Multi-Target Used-Space Migration</div>
+                <div className="d-flex align-items-center justify-content-between gap-2">
+                  <span className="fw-semibold small mb-0">True Physical Disk Clone</span>
+                  <span className="xv-badge xv-badge--warn">Unavailable</span>
+                </div>
                 <div className="xv-text-secondary" style={{ fontSize: "0.75rem", lineHeight: 1.3 }}>
-                  Fans out file-level migration to multiple disks with isolated failure recovery.
+                  Sector/partition-aware cloning is pending Gate 0.7 (hard-blocked in backend).
                 </div>
               </button>
             </div>
