@@ -3,6 +3,11 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] - 2026-12-27
+### Changed
+- **Directional Capsule Steppers & Completion Checkmarks:** Upgraded segmented tab bars in Multiboot, Backup & Restore, and Partitions (plus all mode toggles) to elevated glass capsules with gradient active pills, directional chevron arrows (`›`), tabular count pills, and automatic emerald completion checkmarks (`✓`).
+- **Elite Category & Outcome Pills:** Replaced the remaining raw Bootstrap `badge` elements in Multiboot (`Installed Images` category column and `Last Batch` outcomes) with rounded, translucent tinted `.xv-cat-pill` and `.xv-dt-pill` badges tuned for both light and dark themes.
+
 ## [1.3.1] - 2026-12-27
 ### Changed
 - **Unified Elite Progress Bars:** Upgraded the Multiboot transfer card, shared `ActivityProgressBar` (Multiboot + Backup/Restore), True Physical Disk Clone progress, and Multi-Disk per-target progress cards to the same glowing gradient shimmer bar, pulsing status dot, single-row header, and monospace telemetry chips as `DeploymentProgressCard`.
