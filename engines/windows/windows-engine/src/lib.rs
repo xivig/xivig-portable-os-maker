@@ -482,7 +482,7 @@ where
 
 /// Checks whether the host's `C:\Windows\System32\bcdboot.exe` supports the `/offline` switch
 /// (added in Windows 11 24H2+/26H2 to allow selecting classic `EFI` vs `EFI_EX` boot managers).
-fn host_bcdboot_supports_offline() -> bool {
+pub(crate) fn host_bcdboot_supports_offline() -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

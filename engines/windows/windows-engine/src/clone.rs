@@ -17,7 +17,10 @@
 
 use crate::diskpart::{allocate_free_drive_letters, PartitionMediaStrategy};
 use crate::real_runner::validate_diskpart_script;
-use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
+use bcdboot_adapter::{
+    apply_offline_classic_efi, build_bcdboot_args, should_use_offline_classic_efi, BcdBootRequest,
+    BootFirmware,
+};
 use portableos_errors::PortableOsError;
 use portableos_executor::{
     CommandRunner, DeploymentJobStatus, DryRunCommandRunner, PlannedCommand,
@@ -442,15 +445,30 @@ pub fn build_multi_clone_migration_plan(
         ));
     }
 
-    let mut seen_uids = HashSet::new();
+    let mut seen_identity_keys = HashSet::new();
     let mut seen_dev_ids = HashSet::new();
     for target in targets {
-        if !seen_uids.insert(target.fingerprint.unique_id.clone())
-            || !seen_dev_ids.insert(target.fingerprint.device_id.clone())
+        // Budget SATA/NVMe controllers occasionally report identical placeholder `UniqueId`
+        // strings across physically distinct drives. Always reject duplicate `device_id`,
+        // and reject matching `unique_id` only when normalized `(unique_id, serial, capacity)`
+        // also matches.
+        let uid = target.fingerprint.unique_id.trim().to_ascii_lowercase();
+        let serial = target
+            .fingerprint
+            .serial
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let id_key = (uid, serial, target.fingerprint.capacity_bytes);
+        if !seen_dev_ids.insert(target.fingerprint.device_id.clone())
+            || (!id_key.0.is_empty() && !seen_identity_keys.insert(id_key))
         {
             return Err(PortableOsError::SafetyViolation(format!(
-                "Duplicate destination disk selected: Disk {} ({}).",
-                target.fingerprint.disk_number, target.fingerprint.device_id
+                "Duplicate destination disk selected: Disk {} ({}, SN: {}).",
+                target.fingerprint.disk_number,
+                target.fingerprint.device_id,
+                target.fingerprint.serial.as_deref().unwrap_or("N/A"),
             )));
         }
     }
@@ -901,14 +919,48 @@ where
 
     let mut outputs = Vec::new();
     let mut commands_run = Vec::new();
+    let os_letter = plan.allocated_letters[1];
     for cmd in &plan.commands {
         crate::real_runner::validate_diskpart_script(
             &plan.diskpart_script,
             Some(plan.target_fingerprint.disk_number),
         )?;
         let (_source_live, _target_live) = verify_source_and_target_identity(storage, plan)?;
-        let out = runner.execute_streaming(cmd, &mut on_progress)?;
-        commands_run.push(cmd.clone());
+        let mut cmd_to_run = cmd.clone();
+        if cmd_to_run.stage == "configure-bootloader" {
+            let efi_ex = std::path::PathBuf::from(format!(
+                r"{os_letter}:\Windows\Boot\EFI_EX\bootmgfw_EX.efi"
+            ));
+            if should_use_offline_classic_efi(
+                efi_ex.is_file(),
+                crate::host_bcdboot_supports_offline(),
+            ) {
+                apply_offline_classic_efi(&mut cmd_to_run.args);
+            }
+        }
+        let out = match runner.execute_streaming(&cmd_to_run, &mut on_progress) {
+            Ok(text) => text,
+            Err(err) if cmd_to_run.stage == "configure-bootloader" => {
+                let mut verbose_cmd = cmd_to_run.clone();
+                if !verbose_cmd
+                    .args
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("/v"))
+                {
+                    verbose_cmd.args.push("/v".to_string());
+                }
+                match runner.execute_streaming(&verbose_cmd, &mut on_progress) {
+                    Ok(text) => text,
+                    Err(v_err) => {
+                        return Err(PortableOsError::StorageReadError(format!(
+                            "{err} | /v: {v_err}"
+                        )));
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        commands_run.push(cmd_to_run);
         outputs.push(out);
     }
 
@@ -1110,6 +1162,7 @@ where
                     storage.revalidate_identity(&tp.target_fingerprint)?;
                     let mut runner =
                         crate::RealWindowsCommandRunner::new(&tp.plan_id, &tp.diskpart_script)?;
+                    let os_letter = tp.allocated_letters[1];
                     for cmd in tp.commands.iter().filter(|c| c.stage != "partition-target") {
                         let mut emit = |u: crate::ProgressUpdate| {
                             progress_ref(MultiProgressUpdate {
@@ -1122,9 +1175,47 @@ where
                                 message: u.message,
                             });
                         };
+                        let mut cmd_to_run = cmd.clone();
+                        if cmd_to_run.stage == "configure-bootloader" {
+                            let efi_ex = std::path::PathBuf::from(format!(
+                                r"{os_letter}:\Windows\Boot\EFI_EX\bootmgfw_EX.efi"
+                            ));
+                            if should_use_offline_classic_efi(
+                                efi_ex.is_file(),
+                                crate::host_bcdboot_supports_offline(),
+                            ) {
+                                apply_offline_classic_efi(&mut cmd_to_run.args);
+                            }
+                        }
                         let out_text =
-                            runner.execute_streaming_cancellable(cmd, cancel, &mut emit)?;
-                        cmds_run.push(cmd.clone());
+                            match runner.execute_streaming_cancellable(&cmd_to_run, cancel, &mut emit)
+                            {
+                                Ok(text) => text,
+                                Err(err) if cmd_to_run.stage == "configure-bootloader" => {
+                                    let mut verbose_cmd = cmd_to_run.clone();
+                                    if !verbose_cmd
+                                        .args
+                                        .iter()
+                                        .any(|a| a.eq_ignore_ascii_case("/v"))
+                                    {
+                                        verbose_cmd.args.push("/v".to_string());
+                                    }
+                                    match runner.execute_streaming_cancellable(
+                                        &verbose_cmd,
+                                        cancel,
+                                        &mut emit,
+                                    ) {
+                                        Ok(text) => text,
+                                        Err(v_err) => {
+                                            return Err(PortableOsError::StorageReadError(format!(
+                                                "{err} | /v: {v_err}"
+                                            )));
+                                        }
+                                    }
+                                }
+                                Err(err) => return Err(err),
+                            };
+                        cmds_run.push(cmd_to_run);
                         outs.push(out_text);
                     }
                     Ok(())
@@ -1434,5 +1525,42 @@ mod tests {
         let ok =
             execute_clone_migration_real(&storage, &plan, &token, "MIGRATE DISK 2", &mut runner);
         assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn allows_distinct_disks_sharing_placeholder_unique_id_but_rejects_real_duplicate() {
+        let storage = SimulatedStorageBackend::default();
+        let disks = storage.list_disks().unwrap();
+        let source = disks[0].clone();
+        let mut d1 = disks[1].clone();
+        let mut d2 = disks[2].clone();
+        // Simulate budget SATA controllers reporting identical generic UniqueId.
+        d1.fingerprint.unique_id = "{00000000-0000-0000-0000-000100000000}".to_string();
+        d1.fingerprint.serial = Some("FXHG128S0826".to_string());
+        d1.fingerprint.capacity_bytes = 128_000_000_000;
+        d2.fingerprint.unique_id = "{00000000-0000-0000-0000-000100000000}".to_string();
+        d2.fingerprint.serial = Some("GXG256VC29H609547".to_string());
+        d2.fingerprint.capacity_bytes = 256_000_000_000;
+
+        let ok = build_multi_clone_migration_plan(
+            &source,
+            &[d1.clone(), d2],
+            CloneMode::OsMigration,
+            &['C'],
+            2,
+        );
+        assert!(
+            ok.is_ok(),
+            "distinct SATA drives sharing placeholder UniqueId must succeed"
+        );
+
+        let dup = build_multi_clone_migration_plan(
+            &source,
+            &[d1.clone(), d1],
+            CloneMode::OsMigration,
+            &['C'],
+            2,
+        );
+        assert!(matches!(dup, Err(PortableOsError::SafetyViolation(_))));
     }
 }

@@ -58,7 +58,10 @@ use windows_engine::{
     PrepareMultibootReport, RawDiskClonePlan, RawDiskCloneReport, RestoreConflictReport,
     RestoreTxMetadata, VentoyBootloaderStatus, VentoyInstallRequest, WindowsOobeOptions,
 };
-#[cfg(feature = "experimental-destructive-tools")]
+#[cfg(any(
+    feature = "os-migration-real",
+    feature = "experimental-destructive-tools"
+))]
 use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
 
 fn ensure_not_simulated_image(meta: &ImageMetadata) -> Result<(), PortableOsError> {
@@ -261,6 +264,14 @@ pub fn get_app_info() -> AppInfo {
 #[tauri::command]
 pub fn is_experimental_tools_enabled() -> bool {
     cfg!(feature = "experimental-destructive-tools")
+}
+
+#[tauri::command]
+pub fn is_os_migration_real_enabled() -> bool {
+    cfg!(any(
+        feature = "os-migration-real",
+        feature = "experimental-destructive-tools"
+    ))
 }
 
 #[tauri::command]
@@ -1115,7 +1126,10 @@ pub async fn plan_clone_migration(
     .map_err(|err| PortableOsError::StorageReadError(format!("clone plan task failed: {err}")))?
 }
 
-#[cfg(feature = "experimental-destructive-tools")]
+#[cfg(any(
+    feature = "os-migration-real",
+    feature = "experimental-destructive-tools"
+))]
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_clone_migration(
@@ -1172,15 +1186,15 @@ pub async fn run_clone_migration(
             );
             res
         } else {
-            #[cfg(not(feature = "experimental-destructive-tools"))]
+            #[cfg(not(any(feature = "os-migration-real", feature = "experimental-destructive-tools")))]
             {
                 let _ = (&store, &source, &target, &typed_confirmation, &approval_id);
                 return Err(PortableOsError::SafetyViolation(
-                    "Real Clone & Migrate execution is disabled in standard Xivig OS Studio builds. Rebuild with `--features experimental-destructive-tools` to enable."
+                    "Real OS Migration execution is disabled in this build. Rebuild with `--features os-migration-real` (default) to enable."
                         .to_string(),
                 ));
             }
-            #[cfg(feature = "experimental-destructive-tools")]
+            #[cfg(any(feature = "os-migration-real", feature = "experimental-destructive-tools"))]
             {
             let aid = approval_id.as_deref().ok_or_else(|| {
                 PortableOsError::SafetyViolation(
@@ -1420,15 +1434,15 @@ pub async fn run_multi_clone_migration(
             );
             res
         } else {
-            #[cfg(not(feature = "experimental-destructive-tools"))]
+            #[cfg(not(any(feature = "os-migration-real", feature = "experimental-destructive-tools")))]
             {
                 let _ = (&store, &typed_confirmation, &approval_id);
                 return Err(PortableOsError::SafetyViolation(
-                    "Real Multi-Disk Clone & Migrate execution is disabled in standard v1.0 builds. Rebuild with `--features experimental-destructive-tools` to enable."
+                    "Real Multi-Disk OS Migration execution is disabled in this build. Rebuild with `--features os-migration-real` (default) to enable."
                         .to_string(),
                 ));
             }
-            #[cfg(feature = "experimental-destructive-tools")]
+            #[cfg(any(feature = "os-migration-real", feature = "experimental-destructive-tools"))]
             {
                 let aid = approval_id.as_deref().ok_or_else(|| {
                     PortableOsError::SafetyViolation(

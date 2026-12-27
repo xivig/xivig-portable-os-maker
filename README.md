@@ -4,10 +4,10 @@ A Windows and Linux operating system deployment, multi-disk cloning/migration, a
 
 > **Important Scope Distinction:** Installing a conventional Windows OS onto verified internal or external HDD/SSD disks is supported (subject to hardware and UEFI boot compatibility). Operating that Windows installation as a portable Windows To Go environment across different computers is **not** supported or promised. Native Linux deployment currently runs in **dry-run/simulation mode** only.
 
-## Key Features (`1.3.3`)
+## Key Features (`1.3.4`)
 
 - **OS Deployment Studio:** Guided GPT/UEFI Windows deployment (`16 MiB` auto-MSR, `100 MiB` FAT32 `EFI`, NTFS `Windows`, `1024 MiB` NTFS `Recovery`) with pure-Rust WIM/ESD/SWM XML inspection, ISO reuse, live write-speed sparkline telemetry, collapsible summary output cards, and automatic cleanup of temporary `EFI`/`Recovery` drive letters.
-- **Concurrent Multi-Disk Clone & OS Migration:** Plan and dry-run 1-to-many cloning/migration across internal (SATA/NVMe) and external (USB HDD/SSD) disks with strictly disjoint drive-letter allocation, serialized `diskpart.exe` partitioning, and bounded concurrent `robocopy.exe` + `bcdboot.exe /p` execution (`1..=4`, default `2`). *(Real execution stays gated behind `--features experimental-destructive-tools`.)*
+- **Concurrent Multi-Disk Clone & OS Migration:** Plan and execute real file-level OS Migration (`os-migration-real`, enabled by default) across internal (SATA/NVMe) and external (USB HDD/SSD) disks with strictly disjoint drive-letter allocation, serialized `diskpart.exe` partitioning, and bounded concurrent `robocopy.exe` + `bcdboot.exe /offline` execution (`1..=4`, default `2`). *(Raw sector-by-sector `RawDiskClone` stays gated behind `--features experimental-destructive-tools`.)*
 - **Partition Utility (Real Mode):** Create, format, resize (shrink/extend), delete, convert (GPT/MBR), assign/remove drive letters, or clean non-system disks (including removable USB flash/SD media) through the signed privileged worker with upfront `FAT32 > 32 GiB` and non-empty GPT/MBR conversion checks plus USB `no volume selected` recovery.
 - **Hot-Plug Disk Detection:** Automatic 4-second visible-window polling and window-focus refresh (paused cleanly during real writes).
 - **Least-Privilege Security Architecture:** The UI always runs unelevated. Destructive operations execute exclusively inside `xivig-os-worker.exe` (windowless, icon-embedded) over single-instance Admin/SYSTEM-only Named Pipes with ephemeral 256-bit CSPRNG HMAC-SHA256 authentication, client-PID verification, single-use `ApprovalStore` tokens, canonical full-plan digests, typed DiskPart validation, and HMAC-authenticated cancellation.
@@ -40,7 +40,7 @@ pnpm tauri dev        # Run Tauri 2 desktop app (requires MSVC C++ Build Tools)
 cargo fmt --all -- --check
 ```
 
-## Windows Release Build & Artifacts (`1.3.3`)
+## Windows Release Build & Artifacts (`1.3.4`)
 
 Single-sign release pipeline (builds & signs worker and desktop binaries **once**, bundles with `--no-binary-patching --no-sign`, verifies MSI via `msiexec /a` and NSIS via `7z.exe`, signs installers, and writes `SHA256SUMS.txt` + `release-manifest.json`):
 
@@ -57,15 +57,15 @@ For local unsigned development builds only:
 For automated one-command versioned releases (tag + push + build + verify + GitHub Release upload):
 
 ```powershell
-.\scripts\publish-release.ps1 -Version 1.3.3 -UseCertStore -CertThumbprint <40-hex-thumbprint>
+.\scripts\publish-release.ps1 -Version 1.3.4 -UseCertStore -CertThumbprint <40-hex-thumbprint>
 ```
 
 | Artifact | Path | Notes |
 | --- | --- | --- |
-| Portable Executable | `target/release/Xivig-OS-Studio-1.3.3.exe` | Signed copy of `xivig-os-studio-desktop.exe` |
+| Portable Executable | `target/release/Xivig-OS-Studio-1.3.4.exe` | Signed copy of `xivig-os-studio-desktop.exe` |
 | Privileged Worker | `target/release/xivig-os-worker.exe` | Bundled resource, embedded `icon.ico` |
-| NSIS Installer | `target/release/bundle/nsis/Xivig OS Studio_1.3.3_x64-setup.exe` | Custom `installerIcon` / `uninstallerIcon` |
-| MSI Installer | `target/release/bundle/msi/Xivig OS Studio_1.3.3_x64_en-US.msi` | Shortcut & ARP icon embedded (Windows shows standard `.msi` icon in Explorer) |
+| NSIS Installer | `target/release/bundle/nsis/Xivig OS Studio_1.3.4_x64-setup.exe` | Custom `installerIcon` / `uninstallerIcon` |
+| MSI Installer | `target/release/bundle/msi/Xivig OS Studio_1.3.4_x64_en-US.msi` | Shortcut & ARP icon embedded (Windows shows standard `.msi` icon in Explorer) |
 | Checksums & Manifest | `target/release/bundle/SHA256SUMS.txt`, `release-manifest.json` | Verified by `scripts/verify-release-checksums.ps1` |
 
 ## Feature Flags
@@ -73,7 +73,8 @@ For automated one-command versioned releases (tag + push + build + verify + GitH
 | Feature | Default | Description |
 | --- | --- | --- |
 | `partition-utility-real` | **On** | Enables real-mode standalone Partition Utility via `xivig-os-worker.exe`. |
-| `experimental-destructive-tools` | Off | Enables real-mode single- and multi-disk Clone & Migrate execution. |
+| `os-migration-real` | **On** | Enables real-mode single- and multi-target file-level OS Migration via `xivig-os-worker.exe`. |
+| `experimental-destructive-tools` | Off | Enables real-mode raw sector-by-sector `RawDiskClone` execution. |
 | `require-signed-worker` | Off (On in release script) | Fails closed if `xivig-os-worker.exe` is unsigned or publisher thumbprint mismatches. |
 | `worker-native-confirm` | Off | Re-enables extra PowerShell `MessageBox::Show` confirmation inside the worker. |
 | `demo-fixtures` | Off | Includes simulated image fixtures (blocked from real destructive execution). |

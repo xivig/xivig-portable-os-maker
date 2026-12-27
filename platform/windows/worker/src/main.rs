@@ -43,16 +43,21 @@ use std::io::{Read, Write};
 #[cfg(all(windows, feature = "worker-native-confirm"))]
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(feature = "experimental-destructive-tools")]
+#[cfg(any(
+    feature = "os-migration-real",
+    feature = "experimental-destructive-tools"
+))]
 use windows_engine::{
     build_clone_migration_plan, build_multi_clone_migration_plan, build_os_migration_descriptor,
-    build_raw_disk_clone_plan, detect_winpe_environment, execute_clone_migration_real_streaming,
-    execute_multi_clone_migration_real_streaming, execute_raw_disk_clone_real, CloneMode,
+    detect_winpe_environment, execute_clone_migration_real_streaming,
+    execute_multi_clone_migration_real_streaming, CloneMode,
 };
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::{
     build_partition_operation_plan, execute_partition_operation_streaming, validate_diskpart_script,
 };
+#[cfg(feature = "experimental-destructive-tools")]
+use windows_engine::{build_raw_disk_clone_plan, execute_raw_disk_clone_real};
 use windows_engine::{
     build_ventoy_cli_args, collect_used_drive_letters, execute_windows_deployment_real_streaming,
     generate_gpt_diskpart_script_for_disk_with_letters, has_vtoy_efi_partition,
@@ -902,7 +907,10 @@ fn run_request(
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
         }
-        #[cfg(feature = "experimental-destructive-tools")]
+        #[cfg(any(
+            feature = "os-migration-real",
+            feature = "experimental-destructive-tools"
+        ))]
         WorkerOperation::CloneMigrate {
             source_fingerprint,
             target_fingerprint,
@@ -1007,7 +1015,10 @@ fn run_request(
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
         }
-        #[cfg(feature = "experimental-destructive-tools")]
+        #[cfg(any(
+            feature = "os-migration-real",
+            feature = "experimental-destructive-tools"
+        ))]
         WorkerOperation::MultiCloneMigrate {
             source_fingerprint,
             target_fingerprints,

@@ -152,9 +152,9 @@ if ($LASTEXITCODE -ne 0) { throw "git push $tag failed (exit $LASTEXITCODE)" }
 $modeLabel = if ($AllowUnsignedDevBuild) { " (Unsigned Dev Build)" } else { "" }
 $title = "$productName $tag$modeLabel"
 $scopeNote = if ($IncludeExperimentalClone) {
-    "Includes ``experimental-destructive-tools`` (real-mode Disk Clone & OS Migration)."
+    "Includes ``experimental-destructive-tools`` (real-mode Raw Disk Clone & OS Migration)."
 } else {
-    "Standard signed release (``partition-utility-real`` enabled; ``experimental-destructive-tools`` disabled)."
+    "Standard signed release (``partition-utility-real`` and ``os-migration-real`` enabled; ``experimental-destructive-tools`` / ``RawDiskClone`` disabled)."
 }
 $notes = @"
 Signed Windows release for **$productName $tag** verified against ``SHA256SUMS.txt`` and ``release-manifest.json``.

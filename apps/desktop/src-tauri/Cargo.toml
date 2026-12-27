@@ -12,9 +12,10 @@ crate-type = ["rlib"]
 workspace = true
 
 [features]
-default = ["partition-utility-real"]
+default = ["partition-utility-real", "os-migration-real"]
 partition-utility-real = []
-experimental-destructive-tools = ["partition-utility-real"]
+os-migration-real = []
+experimental-destructive-tools = ["partition-utility-real", "os-migration-real"]
 require-signed-worker = []
 demo-fixtures = []
 

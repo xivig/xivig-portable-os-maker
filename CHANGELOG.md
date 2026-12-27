@@ -3,6 +3,18 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.4] - 2026-12-27
+### Added
+- **Real OS Migration Enabled by Default (`os-migration-real`):** Enabled real single- and multi-target file-level OS Migration (`diskpart` + `robocopy` + `bcdboot`) through the signed privileged worker in standard releases, while keeping raw sector-by-sector `RawDiskClone` gated behind `experimental-destructive-tools`.
+
+### Fixed
+- **Duplicate Disk False Positive (`FOXIN`/`Geonix`):** Always rejects duplicate physical `device_id`, and rejects duplicate `unique_id` only when normalized `(unique_id, serial, capacity_bytes)` matches so distinct SATA SSDs sharing a placeholder controller `UniqueId` can be selected together.
+- **BCDBoot `/offline` Fallback in OS Migration:** Wired `should_use_offline_classic_efi`, `apply_offline_classic_efi`, and `/v` diagnostic retry into both single- and multi-target OS Migration to prevent `exit 193` (`0xc1`) on Windows 10 migrations from Windows 11 24H2/26H2 hosts.
+- **Real Multi-Migration Execute Guard:** Fixed `realReady` in `CloneMigrateView` to check `osMigrationEnabled || experimentalEnabled` instead of `experimentalEnabled` alone.
+
+### Changed
+- **Clone & Migration Studio UI Polish:** Uniform 2-column single-line disk cards with right-aligned pills and dashed locked cards, radio-indicator mode cards, baseline-aligned control bar, balanced 1/2/3-column target/progress/result grids (no orphan cards), left-accented `.xv-cm-callout` banners with real inline `<code>` formatting, structured KPI/hash readouts, tinted confirmation zone, and gradient pill action buttons.
+
 ## [1.3.3] - 2026-12-27
 ### Fixed
 - **Single-Line Capsule Steppers:** Locked `.xv-segmented` steppers to a crisp single row (`flex-wrap: nowrap`, hidden horizontal scroll fallback) with tightened pill/badge sizing so all 4 Multiboot steps fit cleanly at `1060px` width without wrapping or stranding chevrons. Added `.xv-segmented--wrap` for multi-row action groups (`PartitionsView`).

@@ -30,7 +30,10 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-#[cfg(feature = "experimental-destructive-tools")]
+#[cfg(any(
+    feature = "os-migration-real",
+    feature = "experimental-destructive-tools"
+))]
 use windows_engine::CloneMode;
 #[cfg(any(
     feature = "experimental-destructive-tools",
@@ -76,14 +79,20 @@ pub enum WorkerOperationPayload {
         support_secure_boot: bool,
         update_only: bool,
     },
-    #[cfg(feature = "experimental-destructive-tools")]
+    #[cfg(any(
+        feature = "os-migration-real",
+        feature = "experimental-destructive-tools"
+    ))]
     CloneMigrate {
         source_fingerprint: DiskFingerprint,
         target_fingerprint: DiskFingerprint,
         mode: CloneMode,
         typed_confirmation: String,
     },
-    #[cfg(feature = "experimental-destructive-tools")]
+    #[cfg(any(
+        feature = "os-migration-real",
+        feature = "experimental-destructive-tools"
+    ))]
     MultiCloneMigrate {
         source_fingerprint: DiskFingerprint,
         target_fingerprints: Vec<DiskFingerprint>,
@@ -112,9 +121,15 @@ impl WorkerOperationPayload {
         match self {
             WorkerOperationPayload::WindowsDeploy { .. } => "windows-deploy",
             WorkerOperationPayload::VentoyInstall { .. } => "ventoy-install",
-            #[cfg(feature = "experimental-destructive-tools")]
+            #[cfg(any(
+                feature = "os-migration-real",
+                feature = "experimental-destructive-tools"
+            ))]
             WorkerOperationPayload::CloneMigrate { .. } => "clone-migrate",
-            #[cfg(feature = "experimental-destructive-tools")]
+            #[cfg(any(
+                feature = "os-migration-real",
+                feature = "experimental-destructive-tools"
+            ))]
             WorkerOperationPayload::MultiCloneMigrate { .. } => "multi-clone-migrate",
             #[cfg(feature = "experimental-destructive-tools")]
             WorkerOperationPayload::RawDiskClone { .. } => "raw-disk-clone",

@@ -639,7 +639,7 @@ export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
       name: "Xivig OS Studio",
-      version: "1.3.3",
+      version: "1.3.4",
       backendMode: "mock",
       platform: "browser-preview",
       tauriAvailable: false,
@@ -718,6 +718,15 @@ export async function getAuditChainStatus(): Promise<AuditChainStatus> {
 export async function isExperimentalToolsEnabled(): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   return invoke<boolean>("is_experimental_tools_enabled");
+}
+
+export async function isOsMigrationRealEnabled(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("is_os_migration_real_enabled");
+  } catch {
+    return isExperimentalToolsEnabled();
+  }
 }
 
 export async function isPartitionUtilityRealEnabled(): Promise<boolean> {

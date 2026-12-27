@@ -1,7 +1,10 @@
 use portableos_models::{DiskFingerprint, ImageMetadata, InstallMethod};
 use portableos_security::{DestructiveApprovalToken, WorkerAuthEnvelope};
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "experimental-destructive-tools")]
+#[cfg(any(
+    feature = "os-migration-real",
+    feature = "experimental-destructive-tools"
+))]
 use windows_engine::CloneMode;
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::PartitionAction;
@@ -36,14 +39,20 @@ pub enum WorkerOperation {
         support_secure_boot: bool,
         update_only: bool,
     },
-    #[cfg(feature = "experimental-destructive-tools")]
+    #[cfg(any(
+        feature = "os-migration-real",
+        feature = "experimental-destructive-tools"
+    ))]
     CloneMigrate {
         source_fingerprint: DiskFingerprint,
         target_fingerprint: DiskFingerprint,
         mode: CloneMode,
         typed_confirmation: String,
     },
-    #[cfg(feature = "experimental-destructive-tools")]
+    #[cfg(any(
+        feature = "os-migration-real",
+        feature = "experimental-destructive-tools"
+    ))]
     MultiCloneMigrate {
         source_fingerprint: DiskFingerprint,
         target_fingerprints: Vec<DiskFingerprint>,
@@ -72,9 +81,15 @@ impl WorkerOperation {
         match self {
             WorkerOperation::WindowsDeploy { .. } => "windows-deploy",
             WorkerOperation::VentoyInstall { .. } => "ventoy-install",
-            #[cfg(feature = "experimental-destructive-tools")]
+            #[cfg(any(
+                feature = "os-migration-real",
+                feature = "experimental-destructive-tools"
+            ))]
             WorkerOperation::CloneMigrate { .. } => "clone-migrate",
-            #[cfg(feature = "experimental-destructive-tools")]
+            #[cfg(any(
+                feature = "os-migration-real",
+                feature = "experimental-destructive-tools"
+            ))]
             WorkerOperation::MultiCloneMigrate { .. } => "multi-clone-migrate",
             #[cfg(feature = "experimental-destructive-tools")]
             WorkerOperation::RawDiskClone { .. } => "raw-disk-clone",

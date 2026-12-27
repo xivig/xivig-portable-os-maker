@@ -10,6 +10,7 @@ import {
 import {
   formatIpcError,
   isExperimentalToolsEnabled,
+  isOsMigrationRealEnabled,
   isTauriRuntime,
   issueDestructiveApproval,
   planMultiCloneMigration,
@@ -30,6 +31,32 @@ import type {
 
 const CONCURRENCY_OPTIONS = [1, 2, 3, 4] as const;
 
+function renderInlineCode(text: string) {
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts.map((part, idx) =>
+    part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+      <code key={idx}>{part.slice(1, -1)}</code>
+    ) : (
+      <span key={idx}>{part}</span>
+    )
+  );
+}
+
+function targetsGridClass(count: number): string {
+  if (count <= 1) return "xv-cm-targets-grid xv-cm-targets-grid--1";
+  if (count === 3) return "xv-cm-targets-grid xv-cm-targets-grid--3";
+  return "xv-cm-targets-grid";
+}
+
+function formatOutcomeStatus(status: string): string {
+  if (!status) return "Unknown";
+  return status
+    .split(/[-_]/g)
+    .filter(Boolean)
+    .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
+    .join(" ");
+}
+
 export function CloneMigrateView() {
   const { disks, telemetry, refreshAuditData, refreshDisks, setIsDeploying } =
     useAppStore();
@@ -48,6 +75,7 @@ export function CloneMigrateView() {
   const [maxConcurrency, setMaxConcurrency] = useState<number>(2);
   const [dryRun, setDryRun] = useState(true);
   const [experimentalEnabled, setExperimentalEnabled] = useState(false);
+  const [osMigrationEnabled, setOsMigrationEnabled] = useState(false);
 
   const [plan, setPlan] = useState<MultiCloneMigrationPlan | null>(null);
   const [report, setReport] = useState<MultiCloneExecutionReport | null>(null);
@@ -69,6 +97,9 @@ export function CloneMigrateView() {
     void isExperimentalToolsEnabled()
       .then(setExperimentalEnabled)
       .catch(() => {});
+    void isOsMigrationRealEnabled()
+      .then(setOsMigrationEnabled)
+      .catch(() => {});
   }, []);
 
   // Keep source/target selections valid if disks are hot-plugged or removed.
@@ -79,9 +110,12 @@ export function CloneMigrateView() {
     }
     const available = new Set(disks.map((d) => d.fingerprint.deviceId));
     setTargetDeviceIds((prev) => {
-      const filtered = prev.filter(
-        (id) => available.has(id) && id !== sourceDeviceId
-      );
+      const seen = new Set<string>();
+      const filtered = prev.filter((id) => {
+        if (!available.has(id) || id === sourceDeviceId || seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
       return filtered.length === prev.length ? prev : filtered;
     });
   }, [disks, sourceDeviceId]);
@@ -165,7 +199,9 @@ export function CloneMigrateView() {
   const selectAllEligible = () => {
     setPlan(null);
     setReport(null);
-    setTargetDeviceIds(eligibleTargets.map((d) => d.fingerprint.deviceId));
+    setTargetDeviceIds(
+      Array.from(new Set(eligibleTargets.map((d) => d.fingerprint.deviceId)))
+    );
   };
 
   const clearTargets = () => {
@@ -311,9 +347,9 @@ export function CloneMigrateView() {
       setIsDeploying(true);
     }
     try {
-      if (!dryRun && !experimentalEnabled) {
+      if (!dryRun && !osMigrationEnabled && !experimentalEnabled) {
         throw new Error(
-          "Real Multi-Disk Clone & Migrate execution is compiled out of standard v1.0 builds. Rebuild with --features experimental-destructive-tools."
+          "Real OS Migration execution is disabled in this build. Rebuild with --features os-migration-real (default)."
         );
       }
 
@@ -385,31 +421,31 @@ export function CloneMigrateView() {
     plan !== null &&
     plan.allCompatible &&
     (dryRun ||
-      (experimentalEnabled &&
+      ((osMigrationEnabled || experimentalEnabled) &&
         typedPhrase.trim() === plan.confirmationPhrase &&
         (!plan.requiresExternalCaveatAck || externalAck)));
 
   return (
-    <div className="d-flex flex-column gap-2">
-      <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <div className="d-flex flex-column gap-3 xv-view-enter">
+      <div className="d-flex flex-wrap justify-content-between align-items-start align-items-md-center gap-2">
         <div className="min-w-0">
           <div className="xv-eyebrow">Migration Studio · Multi-Disk</div>
-          <h1 className="xv-page-title mb-0">Concurrent Disk Clone &amp; OS Migration</h1>
+          <h1 className="xv-page-title mb-1">Concurrent Disk Clone &amp; OS Migration</h1>
           <p className="small xv-text-secondary mb-0">
             {mode === "disk-clone" ? (
               <>
-                Raw sector-by-sector copy (<code>4 MiB</code> aligned) + streaming{" "}
-                <code>SHA-256</code> verify + automatic Backup GPT relocation.
+                Raw sector-by-sector copy (<code>4 MiB</code> aligned) · streaming{" "}
+                <code>SHA-256</code> verify · automatic Backup GPT relocation.
               </>
             ) : (
               <>
-                Sequential <code>diskpart.exe</code> partitioning + concurrent{" "}
+                Sequential <code>diskpart.exe</code> partitioning · concurrent{" "}
                 <code>robocopy.exe</code> &amp; <code>bcdboot.exe /p</code> across targets.
               </>
             )}
           </p>
         </div>
-        <div className="xv-segmented" role="group" aria-label="Execution mode">
+        <div className="xv-segmented flex-shrink-0" role="group" aria-label="Execution mode">
           <button
             type="button"
             className={`xv-segmented-btn ${dryRun ? "xv-segmented-btn--active-safe" : ""}`}
@@ -420,11 +456,15 @@ export function CloneMigrateView() {
           <button
             type="button"
             className={`xv-segmented-btn ${!dryRun ? "xv-segmented-btn--active-danger" : ""}`}
-            disabled={!experimentalEnabled}
+            disabled={mode === "disk-clone" ? !experimentalEnabled : !osMigrationEnabled}
             title={
-              experimentalEnabled
-                ? "Enable real multi-disk execution"
-                : "Disabled in standard v1.0 builds (compile with --features experimental-destructive-tools)"
+              mode === "disk-clone"
+                ? experimentalEnabled
+                  ? "Enable real raw sector-by-sector disk clone"
+                  : "Raw Disk Clone is gated behind -IncludeExperimentalClone (--features experimental-destructive-tools)"
+                : osMigrationEnabled
+                  ? "Enable real OS migration via signed privileged worker"
+                  : "Disabled in this build (requires os-migration-real feature)"
             }
             onClick={() => setDryRun(false)}
           >
@@ -434,29 +474,24 @@ export function CloneMigrateView() {
       </div>
 
       {!dryRun && !telemetry?.isElevated && (
-        <div
-          className="small p-2 px-3 rounded-3"
-          role="note"
-          style={{
-            backgroundColor: "var(--xv-accent-soft)",
-            border: "1px solid var(--xv-accent-border)",
-            color: "var(--xv-text-primary)",
-          }}
-        >
-          <strong>Least-Privilege Mode:</strong> The UI stays unelevated. Real
-          multi-disk execution issues a single-use batch approval bound to every
-          target fingerprint and elevates only <code>xivig-os-worker.exe</code>.
+        <div className="xv-cm-callout xv-cm-callout--info" role="note">
+          <span className="xv-cm-callout-icon" aria-hidden="true">🛡</span>
+          <div>
+            <strong>Least-Privilege Mode:</strong> The UI stays unelevated. Real
+            multi-disk execution issues a single-use batch approval bound to every
+            target fingerprint and elevates only <code>xivig-os-worker.exe</code>.
+          </div>
         </div>
       )}
 
-      <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
+      <div className="xv-panel p-3 d-flex flex-column gap-3">
         <div>
-          <div className="xv-section-label mb-1">Operation Mode</div>
+          <div className="xv-section-label mb-2">Operation Mode</div>
           <div className="row g-2">
             <div className="col-md-6">
               <button
                 type="button"
-                className={`xv-mode-card p-2 px-3 ${mode === "os-migration" ? "xv-mode-card--active" : ""}`}
+                className={`xv-cm-mode-card ${mode === "os-migration" ? "xv-cm-mode-card--active" : ""}`}
                 aria-pressed={mode === "os-migration"}
                 onClick={() => {
                   setMode("os-migration");
@@ -467,16 +502,36 @@ export function CloneMigrateView() {
                   setRawProgress(null);
                 }}
               >
-                <div className="fw-semibold small mb-0">OS Migration (File-Level · Recommended)</div>
-                <div className="xv-text-secondary" style={{ fontSize: "0.75rem", lineHeight: 1.3 }}>
-                  GPT + Robocopy + BCDBoot (not raw sector clone; use WinPE for offline snapshot).
+                <div className="d-flex align-items-center justify-content-between gap-2 w-100">
+                  <span className="d-flex align-items-center gap-2 min-w-0">
+                    <span
+                      className={`xv-cm-radio ${mode === "os-migration" ? "xv-cm-radio--active" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span className="fw-bold small text-truncate">
+                      OS Migration · File-Level
+                    </span>
+                  </span>
+                  <span
+                    className={`xv-badge xv-cm-pill-sm flex-shrink-0 ${
+                      osMigrationEnabled ? "xv-badge--safe" : "xv-badge--info"
+                    }`}
+                  >
+                    {osMigrationEnabled ? "Real Engine" : "Dry-Run Only"}
+                  </span>
+                </div>
+                <div
+                  className="xv-text-secondary ps-4"
+                  style={{ fontSize: "0.74rem", lineHeight: 1.38 }}
+                >
+                  Recommended · GPT + Robocopy + BCDBoot (use WinPE for offline snapshot).
                 </div>
               </button>
             </div>
             <div className="col-md-6">
               <button
                 type="button"
-                className={`xv-mode-card p-2 px-3 ${mode === "disk-clone" ? "xv-mode-card--active" : ""}`}
+                className={`xv-cm-mode-card ${mode === "disk-clone" ? "xv-cm-mode-card--active" : ""}`}
                 aria-pressed={mode === "disk-clone"}
                 onClick={() => {
                   setMode("disk-clone");
@@ -485,18 +540,36 @@ export function CloneMigrateView() {
                   setRawPlan(null);
                   setRawReport(null);
                   setRawProgress(null);
+                  if (!experimentalEnabled) {
+                    setDryRun(true);
+                  }
                   setTargetDeviceIds((prev) =>
                     prev.length > 1 && prev[0] ? [prev[0]] : prev
                   );
                 }}
               >
-                <div className="d-flex align-items-center justify-content-between gap-2">
-                  <span className="fw-semibold small mb-0">True Physical Disk Clone</span>
-                  <span className={`xv-badge ${experimentalEnabled ? "xv-badge--safe" : "xv-badge--info"}`}>
+                <div className="d-flex align-items-center justify-content-between gap-2 w-100">
+                  <span className="d-flex align-items-center gap-2 min-w-0">
+                    <span
+                      className={`xv-cm-radio ${mode === "disk-clone" ? "xv-cm-radio--active" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span className="fw-bold small text-truncate">
+                      True Physical Disk Clone
+                    </span>
+                  </span>
+                  <span
+                    className={`xv-badge xv-cm-pill-sm flex-shrink-0 ${
+                      experimentalEnabled ? "xv-badge--safe" : "xv-badge--info"
+                    }`}
+                  >
                     {experimentalEnabled ? "Real Engine" : "Dry-Run / Flag"}
                   </span>
                 </div>
-                <div className="xv-text-secondary" style={{ fontSize: "0.75rem", lineHeight: 1.3 }}>
+                <div
+                  className="xv-text-secondary ps-4"
+                  style={{ fontSize: "0.74rem", lineHeight: 1.38 }}
+                >
                   Exact raw sector-by-sector copy, SHA-256 read-back verify &amp; GPT backup relocation.
                 </div>
               </button>
@@ -504,8 +577,8 @@ export function CloneMigrateView() {
           </div>
         </div>
 
-        <div className="d-flex flex-wrap align-items-end gap-2">
-          <div style={{ flex: "1 1 300px", minWidth: 0 }}>
+        <div className="xv-cm-controls">
+          <div style={{ minWidth: 0 }}>
             <label htmlFor="clone-source-select" className="xv-section-label mb-1">
               Source Disk (Read-Only)
             </label>
@@ -521,7 +594,7 @@ export function CloneMigrateView() {
             >
               <option value="">Select source disk…</option>
               {disks.map((d) => (
-                <option key={d.fingerprint.uniqueId} value={d.fingerprint.deviceId}>
+                <option key={d.fingerprint.deviceId} value={d.fingerprint.deviceId}>
                   Disk {d.fingerprint.diskNumber}: {d.fingerprint.model} —{" "}
                   {formatBytesGiB(d.fingerprint.capacityBytes)} (
                   {formatBusLabel(d.fingerprint.busType)})
@@ -532,24 +605,14 @@ export function CloneMigrateView() {
           </div>
 
           {mode === "disk-clone" ? (
-            <div className="d-flex align-items-center" style={{ flex: "0 1 285px", minWidth: 230, paddingBottom: 6 }}>
-              <label className="form-check small d-flex align-items-center gap-2 mb-0">
-                <input
-                  type="checkbox"
-                  className="form-check-input mt-0"
-                  checked={true}
-                  disabled
-                />
-                <span>
-                  Full SHA-256 read-back verify{" "}
-                  <span className="xv-badge xv-badge--safe" style={{ fontSize: "0.64rem" }}>
-                    Mandatory
-                  </span>
-                </span>
-              </label>
+            <div className="xv-info-field py-1" style={{ minHeight: 31 }}>
+              <span className="small fw-semibold xv-text-primary text-truncate">
+                SHA-256 Read-Back Verify
+              </span>
+              <span className="xv-badge xv-badge--safe xv-cm-pill-sm">Mandatory</span>
             </div>
           ) : (
-            <div style={{ flex: "0 1 210px", minWidth: 185 }}>
+            <div style={{ minWidth: 0 }}>
               <label htmlFor="clone-concurrency-select" className="xv-section-label mb-1">
                 Max Parallel Targets
               </label>
@@ -577,10 +640,11 @@ export function CloneMigrateView() {
             </div>
           )}
 
-          <div style={{ flex: "0 0 auto" }}>
+          <div>
             <button
               type="button"
-              className="btn btn-sm xv-btn-primary-glow px-4 text-nowrap"
+              className="btn btn-sm xv-btn-primary-glow px-4 text-nowrap w-100"
+              style={{ minHeight: 31 }}
               disabled={busy || !sourceDeviceId || targetDeviceIds.length === 0}
               onClick={() => void handleGeneratePlan()}
             >
@@ -593,18 +657,27 @@ export function CloneMigrateView() {
           </div>
         </div>
 
+        <div className="xv-cm-divider" />
+
         <div>
-          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
-            <div className="xv-section-label mb-0">
-              {mode === "disk-clone"
-                ? `Destination Disk — Select 1 Target (≥ source capacity)`
-                : `Destination Disks — Select 1 or More (${targetDeviceIds.length} selected: ${selectedCounts.internal} internal, ${selectedCounts.external} external)`}
+          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <span className="xv-section-label mb-0">
+                {mode === "disk-clone"
+                  ? "Destination Disk (≥ source capacity)"
+                  : "Destination Disks"}
+              </span>
+              <span className="xv-tele-chip xv-tele-chip--accent">
+                {mode === "disk-clone"
+                  ? `${targetDeviceIds.length} / 1 selected`
+                  : `${targetDeviceIds.length} selected · ${selectedCounts.internal} int · ${selectedCounts.external} ext`}
+              </span>
             </div>
-            <div className="d-flex gap-2">
+            <div className="d-flex align-items-center gap-2">
               {mode !== "disk-clone" && (
                 <button
                   type="button"
-                  className="btn btn-sm btn-outline-secondary"
+                  className="btn btn-sm xv-btn-ghost xv-cm-pill-btn"
                   disabled={eligibleTargets.length === 0}
                   onClick={selectAllEligible}
                 >
@@ -613,7 +686,7 @@ export function CloneMigrateView() {
               )}
               <button
                 type="button"
-                className="btn btn-sm btn-outline-secondary"
+                className="btn btn-sm xv-btn-ghost xv-cm-pill-btn"
                 disabled={targetDeviceIds.length === 0}
                 onClick={clearTargets}
               >
@@ -622,66 +695,64 @@ export function CloneMigrateView() {
             </div>
           </div>
 
-          <div className="row g-2">
+          <div className="xv-cm-disk-grid">
             {disks.map((d) => {
               const id = d.fingerprint.deviceId;
               const isSource = id === sourceDeviceId;
               const selectable = isSelectableTarget(d) && !isSource;
               const checked = targetDeviceIds.includes(id);
               const isExternal = d.isExternal || d.fingerprint.busType === "usb";
+              const serial = formatDiskSerial(d.fingerprint.serial);
+              const metaText = `${formatBytesGiB(d.fingerprint.capacityBytes)} · ${d.partitionStyle} · SN: ${serial}`;
 
               return (
-                <div key={d.fingerprint.uniqueId} className="col-md-6">
-                  <label
-                    className={`xv-card p-2 px-3 d-flex align-items-start gap-2 mb-0 ${
-                      selectable ? "" : "opacity-50"
-                    }`}
-                    style={{
-                      cursor: selectable ? "pointer" : "not-allowed",
-                      borderColor: checked
-                        ? "var(--xv-accent-bright)"
-                        : undefined,
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      className="form-check-input mt-1 flex-shrink-0"
-                      disabled={!selectable}
-                      checked={checked}
-                      onChange={() => toggleTarget(id)}
-                    />
-                    <div className="d-flex flex-column" style={{ minWidth: 0, gap: "0.15rem" }}>
-                      <div className="d-flex flex-wrap align-items-center gap-1">
-                        <span className="fw-semibold small">
-                          Disk {d.fingerprint.diskNumber}: {d.fingerprint.model}
-                        </span>
+                <label
+                  key={d.fingerprint.deviceId}
+                  className={`xv-cm-disk-card ${
+                    checked ? "xv-cm-disk-card--selected" : ""
+                  } ${selectable ? "" : "xv-cm-disk-card--locked"}`}
+                  title={`Disk ${d.fingerprint.diskNumber}: ${d.fingerprint.model} — ${metaText}`}
+                >
+                  <input
+                    type="checkbox"
+                    className="form-check-input xv-cm-checkbox"
+                    disabled={!selectable}
+                    checked={checked}
+                    onChange={() => toggleTarget(id)}
+                  />
+                  <div className="xv-cm-disk-body">
+                    <div className="xv-cm-disk-top">
+                      <span className="xv-cm-disk-title">
+                        Disk {d.fingerprint.diskNumber}: {d.fingerprint.model}
+                      </span>
+                      <span className="xv-cm-disk-pills">
                         <span
-                          className={`xv-badge ${
+                          className={`xv-badge xv-cm-pill-sm ${
                             isExternal ? "xv-badge--warn" : "xv-badge--info"
                           }`}
                         >
-                          {isExternal ? "External" : "Internal"} ·{" "}
-                          {formatBusLabel(d.fingerprint.busType)}
+                          {isExternal ? "Ext" : "Int"} · {formatBusLabel(d.fingerprint.busType)}
                         </span>
                         {isSource && (
-                          <span className="xv-badge xv-badge--safe">Source</span>
+                          <span className="xv-badge xv-cm-pill-sm xv-badge--safe">
+                            Source
+                          </span>
                         )}
                         {(d.isSystemDisk || d.isBootDisk) && (
-                          <span className="xv-badge xv-badge--danger">
-                            Locked: System
+                          <span className="xv-badge xv-cm-pill-sm xv-badge--danger">
+                            Locked
                           </span>
                         )}
                         {d.isReadOnly && (
-                          <span className="xv-badge xv-badge--danger">Read-Only</span>
+                          <span className="xv-badge xv-cm-pill-sm xv-badge--danger">
+                            RO
+                          </span>
                         )}
-                      </div>
-                      <div className="small xv-text-secondary font-monospace">
-                        {formatBytesGiB(d.fingerprint.capacityBytes)} ·{" "}
-                        {d.partitionStyle} · SN: {formatDiskSerial(d.fingerprint.serial)}
-                      </div>
+                      </span>
                     </div>
-                  </label>
-                </div>
+                    <div className="xv-cm-disk-meta">{metaText}</div>
+                  </div>
+                </label>
               );
             })}
           </div>
@@ -689,97 +760,98 @@ export function CloneMigrateView() {
       </div>
 
       {error && (
-        <div className="alert alert-danger py-2 small mb-0" role="alert">
-          {error}
+        <div className="xv-cm-callout xv-cm-callout--danger" role="alert">
+          <span className="xv-cm-callout-icon" aria-hidden="true">⚠</span>
+          <div className="font-monospace small" style={{ overflowWrap: "anywhere" }}>
+            {error}
+          </div>
         </div>
       )}
 
       {rawPlan && (
-        <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
+        <div className="xv-panel p-3 d-flex flex-column gap-3">
           <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
-            <div className="xv-section-label mb-0">
-              Raw Sector Clone Plan — {rawPlan.planId}
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <span className="xv-section-label mb-0">Raw Sector Clone Plan</span>
+              <span className="xv-tele-chip">{rawPlan.planId}</span>
             </div>
             <span
-              className={`xv-badge ${
-                rawPlan.compatible ? "xv-badge--safe" : "xv-badge--danger"
+              className={`xv-dt-pill ${
+                rawPlan.compatible ? "xv-dt-pill--safe" : "xv-dt-pill--danger"
               }`}
             >
               {rawPlan.compatible ? "Ready" : "Blocked"}
             </span>
           </div>
 
-          <div className="row g-2">
-            <div className="col-6 col-md-3">
-              <div className="xv-card p-2">
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Source Disk</div>
-                <div className="fw-bold small">
-                  Disk {rawPlan.sourceFingerprint.diskNumber} · {formatBytesGiB(rawPlan.sourceCapacityBytes)}
-                </div>
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
-                  {rawPlan.sourcePartitionStyle} · {rawPlan.sourcePartitionCount} partition(s)
-                </div>
-              </div>
+          <div className="xv-tele-kpis">
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Source Disk</span>
+              <span className="xv-tele-value font-monospace">
+                Disk {rawPlan.sourceFingerprint.diskNumber}
+              </span>
+              <span className="xv-tele-sub">
+                {formatBytesGiB(rawPlan.sourceCapacityBytes)} · {rawPlan.sourcePartitionStyle} ·{" "}
+                {rawPlan.sourcePartitionCount} part(s)
+              </span>
             </div>
-            <div className="col-6 col-md-3">
-              <div className="xv-card p-2">
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Target Disk</div>
-                <div className="fw-bold small">
-                  Disk {rawPlan.targetFingerprint.diskNumber} · {formatBytesGiB(rawPlan.targetCapacityBytes)}
-                </div>
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
-                  SN: {formatDiskSerial(rawPlan.targetFingerprint.serial)}
-                </div>
-              </div>
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Target Disk</span>
+              <span className="xv-tele-value font-monospace">
+                Disk {rawPlan.targetFingerprint.diskNumber}
+              </span>
+              <span className="xv-tele-sub text-truncate">
+                {formatBytesGiB(rawPlan.targetCapacityBytes)} · SN:{" "}
+                {formatDiskSerial(rawPlan.targetFingerprint.serial)}
+              </span>
             </div>
-            <div className="col-6 col-md-3">
-              <div className="xv-card p-2">
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>GPT Layout</div>
-                <div className="fw-bold small">
-                  {rawPlan.requiresGptRelocation ? "Auto-Relocate" : "1:1 Exact"}
-                </div>
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
-                  {rawPlan.chunkSizeBytes / (1024 * 1024)} MiB aligned · {rawPlan.verifyReadback ? "SHA-256 verify" : "No verify"}
-                </div>
-              </div>
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">GPT Layout</span>
+              <span className="xv-tele-value">
+                {rawPlan.requiresGptRelocation ? "Auto-Relocate" : "1:1 Exact"}
+              </span>
+              <span className="xv-tele-sub">
+                {rawPlan.chunkSizeBytes / (1024 * 1024)} MiB aligned ·{" "}
+                {rawPlan.verifyReadback ? "SHA-256 verify" : "No verify"}
+              </span>
             </div>
-            <div className="col-6 col-md-3">
-              <div className="xv-card p-2">
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Consistency Tier</div>
-                <div className="fw-bold small font-monospace">
-                  {rawPlan.environment.isWinpe ? "WinPE Offline" : "Live Host"}
-                </div>
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
-                  {rawPlan.environment.consistencyTier}
-                </div>
-              </div>
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Consistency Tier</span>
+              <span className="xv-tele-value">
+                {rawPlan.environment.isWinpe ? "WinPE Offline" : "Live Host"}
+              </span>
+              <span className="xv-tele-sub">{rawPlan.environment.consistencyTier}</span>
             </div>
           </div>
 
-          {rawPlan.errors.map((e) => (
-            <div key={e} className="alert alert-danger py-2 small mb-0">
-              {e}
+          {(rawPlan.errors.length > 0 || rawPlan.warnings.length > 0) && (
+            <div className="d-flex flex-column gap-2">
+              {rawPlan.errors.map((e) => (
+                <div key={e} className="xv-cm-callout xv-cm-callout--danger">
+                  <span className="xv-cm-callout-icon" aria-hidden="true">⚠</span>
+                  <div>{renderInlineCode(e)}</div>
+                </div>
+              ))}
+              {rawPlan.warnings.map((w) => (
+                <div key={w} className="xv-cm-callout xv-cm-callout--warn">
+                  <span className="xv-cm-callout-icon" aria-hidden="true">!</span>
+                  <div>{renderInlineCode(w)}</div>
+                </div>
+              ))}
             </div>
-          ))}
-          {rawPlan.warnings.map((w) => (
-            <div key={w} className="xv-badge xv-badge--warn text-wrap py-2 px-3">
-              {w}
-            </div>
-          ))}
+          )}
 
-          <details className="small">
-            <summary className="xv-text-secondary" style={{ cursor: "pointer" }}>
-              View Pre-Clone DiskPart Clean Script
-            </summary>
+          <details className="xv-cm-details small">
+            <summary>View Pre-Clone DiskPart Clean Script</summary>
             <div className="d-flex justify-content-end mt-2 mb-1">
               <button
                 type="button"
-                className="btn btn-sm btn-outline-secondary py-0 px-2"
+                className="btn btn-sm xv-btn-ghost xv-cm-pill-btn py-0"
                 onClick={() =>
                   void handleCopyScript(rawPlan.planId, rawPlan.cleanupDiskpartScript)
                 }
               >
-                {copiedPlanId === rawPlan.planId ? "Copied" : "Copy Script"}
+                {copiedPlanId === rawPlan.planId ? "Copied!" : "Copy Script"}
               </button>
             </div>
             <pre
@@ -791,67 +863,76 @@ export function CloneMigrateView() {
           </details>
 
           {!dryRun && (
-            <div className="d-flex flex-column gap-2 border-top pt-3">
+            <div className="xv-cm-danger-zone">
               {rawPlan.requiresLiveOsAck && (
-                <div className="form-check small">
+                <label htmlFor="raw-live-ack" className="form-check small d-flex align-items-start gap-2 mb-0">
                   <input
                     id="raw-live-ack"
                     type="checkbox"
-                    className="form-check-input"
+                    className="form-check-input mt-1 flex-shrink-0"
                     checked={liveOsAck}
                     onChange={(e) => setLiveOsAck(e.target.checked)}
                   />
-                  <label htmlFor="raw-live-ack" className="form-check-label">
+                  <span>
                     I acknowledge cloning from a live host/OS is best-effort (WinPE recommended for offline consistency).
-                  </label>
-                </div>
+                  </span>
+                </label>
               )}
               {rawPlan.requiresExternalCaveatAck && (
-                <div className="form-check small">
+                <label htmlFor="raw-ext-ack" className="form-check small d-flex align-items-start gap-2 mb-0">
                   <input
                     id="raw-ext-ack"
                     type="checkbox"
-                    className="form-check-input"
+                    className="form-check-input mt-1 flex-shrink-0"
                     checked={externalAck}
                     onChange={(e) => setExternalAck(e.target.checked)}
                   />
-                  <label htmlFor="raw-ext-ack" className="form-check-label">
+                  <span>
                     I acknowledge external clones do not guarantee cross-PC portability and duplicate GUIDs may go offline.
-                  </label>
-                </div>
+                  </span>
+                </label>
               )}
-              <label
-                htmlFor="raw-confirm-input"
-                className="small fw-semibold text-danger"
-              >
-                Type <code>{rawPlan.confirmationPhrase}</code> to erase ALL sectors on Disk{" "}
-                {rawPlan.targetFingerprint.diskNumber}:
-              </label>
-              <input
-                id="raw-confirm-input"
-                type="text"
-                className="form-control form-control-sm font-monospace"
-                placeholder={rawPlan.confirmationPhrase}
-                value={typedPhrase}
-                onChange={(e) => setTypedPhrase(e.target.value)}
-              />
+              <div>
+                <label
+                  htmlFor="raw-confirm-input"
+                  className="small fw-semibold text-danger mb-1 d-block"
+                >
+                  Type <code>{rawPlan.confirmationPhrase}</code> to erase ALL sectors on Disk{" "}
+                  {rawPlan.targetFingerprint.diskNumber}:
+                </label>
+                <input
+                  id="raw-confirm-input"
+                  type="text"
+                  className="form-control form-control-sm font-monospace"
+                  placeholder={rawPlan.confirmationPhrase}
+                  value={typedPhrase}
+                  onChange={(e) => setTypedPhrase(e.target.value)}
+                />
+              </div>
             </div>
           )}
 
-          <button
-            type="button"
-            className={`btn btn-sm fw-semibold w-100 ${
-              dryRun ? "btn-success" : "btn-danger"
-            }`}
-            disabled={busy || !rawRealReady}
-            onClick={() => void handleExecuteRawClone()}
-          >
-            {busy
-              ? "Cloning Raw Sectors…"
-              : dryRun
-                ? `Run Raw Disk Clone Dry-Run (Disk ${rawPlan.sourceFingerprint.diskNumber} → Disk ${rawPlan.targetFingerprint.diskNumber})`
-                : `EXECUTE REAL RAW DISK CLONE (DISK ${rawPlan.targetFingerprint.diskNumber})`}
-          </button>
+          <div className="xv-cm-action-bar">
+            <span className="small xv-text-secondary">
+              {dryRun
+                ? `Simulated raw sector copy · zero writes to Disk ${rawPlan.targetFingerprint.diskNumber}.`
+                : `Destructive · overwrites every sector on Disk ${rawPlan.targetFingerprint.diskNumber} and verifies SHA-256.`}
+            </span>
+            <button
+              type="button"
+              className={`btn btn-sm ${
+                dryRun ? "xv-btn-execute-safe" : "xv-btn-execute-danger"
+              }`}
+              disabled={busy || !rawRealReady}
+              onClick={() => void handleExecuteRawClone()}
+            >
+              {busy
+                ? "Cloning Raw Sectors…"
+                : dryRun
+                  ? `Run Raw Clone Dry-Run (D${rawPlan.sourceFingerprint.diskNumber} → D${rawPlan.targetFingerprint.diskNumber})`
+                  : `Execute Real Raw Clone (Disk ${rawPlan.targetFingerprint.diskNumber})`}
+            </button>
+          </div>
         </div>
       )}
 
@@ -912,14 +993,25 @@ export function CloneMigrateView() {
       })()}
 
       {rawReport && (
-        <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
+        <div className="xv-panel p-3 d-flex flex-column gap-3">
           <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
-            <div className="xv-section-label mb-0">
-              Raw Clone Result — {rawReport.planId}
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <span className="xv-section-label mb-0">Raw Clone Result</span>
+              <span className="xv-tele-chip">{rawReport.planId}</span>
             </div>
-            <div className="d-flex flex-wrap gap-2">
-              <span className="xv-badge xv-badge--safe">{rawReport.status}</span>
-              <span className={`xv-badge ${rawReport.copyVerified ? "xv-badge--safe" : "xv-badge--info"}`}>
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <span className="xv-dt-pill xv-dt-pill--safe">
+                {formatOutcomeStatus(rawReport.status)}
+              </span>
+              <span
+                className={`xv-badge xv-cm-pill-sm ${
+                  rawReport.dryRun
+                    ? "xv-badge--info"
+                    : rawReport.copyVerified
+                      ? "xv-badge--safe"
+                      : "xv-badge--warn"
+                }`}
+              >
                 {rawReport.dryRun
                   ? "Dry-Run"
                   : rawReport.copyVerified
@@ -927,52 +1019,93 @@ export function CloneMigrateView() {
                     : "Copy Unverified"}
               </span>
               {!rawReport.dryRun && (
-                <span className={`xv-badge ${rawReport.layoutVerified ? "xv-badge--safe" : "xv-badge--danger"}`}>
+                <span
+                  className={`xv-badge xv-cm-pill-sm ${
+                    rawReport.layoutVerified ? "xv-badge--safe" : "xv-badge--danger"
+                  }`}
+                >
                   {rawReport.layoutVerified ? "Layout Verified" : "Layout Failed"}
                 </span>
               )}
             </div>
           </div>
-          <div className="small font-monospace xv-text-secondary" style={{ overflowWrap: "anywhere" }}>
-            Copied: {formatBytesGiB(rawReport.bytesCopied)} · Verified:{" "}
-            {formatBytesGiB(rawReport.bytesVerified)} · Elapsed: {rawReport.elapsedSeconds}s
-            {rawReport.postClonePartitionCount !== null
-              ? ` · Post-clone partitions: ${rawReport.postClonePartitionCount}`
-              : ""}
+
+          <div className="xv-tele-kpis">
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Bytes Copied</span>
+              <span className="xv-tele-value font-monospace">
+                {formatBytesGiB(rawReport.bytesCopied)}
+              </span>
+            </div>
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Bytes Verified</span>
+              <span className="xv-tele-value font-monospace">
+                {formatBytesGiB(rawReport.bytesVerified)}
+              </span>
+            </div>
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Elapsed Time</span>
+              <span className="xv-tele-value font-monospace">
+                {rawReport.elapsedSeconds}s
+              </span>
+            </div>
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Partitions</span>
+              <span className="xv-tele-value font-monospace">
+                {rawReport.postClonePartitionCount ?? "—"}
+              </span>
+            </div>
           </div>
-          {rawReport.sourceSha256 && (
-            <div className="small font-monospace xv-text-secondary" style={{ overflowWrap: "anywhere" }}>
-              Source SHA-256: {rawReport.sourceSha256}
-              {rawReport.targetSha256 ? ` · Target SHA-256: ${rawReport.targetSha256}` : ""}
+
+          {(rawReport.sourceSha256 || rawReport.gptRelocation) && (
+            <div className="xv-cm-hash-grid">
+              {rawReport.sourceSha256 && (
+                <>
+                  <span className="xv-cm-hash-key">Source SHA-256</span>
+                  <span className="xv-cm-hash-val">{rawReport.sourceSha256}</span>
+                </>
+              )}
+              {rawReport.targetSha256 && (
+                <>
+                  <span className="xv-cm-hash-key">Target SHA-256</span>
+                  <span className="xv-cm-hash-val">{rawReport.targetSha256}</span>
+                </>
+              )}
+              {rawReport.gptRelocation && (
+                <>
+                  <span className="xv-cm-hash-key">Backup GPT</span>
+                  <span className="xv-cm-hash-val">
+                    LBA {rawReport.gptRelocation.newBackupHeaderLba} · LastUsableLBA{" "}
+                    {rawReport.gptRelocation.newLastUsableLba} · CRC primary{" "}
+                    {rawReport.gptRelocation.primaryHeaderCrc32Hex} / backup{" "}
+                    {rawReport.gptRelocation.backupHeaderCrc32Hex} · MBR updated{" "}
+                    {rawReport.gptRelocation.protectiveMbrUpdated ? "yes" : "no"}
+                  </span>
+                </>
+              )}
             </div>
           )}
-          {rawReport.gptRelocation && (
-            <div className="small font-monospace xv-text-secondary" style={{ overflowWrap: "anywhere" }}>
-              Backup GPT relocated to LBA {rawReport.gptRelocation.newBackupHeaderLba} (LastUsableLBA={" "}
-              {rawReport.gptRelocation.newLastUsableLba}, primary CRC={rawReport.gptRelocation.primaryHeaderCrc32Hex}, backup CRC=
-              {rawReport.gptRelocation.backupHeaderCrc32Hex}, MBR updated=
-              {rawReport.gptRelocation.protectiveMbrUpdated ? "yes" : "no"})
-            </div>
+
+          {rawReport.notes.length > 0 && (
+            <ul className="xv-note-bullets small xv-text-secondary mb-0">
+              {rawReport.notes.map((n, idx) => (
+                <li key={idx}>{renderInlineCode(n)}</li>
+              ))}
+            </ul>
           )}
-          <div className="d-flex flex-column gap-1">
-            {rawReport.notes.map((n, idx) => (
-              <div key={idx} className="small xv-text-secondary">
-                • {n}
-              </div>
-            ))}
-          </div>
         </div>
       )}
 
       {plan && (
-        <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
+        <div className="xv-panel p-3 d-flex flex-column gap-3">
           <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
-            <div className="xv-section-label mb-0">
-              Batch Plan — {plan.batchId}
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <span className="xv-section-label mb-0">Batch Plan</span>
+              <span className="xv-tele-chip">{plan.batchId}</span>
             </div>
             <span
-              className={`xv-badge ${
-                plan.allCompatible ? "xv-badge--safe" : "xv-badge--danger"
+              className={`xv-dt-pill ${
+                plan.allCompatible ? "xv-dt-pill--safe" : "xv-dt-pill--danger"
               }`}
             >
               {plan.allCompatible
@@ -981,71 +1114,77 @@ export function CloneMigrateView() {
             </span>
           </div>
 
-          <div className="row g-2">
-            <div className="col-6 col-md-3">
-              <div className="xv-card p-2">
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Source Volume</div>
-                <div className="fw-bold small">{plan.sourceOsDrive || "—"}</div>
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
-                  Used: {formatBytesGiB(plan.sourceUsedBytes)}
-                </div>
-              </div>
+          <div className="xv-tele-kpis">
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Source Volume</span>
+              <span className="xv-tele-value font-monospace">
+                {plan.sourceOsDrive || "—"}
+              </span>
+              <span className="xv-tele-sub">
+                Used: {formatBytesGiB(plan.sourceUsedBytes)}
+              </span>
             </div>
-            <div className="col-6 col-md-3">
-              <div className="xv-card p-2">
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Targets Queued</div>
-                <div className="fw-bold small">{plan.targets.length} disk(s)</div>
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
-                  {selectedCounts.internal} internal · {selectedCounts.external} external
-                </div>
-              </div>
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Targets Queued</span>
+              <span className="xv-tele-value font-monospace">
+                {plan.targets.length} disk{plan.targets.length === 1 ? "" : "s"}
+              </span>
+              <span className="xv-tele-sub">
+                {selectedCounts.internal} internal · {selectedCounts.external} external
+              </span>
             </div>
-            <div className="col-6 col-md-3">
-              <div className="xv-card p-2">
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Copy Concurrency</div>
-                <div className="fw-bold small">{plan.maxConcurrency} parallel</div>
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>DiskPart serialized</div>
-              </div>
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Copy Concurrency</span>
+              <span className="xv-tele-value font-monospace">
+                {plan.maxConcurrency} parallel
+              </span>
+              <span className="xv-tele-sub">DiskPart serialized</span>
             </div>
-            <div className="col-6 col-md-3">
-              <div className="xv-card p-2">
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Drive-Letter Pool</div>
-                <div className="fw-bold small font-monospace">
-                  {plan.allocatedLetters.length * 3} unique
-                </div>
-                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Zero collisions</div>
-              </div>
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
+              <span className="xv-tele-label">Drive-Letter Pool</span>
+              <span className="xv-tele-value font-monospace">
+                {plan.allocatedLetters.length * 3} unique
+              </span>
+              <span className="xv-tele-sub">Zero collisions</span>
             </div>
           </div>
 
-          {plan.errors.map((e) => (
-            <div key={e} className="alert alert-danger py-2 small mb-0">
-              {e}
+          {(plan.errors.length > 0 || plan.warnings.length > 0) && (
+            <div className="d-flex flex-column gap-2">
+              {plan.errors.map((e) => (
+                <div key={e} className="xv-cm-callout xv-cm-callout--danger">
+                  <span className="xv-cm-callout-icon" aria-hidden="true">⚠</span>
+                  <div>{renderInlineCode(e)}</div>
+                </div>
+              ))}
+              {plan.warnings.map((w) => (
+                <div key={w} className="xv-cm-callout xv-cm-callout--warn">
+                  <span className="xv-cm-callout-icon" aria-hidden="true">!</span>
+                  <div>{renderInlineCode(w)}</div>
+                </div>
+              ))}
             </div>
-          ))}
-          {plan.warnings.map((w) => (
-            <div key={w} className="xv-badge xv-badge--warn text-wrap py-2 px-3">
-              {w}
-            </div>
-          ))}
+          )}
 
-          <div className="d-flex flex-column gap-2">
+          <div className={targetsGridClass(plan.targets.length)}>
             {plan.targets.map((tp) => {
               const letters = tp.allocatedLetters ?? ["S", "W", "R"];
               return (
-                <div key={tp.planId} className="xv-card p-2 px-3 d-flex flex-column gap-1">
-                  <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
-                    <div className="d-flex flex-wrap align-items-center gap-2">
-                      <span className="fw-semibold">
-                        Disk {tp.targetFingerprint.diskNumber}:{" "}
-                        {tp.targetFingerprint.model}
-                      </span>
-                      <span className="xv-badge xv-badge--info font-monospace">
-                        EFI {letters[0]}: · OS {letters[1]}: · Rec {letters[2]}:
-                      </span>
-                    </div>
+                <div
+                  key={tp.planId}
+                  className={`xv-cm-target-card ${
+                    tp.compatible ? "" : "xv-cm-target-card--error"
+                  }`}
+                >
+                  <div className="d-flex align-items-center justify-content-between gap-2 min-w-0">
                     <span
-                      className={`xv-badge ${
+                      className="xv-cm-disk-title"
+                      title={`Disk ${tp.targetFingerprint.diskNumber}: ${tp.targetFingerprint.model}`}
+                    >
+                      Disk {tp.targetFingerprint.diskNumber}: {tp.targetFingerprint.model}
+                    </span>
+                    <span
+                      className={`xv-badge xv-cm-pill-sm flex-shrink-0 ${
                         tp.compatible ? "xv-badge--safe" : "xv-badge--danger"
                       }`}
                     >
@@ -1053,32 +1192,47 @@ export function CloneMigrateView() {
                     </span>
                   </div>
 
-                  <div className="small xv-text-secondary font-monospace">
-                    {formatBytesGiB(tp.targetFingerprint.capacityBytes)} (min{" "}
-                    {formatBytesGiB(tp.requiredTargetBytes)}) ·{" "}
+                  <div className="d-flex flex-wrap align-items-center gap-1">
+                    <span className="xv-tele-chip xv-tele-chip--accent">
+                      EFI {letters[0]}:
+                    </span>
+                    <span className="xv-tele-chip xv-tele-chip--accent">
+                      OS {letters[1]}:
+                    </span>
+                    <span className="xv-tele-chip xv-tele-chip--accent">
+                      Rec {letters[2]}:
+                    </span>
+                  </div>
+
+                  <div
+                    className="xv-cm-disk-meta"
+                    title={`${formatBytesGiB(tp.targetFingerprint.capacityBytes)} (min ${formatBytesGiB(tp.requiredTargetBytes)}) · ${formatBusLabel(tp.targetFingerprint.busType)} · SN: ${formatDiskSerial(tp.targetFingerprint.serial)}`}
+                  >
+                    {formatBytesGiB(tp.targetFingerprint.capacityBytes)} · min{" "}
+                    {formatBytesGiB(tp.requiredTargetBytes)} ·{" "}
                     {formatBusLabel(tp.targetFingerprint.busType)} · SN:{" "}
                     {formatDiskSerial(tp.targetFingerprint.serial)}
                   </div>
 
                   {tp.errors.map((e) => (
-                    <div key={e} className="alert alert-danger py-1 px-2 small mb-0">
-                      {e}
+                    <div key={e} className="xv-cm-callout xv-cm-callout--danger py-1 px-2">
+                      <span>{renderInlineCode(e)}</span>
                     </div>
                   ))}
 
-                  <details className="small">
-                    <summary className="xv-text-secondary" style={{ cursor: "pointer" }}>
-                      View DiskPart Script &amp; Commands ({tp.commands.length})
+                  <details className="xv-cm-details small mt-1">
+                    <summary>
+                      DiskPart Script &amp; Commands ({tp.commands.length})
                     </summary>
                     <div className="d-flex justify-content-end mt-2 mb-1">
                       <button
                         type="button"
-                        className="btn btn-sm btn-outline-secondary py-0 px-2"
+                        className="btn btn-sm xv-btn-ghost xv-cm-pill-btn py-0"
                         onClick={() =>
                           void handleCopyScript(tp.planId, tp.diskpartScript)
                         }
                       >
-                        {copiedPlanId === tp.planId ? "Copied" : "Copy Script"}
+                        {copiedPlanId === tp.planId ? "Copied!" : "Copy Script"}
                       </button>
                     </div>
                     <pre
@@ -1087,28 +1241,26 @@ export function CloneMigrateView() {
                     >
                       {tp.diskpartScript}
                     </pre>
-                    <div className="row g-2 row-cols-1 row-cols-md-2">
+                    <div className="d-flex flex-column gap-1">
                       {tp.commands.map((c, idx) => (
-                        <div key={`${c.stage}-${idx}`} className="col" style={{ minWidth: 0 }}>
-                          <div className="xv-cmd-item h-100">
-                            <div className="d-flex justify-content-between align-items-center gap-2 font-monospace fw-semibold">
-                              <span className="text-truncate">
-                                {idx + 1}. {c.program}
-                              </span>
-                              <span
-                                className={`xv-badge flex-shrink-0 ${
-                                  c.destructive ? "xv-badge--warn" : "xv-badge--safe"
-                                }`}
-                              >
-                                {c.stage}
-                              </span>
-                            </div>
-                            <div
-                              className="font-monospace xv-text-secondary"
-                              style={{ fontSize: "0.72rem", overflowWrap: "anywhere" }}
+                        <div key={`${c.stage}-${idx}`} className="xv-cmd-item p-2">
+                          <div className="d-flex justify-content-between align-items-center gap-2 font-monospace fw-semibold small">
+                            <span className="text-truncate">
+                              {idx + 1}. {c.program}
+                            </span>
+                            <span
+                              className={`xv-badge xv-cm-pill-sm flex-shrink-0 ${
+                                c.destructive ? "xv-badge--warn" : "xv-badge--safe"
+                              }`}
                             >
-                              {c.args.join(" ")}
-                            </div>
+                              {c.stage}
+                            </span>
+                          </div>
+                          <div
+                            className="font-monospace xv-text-secondary"
+                            style={{ fontSize: "0.7rem", overflowWrap: "anywhere" }}
+                          >
+                            {c.args.join(" ")}
                           </div>
                         </div>
                       ))}
@@ -1120,129 +1272,152 @@ export function CloneMigrateView() {
           </div>
 
           {!dryRun && (
-            <div className="d-flex flex-column gap-2 border-top pt-3">
+            <div className="xv-cm-danger-zone">
               {plan.requiresExternalCaveatAck && (
-                <div className="form-check small">
+                <label htmlFor="clone-ext-ack" className="form-check small d-flex align-items-start gap-2 mb-0">
                   <input
                     id="clone-ext-ack"
                     type="checkbox"
-                    className="form-check-input"
+                    className="form-check-input mt-1 flex-shrink-0"
                     checked={externalAck}
                     onChange={(e) => setExternalAck(e.target.checked)}
                   />
-                  <label htmlFor="clone-ext-ack" className="form-check-label">
+                  <span>
                     I acknowledge external disk installs do not guarantee cross-PC
                     portability.
-                  </label>
-                </div>
+                  </span>
+                </label>
               )}
-              <label
-                htmlFor="clone-confirm-input"
-                className="small fw-semibold text-danger"
-              >
-                Type <code>{plan.confirmationPhrase}</code> to erase all{" "}
-                {plan.targets.length} selected target disk(s):
-              </label>
-              <input
-                id="clone-confirm-input"
-                type="text"
-                className="form-control form-control-sm font-monospace"
-                placeholder={plan.confirmationPhrase}
-                value={typedPhrase}
-                onChange={(e) => setTypedPhrase(e.target.value)}
-              />
+              <div>
+                <label
+                  htmlFor="clone-confirm-input"
+                  className="small fw-semibold text-danger mb-1 d-block"
+                >
+                  Type <code>{plan.confirmationPhrase}</code> to erase all{" "}
+                  {plan.targets.length} selected target disk(s):
+                </label>
+                <input
+                  id="clone-confirm-input"
+                  type="text"
+                  className="form-control form-control-sm font-monospace"
+                  placeholder={plan.confirmationPhrase}
+                  value={typedPhrase}
+                  onChange={(e) => setTypedPhrase(e.target.value)}
+                />
+              </div>
             </div>
           )}
 
-          <button
-            type="button"
-            className={`btn btn-sm fw-semibold w-100 ${
-              dryRun ? "btn-success" : "btn-danger"
-            }`}
-            disabled={busy || !realReady}
-            onClick={() => void handleExecute()}
-          >
-            {busy
-              ? "Running Batch…"
-              : dryRun
-                ? `Run Multi-Disk Dry-Run (${plan.targets.length} target${plan.targets.length === 1 ? "" : "s"})`
-                : `EXECUTE REAL MULTI-${mode === "disk-clone" ? "CLONE" : "MIGRATION"} (${plan.targets.length} DISKS)`}
-          </button>
+          <div className="xv-cm-action-bar">
+            <span className="small xv-text-secondary">
+              {dryRun
+                ? `Simulated batch · zero disk writes across ${plan.targets.length} target${plan.targets.length === 1 ? "" : "s"}.`
+                : `Destructive · wipes and migrates OS to ${plan.targets.length} target disk${plan.targets.length === 1 ? "" : "s"}.`}
+            </span>
+            <button
+              type="button"
+              className={`btn btn-sm ${
+                dryRun ? "xv-btn-execute-safe" : "xv-btn-execute-danger"
+              }`}
+              disabled={busy || !realReady}
+              onClick={() => void handleExecute()}
+            >
+              {busy
+                ? "Running Batch…"
+                : dryRun
+                  ? `Run Multi-Disk Dry-Run (${plan.targets.length} target${plan.targets.length === 1 ? "" : "s"})`
+                  : `Execute Real Multi-${mode === "disk-clone" ? "Clone" : "Migration"} (${plan.targets.length} Disks)`}
+            </button>
+          </div>
         </div>
       )}
 
       {Object.keys(perTargetProgress).length > 0 && (
-        <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
-          <div className="xv-section-label mb-0">Live Per-Target Progress</div>
-          <div className="row g-2 row-cols-1 row-cols-md-2">
+        <div className="xv-panel p-3 d-flex flex-column gap-2">
+          <div className="d-flex align-items-center justify-content-between gap-2">
+            <span className="xv-section-label mb-0">Live Per-Target Progress</span>
+            <span className="xv-tele-chip">
+              {Object.keys(perTargetProgress).length} active
+            </span>
+          </div>
+          <div className={targetsGridClass(Object.keys(perTargetProgress).length)}>
             {Object.values(perTargetProgress).map((p) => {
               const isErr = Boolean(p.error);
               const isDone = Boolean(p.done && !isErr);
               const pct = Math.min(100, Math.max(2, p.percent));
               return (
-                <div key={p.planId} className="col" style={{ minWidth: 0 }}>
-                  <div
-                    className={`xv-transfer-card h-100 d-flex flex-column gap-2 ${
-                      isErr ? "xv-transfer-card--error" : isDone ? "xv-transfer-card--done" : ""
-                    }`}
-                  >
-                    <div className="d-flex flex-nowrap justify-content-between align-items-center gap-2">
-                      <div className="d-flex align-items-center gap-2 min-w-0">
-                        <span
-                          className={`xv-elite-dot ${
-                            isErr
-                              ? "xv-elite-dot--error"
-                              : isDone
-                                ? "xv-elite-dot--done"
-                                : "xv-elite-dot--running"
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <span
-                          className={`xv-dt-pill flex-shrink-0 ${
-                            isErr
-                              ? "xv-dt-pill--danger"
-                              : isDone
-                                ? "xv-dt-pill--safe"
-                                : "xv-dt-pill--info"
-                          }`}
-                        >
-                          Disk {p.diskNumber}
-                        </span>
-                        <span className="fw-semibold small xv-text-primary text-truncate">
-                          {p.stageLabel}
-                        </span>
-                      </div>
+                <div
+                  key={p.planId}
+                  className={`xv-transfer-card d-flex flex-column gap-2 ${
+                    isErr
+                      ? "xv-transfer-card--error"
+                      : isDone
+                        ? "xv-transfer-card--done"
+                        : ""
+                  }`}
+                >
+                  <div className="d-flex flex-nowrap justify-content-between align-items-center gap-2">
+                    <div className="d-flex align-items-center gap-2 min-w-0">
                       <span
-                        className={`xv-elite-pct flex-shrink-0 ${
-                          isErr ? "xv-elite-pct--error" : isDone ? "xv-elite-pct--done" : ""
-                        }`}
-                      >
-                        {isErr ? "ERR" : isDone ? "100%" : `${Math.round(p.percent)}%`}
-                      </span>
-                    </div>
-                    <div className="xv-elite-track">
-                      <div
-                        className={`xv-elite-fill ${
+                        className={`xv-elite-dot ${
                           isErr
-                            ? "xv-elite-fill--error"
+                            ? "xv-elite-dot--error"
                             : isDone
-                              ? "xv-elite-fill--done"
-                              : "xv-elite-fill--running"
+                              ? "xv-elite-dot--done"
+                              : "xv-elite-dot--running"
                         }`}
-                        style={{ width: `${pct}%` }}
+                        aria-hidden="true"
                       />
-                    </div>
-                    <div className="d-flex flex-wrap align-items-center gap-1">
-                      <span className="xv-tele-chip xv-tele-chip--accent">{p.activeProgram}</span>
                       <span
-                        className="small xv-text-secondary font-monospace text-truncate"
-                        style={{ overflowWrap: "anywhere", fontSize: "0.72rem" }}
-                        title={p.message}
+                        className={`xv-dt-pill flex-shrink-0 ${
+                          isErr
+                            ? "xv-dt-pill--danger"
+                            : isDone
+                              ? "xv-dt-pill--safe"
+                              : "xv-dt-pill--info"
+                        }`}
                       >
-                        {p.message}
+                        Disk {p.diskNumber}
+                      </span>
+                      <span className="fw-semibold small xv-text-primary text-truncate">
+                        {p.stageLabel}
                       </span>
                     </div>
+                    <span
+                      className={`xv-elite-pct flex-shrink-0 ${
+                        isErr
+                          ? "xv-elite-pct--error"
+                          : isDone
+                            ? "xv-elite-pct--done"
+                            : ""
+                      }`}
+                    >
+                      {isErr ? "ERR" : isDone ? "100%" : `${Math.round(p.percent)}%`}
+                    </span>
+                  </div>
+                  <div className="xv-elite-track">
+                    <div
+                      className={`xv-elite-fill ${
+                        isErr
+                          ? "xv-elite-fill--error"
+                          : isDone
+                            ? "xv-elite-fill--done"
+                            : "xv-elite-fill--running"
+                      }`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                  <div className="d-flex align-items-center gap-2 min-w-0">
+                    <span className="xv-tele-chip xv-tele-chip--accent flex-shrink-0">
+                      {p.activeProgram}
+                    </span>
+                    <span
+                      className="small xv-text-secondary font-monospace text-truncate"
+                      style={{ fontSize: "0.71rem" }}
+                      title={p.message}
+                    >
+                      {p.message}
+                    </span>
                   </div>
                 </div>
               );
@@ -1252,63 +1427,85 @@ export function CloneMigrateView() {
       )}
 
       {report && (
-        <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
+        <div className="xv-panel p-3 d-flex flex-column gap-3">
           <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
-            <div className="xv-section-label mb-0">
-              Batch Result — {report.batchId}
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <span className="xv-section-label mb-0">Batch Result</span>
+              <span className="xv-tele-chip">{report.batchId}</span>
             </div>
-            <div className="d-flex gap-2">
-              <span className="xv-badge xv-badge--safe">
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <span className="xv-dt-pill xv-dt-pill--safe">
                 {report.completedCount} Completed
               </span>
               {report.failedCount > 0 && (
-                <span className="xv-badge xv-badge--danger">
+                <span className="xv-dt-pill xv-dt-pill--danger">
                   {report.failedCount} Failed
                 </span>
               )}
-              <span className="xv-badge xv-badge--info">
-                {report.dryRun ? "Dry-Run" : "REAL"} · Concurrency{" "}
-                {report.maxConcurrency}
+              <span className="xv-tele-chip xv-tele-chip--accent">
+                {report.dryRun ? "Dry-Run" : "REAL"} · Concurrency {report.maxConcurrency}
               </span>
             </div>
           </div>
 
-          <div className="row g-2 row-cols-1 row-cols-md-2">
-            {report.outcomes.map((o) => (
-              <div key={o.planId} className="col" style={{ minWidth: 0 }}>
-                <div className="xv-card h-100 d-flex flex-column gap-1">
-                  <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
-                    <span className="fw-semibold small">
-                      Disk {o.targetFingerprint.diskNumber}:{" "}
-                      {o.targetFingerprint.model}
+          <div className={targetsGridClass(report.outcomes.length)}>
+            {report.outcomes.map((o) => {
+              const ok = o.status === "completed";
+              return (
+                <div
+                  key={o.planId}
+                  className={`xv-cm-target-card ${
+                    ok ? "xv-cm-target-card--done" : "xv-cm-target-card--error"
+                  }`}
+                >
+                  <div className="d-flex align-items-center justify-content-between gap-2 min-w-0">
+                    <span
+                      className="xv-cm-disk-title"
+                      title={`Disk ${o.targetFingerprint.diskNumber}: ${o.targetFingerprint.model}`}
+                    >
+                      Disk {o.targetFingerprint.diskNumber}: {o.targetFingerprint.model}
                     </span>
-                    <div className="d-flex gap-2 align-items-center">
-                      <span className="xv-badge xv-badge--info font-monospace">
-                        {o.allocatedLetters[0]}:/{o.allocatedLetters[1]}:/
-                        {o.allocatedLetters[2]}:
-                      </span>
-                      <span
-                        className={`xv-badge ${
-                          o.status === "completed"
-                            ? "xv-badge--safe"
-                            : "xv-badge--danger"
-                        }`}
-                      >
-                        {o.status}
-                      </span>
-                    </div>
+                    <span
+                      className={`xv-badge xv-cm-pill-sm flex-shrink-0 ${
+                        ok ? "xv-badge--safe" : "xv-badge--danger"
+                      }`}
+                    >
+                      {formatOutcomeStatus(o.status)}
+                    </span>
                   </div>
+
+                  <div className="d-flex flex-wrap align-items-center gap-1">
+                    <span className="xv-tele-chip xv-tele-chip--accent">
+                      EFI {o.allocatedLetters[0]}:
+                    </span>
+                    <span className="xv-tele-chip xv-tele-chip--accent">
+                      OS {o.allocatedLetters[1]}:
+                    </span>
+                    <span className="xv-tele-chip xv-tele-chip--accent">
+                      Rec {o.allocatedLetters[2]}:
+                    </span>
+                  </div>
+
                   {o.error && (
-                    <div className="small text-danger font-monospace">{o.error}</div>
+                    <div
+                      className="small text-danger font-monospace"
+                      style={{ overflowWrap: "anywhere" }}
+                    >
+                      {o.error}
+                    </div>
                   )}
+
                   {!o.error && o.outputs.length > 0 && (
-                    <div className="small xv-text-secondary font-monospace">
-                      {o.commandsRun.length} step(s) executed in {o.elapsedSeconds}s
+                    <div className="xv-cm-result-summary">
+                      <span>{o.commandsRun.length} steps executed</span>
+                      <span className="fw-bold xv-text-primary">
+                        {o.elapsedSeconds}s
+                      </span>
                     </div>
                   )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

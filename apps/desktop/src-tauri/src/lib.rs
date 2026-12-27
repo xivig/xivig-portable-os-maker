@@ -24,6 +24,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         commands::get_app_info,
         commands::is_experimental_tools_enabled,
+        commands::is_os_migration_real_enabled,
         commands::is_partition_utility_real_enabled,
         commands::get_worker_diagnostics,
         commands::get_system_telemetry,
@@ -78,6 +79,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         commands::get_app_info,
         commands::is_experimental_tools_enabled,
+        commands::is_os_migration_real_enabled,
         commands::is_partition_utility_real_enabled,
         commands::get_worker_diagnostics,
         commands::get_system_telemetry,
@@ -95,6 +97,7 @@ pub fn run() {
         commands::run_windows_real,
         commands::run_linux_dry_run,
         commands::plan_clone_migration,
+        commands::run_clone_migration,
         commands::plan_raw_disk_clone,
         commands::run_raw_disk_clone,
         commands::plan_multi_clone_migration,
@@ -130,6 +133,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         commands::get_app_info,
         commands::is_experimental_tools_enabled,
+        commands::is_os_migration_real_enabled,
         commands::is_partition_utility_real_enabled,
         commands::get_worker_diagnostics,
         commands::get_system_telemetry,

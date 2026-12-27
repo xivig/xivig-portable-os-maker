@@ -225,7 +225,7 @@ export function DeployView() {
           <h1 className="xv-page-title mb-1">OS Deployment Planner</h1>
           <p className="small xv-text-secondary mb-0">
             This page requires the native desktop runtime to inspect physical disks and local
-            ISO/WIM media. Launch <code>Xivig-OS-Studio-1.3.3.exe</code> (or run{" "}
+            ISO/WIM media. Launch <code>Xivig-OS-Studio-1.3.4.exe</code> (or run{" "}
             <code>pnpm tauri dev</code>) instead of opening the frontend in a browser.
           </p>
         </div>
