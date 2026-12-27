@@ -27,8 +27,9 @@ use portableos_recovery::{
 use portableos_security::{canonical_deployment_plan_json, ApprovalStore, IssuedApproval};
 use portableos_storage::StorageProvider;
 use portableos_win_storage::{
-    compute_file_sha256, dismount_local_image, inspect_local_image, pick_local_image_file,
-    sample_system_telemetry, verify_sha256_match, SystemTelemetry, WindowsReadOnlyStorageBackend,
+    cleanup_stale_mounts, compute_file_sha256, dismount_local_image, inspect_local_image,
+    pick_local_image_file, sample_system_telemetry, verify_sha256_match, StaleMountCleanupReport,
+    SystemTelemetry, WindowsReadOnlyStorageBackend,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -358,6 +359,34 @@ pub async fn dismount_iso(path: String) -> Result<(), PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || dismount_local_image(&path))
         .await
         .map_err(|err| PortableOsError::StorageReadError(format!("dismount task failed: {err}")))?
+}
+
+/// Safely removes stale/ghost drive letters (like leftover `S:`/`W:`/`R:` from interrupted
+/// deploys or unmounted ISOs) from Explorer `MountPoints2` and runs `mountvol /R`.
+#[tauri::command]
+pub async fn cleanup_stale_drive_mounts() -> Result<StaleMountCleanupReport, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let storage = WindowsReadOnlyStorageBackend;
+        let mut live = Vec::new();
+        if let Ok(disks) = storage.list_disks() {
+            for d in disks {
+                for p in d.partitions {
+                    if let Some(ch) = p
+                        .drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                    {
+                        live.push(ch.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+        Ok(cleanup_stale_mounts(&live))
+    })
+    .await
+    .map_err(|err| {
+        PortableOsError::StorageReadError(format!("stale mount cleanup task failed: {err}"))
+    })?
 }
 
 #[tauri::command]

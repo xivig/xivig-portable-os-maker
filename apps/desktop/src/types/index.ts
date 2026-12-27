@@ -216,6 +216,13 @@ export interface JobHistoryRecord {
   summary: string;
 }
 
+export interface StaleMountCleanupReport {
+  removedExplorerLetters: string[];
+  mountvolRan: boolean;
+  warnings: string[];
+  message: string;
+}
+
 export interface RecoveryDiagnosis {
   jobId: string;
   targetModel: string;

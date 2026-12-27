@@ -21,6 +21,7 @@ import type {
   RawDiskClonePlan,
   RawDiskCloneReport,
   RestoreConflictReport,
+  StaleMountCleanupReport,
   VentoyBootloaderStatus,
   WindowsOobeOptions,
   CompatibilityCheck,
@@ -750,6 +751,10 @@ export async function runWindowsReal(params: {
     compactOs: params.compactOs,
     oobeOptions: params.oobeOptions ?? null,
   });
+}
+
+export async function cleanupStaleDriveMounts(): Promise<StaleMountCleanupReport> {
+  return invoke<StaleMountCleanupReport>("cleanup_stale_drive_mounts");
 }
 
 export async function cancelActiveJob(): Promise<void> {

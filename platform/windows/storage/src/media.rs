@@ -7,7 +7,7 @@ use portableos_core::{constant_time_eq, sha256_bytes};
 use portableos_errors::PortableOsError;
 use portableos_models::{CpuArchitecture, ImageEdition, ImageFormat, ImageMetadata, OsFamily};
 use portableos_security::{reject_reparse_ancestors, validate_safe_input_path};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
@@ -188,22 +188,215 @@ fn untrack_mounted_iso(clean_path: &str) -> Result<(), PortableOsError> {
     Ok(())
 }
 
-/// Cleans up any ISO mounts left behind after an earlier crash or forced exit (HIGH-04).
-/// Retains entries that fail to dismount so they can be retried on the next startup.
-pub fn cleanup_abandoned_iso_mounts() {
-    let items = read_mounted_manifest();
-    if items.is_empty() {
-        return;
-    }
-    let mut remaining = Vec::new();
-    for iso in items {
-        if dismount_local_image(&iso).is_err() {
-            remaining.push(iso);
+/// Result of cleaning stale/orphaned Windows drive letters (`Explorer\MountPoints2` & `mountvol /R`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleMountCleanupReport {
+    pub removed_explorer_letters: Vec<String>,
+    pub mountvol_ran: bool,
+    pub warnings: Vec<String>,
+    pub message: String,
+}
+
+/// Pure helper selecting only single-letter stale keys from `HKCU\...\MountPoints2` output
+/// that are NOT `A/B/C` and NOT in `live_letters`.
+pub fn parse_stale_mountpoint_letters(reg_output: &str, live_letters: &[char]) -> Vec<char> {
+    let mut stale = Vec::new();
+    for line in reg_output.lines() {
+        let trimmed = line.trim();
+        let Some(last) = trimmed.rsplit('\\').next() else {
+            continue;
+        };
+        if last.len() == 1 {
+            let ch = last.chars().next().unwrap_or(' ').to_ascii_uppercase();
+            if ch.is_ascii_uppercase()
+                && !matches!(ch, 'A'..='C')
+                && !live_letters.iter().any(|l| l.to_ascii_uppercase() == ch)
+                && !stale.contains(&ch)
+            {
+                stale.push(ch);
+            }
         }
     }
-    if let Err(err) = write_mounted_manifest(&remaining) {
-        eprintln!("Warning: failed to update ISO mount manifest during cleanup: {err}");
+    stale.sort();
+    stale
+}
+
+/// Safely removes stale/ghost drive letters that are no longer mounted:
+/// 1. Removes dead single-letter subkeys from `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2`.
+/// 2. Runs `mountvol.exe /R` (best-effort; purges orphaned `HKLM\SYSTEM\MountedDevices` when elevated).
+///
+/// NEVER touches `A:`, `B:`, `C:`, or any currently live volume in `live_letters` or `X:\`.
+pub fn cleanup_stale_mounts(live_letters: &[char]) -> StaleMountCleanupReport {
+    let mut protected: Vec<char> = vec!['A', 'B', 'C'];
+    for &ch in live_letters {
+        let up = ch.to_ascii_uppercase();
+        if up.is_ascii_uppercase() && !protected.contains(&up) {
+            protected.push(up);
+        }
     }
+    let mut removed_explorer_letters = Vec::new();
+    let mut warnings = Vec::new();
+    let mut mountvol_ran = false;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for ch in 'A'..='Z' {
+            if Path::new(&format!(r"{ch}:\")).exists() && !protected.contains(&ch) {
+                protected.push(ch);
+            }
+        }
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let reg_exe = Path::new(&sys_root).join("System32").join("reg.exe");
+        let base_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2";
+        if let Ok(out) = std::process::Command::new(&reg_exe)
+            .args(["query", base_key])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for ch in parse_stale_mountpoint_letters(&text, &protected) {
+                let target_key = format!(r"{base_key}\{ch}");
+                match std::process::Command::new(&reg_exe)
+                    .args(["delete", &target_key, "/f"])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                {
+                    Ok(res) if res.status.success() => {
+                        removed_explorer_letters.push(format!("{ch}:"));
+                    }
+                    Ok(res) => warnings.push(format!(
+                        "Could not remove stale Explorer entry {ch}: ({})",
+                        String::from_utf8_lossy(&res.stderr).trim()
+                    )),
+                    Err(e) => {
+                        warnings.push(format!("reg delete failed for {ch}: {e}"));
+                    }
+                }
+            }
+        }
+        let mountvol_exe = Path::new(&sys_root).join("System32").join("mountvol.exe");
+        match std::process::Command::new(mountvol_exe)
+            .arg("/R")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(res) if res.status.success() => {
+                mountvol_ran = true;
+            }
+            Ok(res) => {
+                let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                if !err.is_empty() {
+                    warnings.push(format!(
+                        "mountvol /R skipped (run elevated to purge HKLM MountedDevices): {err}"
+                    ));
+                }
+            }
+            Err(e) => warnings.push(format!("mountvol /R unavailable: {e}")),
+        }
+
+        // Also detect & remove dangling kernel `\Global??\<L>:` symlinks pointing to deleted
+        // `\Device\HarddiskVolumeN` objects (when `DriveInfo.IsReady == false` and absent from
+        // `Win32_Volume` + `live_letters` + A/B/C). Succeeds immediately when running elevated.
+        let protected_list = protected
+            .iter()
+            .map(|c| format!("'{c}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ps_dos = format!(
+            r#"
+$protected = @({protected_list})
+$vols = @(Get-CimInstance Win32_Volume -ErrorAction SilentlyContinue | Where-Object {{ $_.DriveLetter }} | ForEach-Object {{ $_.DriveLetter.Substring(0,1).ToUpper() }})
+if ($vols.Count -eq 0) {{ exit 0 }}
+$live = @($protected + $vols | Select-Object -Unique)
+$candidates = @([System.IO.DriveInfo]::GetDrives() | Where-Object {{ $_.DriveType -eq 'Fixed' -and -not $_.IsReady -and ($live -notcontains $_.Name.Substring(0,1).ToUpper()) }})
+if ($candidates.Count -eq 0) {{ exit 0 }}
+Add-Type -Namespace XvDos -Name K32 -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet=CharSet.Auto, SetLastError=true)]
+public static extern uint QueryDosDevice(string lpDeviceName, System.Text.StringBuilder lpTargetPath, int ucchMax);
+[DllImport("kernel32.dll", CharSet=CharSet.Auto, SetLastError=true)]
+public static extern bool DefineDosDevice(uint dwFlags, string lpDeviceName, string lpTargetPath);
+'@
+foreach ($d in $candidates) {{
+  $ch = $d.Name.Substring(0,1).ToUpper()
+  $sb = New-Object System.Text.StringBuilder 1024
+  $n = [XvDos.K32]::QueryDosDevice("${{ch}}:", $sb, 1024)
+  $tgt = $sb.ToString()
+  if ($n -gt 0 -and $tgt -like '\Device\HarddiskVolume*') {{
+    $ok = [XvDos.K32]::DefineDosDevice(7, "${{ch}}:", $tgt)
+    if ($ok) {{ Write-Output "REMOVED:${{ch}}:" }} else {{ Write-Output "LOCKED:${{ch}}:$tgt" }}
+  }}
+}}
+"#
+        );
+        if let Ok(out) = run_readonly_powershell(&ps_dos, "stale-dos-symlink") {
+            for line in out.lines() {
+                if let Some(ch) = line.strip_prefix("REMOVED:") {
+                    if !removed_explorer_letters.contains(&ch.to_string()) {
+                        removed_explorer_letters.push(ch.to_string());
+                    }
+                } else if let Some(rest) = line.strip_prefix("LOCKED:") {
+                    warnings.push(format!(
+                        "Dangling drive symlink {rest} requires Administrator permission to remove (or a reboot)."
+                    ));
+                }
+            }
+        }
+    }
+
+    let message = if removed_explorer_letters.is_empty() {
+        if mountvol_ran {
+            "No stale Explorer drive letters found; mountvol /R cleared orphaned system mount points."
+                .to_string()
+        } else {
+            "No stale Explorer drive letters found.".to_string()
+        }
+    } else {
+        format!(
+            "Cleaned {} stale drive letter(s): {}{}",
+            removed_explorer_letters.len(),
+            removed_explorer_letters.join(", "),
+            if mountvol_ran {
+                " (+ mountvol /R completed)."
+            } else {
+                "."
+            }
+        )
+    };
+
+    StaleMountCleanupReport {
+        removed_explorer_letters,
+        mountvol_ran,
+        warnings,
+        message,
+    }
+}
+
+/// Cleans up any ISO mounts left behind after an earlier crash or forced exit (HIGH-04)
+/// and prunes dead/ghost single-letter Explorer `MountPoints2` entries safely.
+pub fn cleanup_abandoned_iso_mounts() {
+    let items = read_mounted_manifest();
+    if !items.is_empty() {
+        let mut remaining = Vec::new();
+        for iso in items {
+            if dismount_local_image(&iso).is_err() {
+                remaining.push(iso);
+            }
+        }
+        if let Err(err) = write_mounted_manifest(&remaining) {
+            eprintln!("Warning: failed to update ISO mount manifest during cleanup: {err}");
+        }
+    }
+    let _ = cleanup_stale_mounts(&[]);
 }
 
 #[derive(Debug, Deserialize)]
@@ -561,6 +754,21 @@ mod tests {
         assert_eq!(
             classify_image_provenance(h, Some(other), &[h.to_string()]),
             ImageProvenanceStatus::Mismatch
+        );
+    }
+
+    #[test]
+    fn stale_mountpoint_parser_protects_abc_and_live_letters() {
+        let sample = "\
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\C\n\
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\D\n\
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\F\n\
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\S\n\
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\W\n\
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\{guid}\n";
+        assert_eq!(
+            parse_stale_mountpoint_letters(sample, &['D', 'F']),
+            vec!['S', 'W']
         );
     }
 }

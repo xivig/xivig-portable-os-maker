@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { cleanupStaleDriveMounts, formatIpcError, isTauriRuntime } from "../../lib/ipc";
 import { useAppStore } from "../../stores/appStore";
 
 export function RecoveryView() {
@@ -6,6 +7,28 @@ export function RecoveryView() {
   const isDeploying = useAppStore((s) => s.isDeploying);
   const isRefreshingAudit = useAppStore((s) => s.isRefreshingAudit);
   const refreshAuditData = useAppStore((s) => s.refreshAuditData);
+  const [cleaningMounts, setCleaningMounts] = useState(false);
+  const [cleanupMsg, setCleanupMsg] = useState<string | null>(null);
+  const [cleanupWarnings, setCleanupWarnings] = useState<string[]>([]);
+
+  const handleCleanStaleMounts = async () => {
+    setCleanupMsg(null);
+    setCleanupWarnings([]);
+    if (!isTauriRuntime()) {
+      setCleanupMsg("Launch the desktop executable to clean stale drive letters.");
+      return;
+    }
+    setCleaningMounts(true);
+    try {
+      const res = await cleanupStaleDriveMounts();
+      setCleanupMsg(res.message);
+      setCleanupWarnings(res.warnings ?? []);
+    } catch (err) {
+      setCleanupMsg(formatIpcError(err));
+    } finally {
+      setCleaningMounts(false);
+    }
+  };
 
   useEffect(() => {
     // Avoid triggering heavy CIM disk enumeration while an active operation is writing.
@@ -33,6 +56,15 @@ export function RecoveryView() {
           <button
             type="button"
             className="btn btn-sm xv-btn-ghost px-3 text-nowrap"
+            disabled={cleaningMounts || isDeploying}
+            onClick={() => void handleCleanStaleMounts()}
+            title="Removes orphaned ghost drive letters (like leftover S:/W:/R:) that are no longer mounted"
+          >
+            {cleaningMounts ? "Cleaning…" : "Clean Stale Letters"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm xv-btn-ghost px-3 text-nowrap"
             disabled={isRefreshingAudit}
             onClick={() => void refreshAuditData()}
           >
@@ -40,6 +72,26 @@ export function RecoveryView() {
           </button>
         </div>
       </div>
+
+      {cleanupMsg && (
+        <div
+          className="small py-1 px-3 rounded-3 d-flex flex-column gap-1"
+          role="status"
+          style={{
+            backgroundColor: "var(--xv-accent-soft)",
+            border: "1px solid var(--xv-accent-border)",
+          }}
+        >
+          <div>{cleanupMsg}</div>
+          {cleanupWarnings.length > 0 && (
+            <ul className="mb-0 ps-3 xv-text-secondary" style={{ fontSize: "0.74rem" }}>
+              {cleanupWarnings.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {isDeploying && (
         <div

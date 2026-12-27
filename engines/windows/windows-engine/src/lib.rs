@@ -387,12 +387,56 @@ where
                     "configure-recovery (skipped/warning — WinRE remains inside {os_letter}:\\Windows\\System32\\Recovery): {err}"
                 ));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                // Best-effort cleanup on failure/cancel so temp letters (e.g. S:, R:) never linger.
+                let _ = run_best_effort_temp_letter_cleanup(
+                    storage,
+                    plan,
+                    esp_letter,
+                    winre_letter,
+                    cancel,
+                    &mut on_progress,
+                );
+                return Err(err);
+            }
         }
     }
 
-    // Best-effort cleanup: unassign temporary EFI & Recovery drive letters so deployed drives
-    // match standard Windows Setup (only the Windows OS partition stays visible in Explorer).
+    // Best-effort cleanup: unassign temporary EFI & Recovery drive letters and purge orphaned
+    // mountvol entries so deployed drives match standard Windows Setup (only OS stays visible).
+    notes.extend(run_best_effort_temp_letter_cleanup(
+        storage,
+        plan,
+        esp_letter,
+        winre_letter,
+        cancel,
+        &mut on_progress,
+    ));
+
+    Ok(DryRunExecutionReport {
+        plan_id: plan.plan_id.clone(),
+        status: DeploymentJobStatus::Completed,
+        identity_revalidated: true,
+        commands,
+        diskpart_script,
+        verification_passed: true,
+        notes,
+    })
+}
+
+fn run_best_effort_temp_letter_cleanup<S, F>(
+    storage: &S,
+    plan: &DeploymentPlan,
+    esp_letter: char,
+    winre_letter: char,
+    cancel: Option<&ActiveJobCancel>,
+    on_progress: &mut F,
+) -> Vec<String>
+where
+    S: StorageProvider,
+    F: FnMut(ProgressUpdate),
+{
+    let mut notes = Vec::new();
     if let Ok(post_disk) = storage.inspect_disk(&plan.target_fingerprint.device_id) {
         if let Some(cleanup_script) =
             build_cleanup_temp_letters_script(&post_disk, esp_letter, winre_letter)
@@ -417,7 +461,7 @@ where
                     cleanup_runner.execute_streaming_cancellable(
                         &cleanup_cmd,
                         cancel,
-                        &mut on_progress,
+                        on_progress,
                     )
                 }) {
                     Ok(out) => notes.push(format!(
@@ -430,16 +474,58 @@ where
             }
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let mountvol_exe = std::path::Path::new(&sys_root)
+            .join("System32")
+            .join("mountvol.exe");
+        let _ = std::process::Command::new(mountvol_exe)
+            .arg("/R")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
 
-    Ok(DryRunExecutionReport {
-        plan_id: plan.plan_id.clone(),
-        status: DeploymentJobStatus::Completed,
-        identity_revalidated: true,
-        commands,
-        diskpart_script,
-        verification_passed: true,
-        notes,
-    })
+        // Remove any dangling kernel DOS symlink left behind for the temporary EFI/WinRE letters
+        // (exact-match `\Device\HarddiskVolume*` only, never touching live `Win32_Volume` entries).
+        let ps_exe = std::path::Path::new(&sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let esp_u = esp_letter.to_ascii_uppercase();
+        let re_u = winre_letter.to_ascii_uppercase();
+        let ps_cmd = format!(
+            r#"
+$targets = @('{esp_u}','{re_u}') | Where-Object {{ $_ -notin @('A','B','C') }}
+$live = @(Get-CimInstance Win32_Volume -ErrorAction SilentlyContinue | Where-Object {{ $_.DriveLetter }} | ForEach-Object {{ $_.DriveLetter.Substring(0,1).ToUpper() }})
+if ($live.Count -eq 0) {{ exit 0 }}
+$candidates = @($targets | Where-Object {{ $live -notcontains $_ }})
+if ($candidates.Count -eq 0) {{ exit 0 }}
+Add-Type -Namespace XvDos -Name K32 -MemberDefinition '[DllImport("kernel32.dll", CharSet=CharSet.Auto, SetLastError=true)] public static extern uint QueryDosDevice(string n, System.Text.StringBuilder p, int m); [DllImport("kernel32.dll", CharSet=CharSet.Auto, SetLastError=true)] public static extern bool DefineDosDevice(uint f, string n, string p);'
+foreach ($ch in $candidates) {{
+  $sb = New-Object System.Text.StringBuilder 1024
+  $n = [XvDos.K32]::QueryDosDevice("${{ch}}:", $sb, 1024)
+  $t = $sb.ToString()
+  if ($n -gt 0 -and $t -like '\Device\HarddiskVolume*') {{
+    [void][XvDos.K32]::DefineDosDevice(7, "${{ch}}:", $t)
+  }}
+}}
+"#
+        );
+        let _ = std::process::Command::new(ps_exe)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    notes
 }
 
 /// Builds a validated DiskPart script removing temporary drive letters from the deployed
