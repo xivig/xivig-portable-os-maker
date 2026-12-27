@@ -1831,5 +1831,50 @@ mod tests {
             only_benign_appexeclink_failures_with(&prog_files, &summary, |_| true),
             None
         );
+
+        // Edge cases: spaces, Unicode, trailing punctuation, long path, duplicate lines, localized msg.
+        assert_eq!(
+            extract_robocopy_copy_error_path(
+                r"2026/12/28 08:16:00 ERROR 1920 (0x00000780) Copying File C:\Users\Alice Smith\AppData\Local\Microsoft\WindowsApps\My App (Ünîcödé).exe The file cannot be accessed by the system."
+            )
+            .as_deref(),
+            Some(r"C:\Users\Alice Smith\AppData\Local\Microsoft\WindowsApps\My App (Ünîcödé).exe")
+        );
+        // Localized error line without `Copying File ` MUST fail closed (returns None).
+        assert_eq!(
+            extract_robocopy_copy_error_path(
+                r"2026/12/28 08:16:00 ERROR 1920 (0x00000780) Fichier copié C:\Users\Alice\AppData\Local\Microsoft\WindowsApps\App.exe"
+            ),
+            None
+        );
+        // Trailing whitespace/missing filename returns None.
+        assert_eq!(
+            extract_robocopy_copy_error_path(
+                "2026/12/28 08:16:00 ERROR 1920 (0x00000780) Copying File   "
+            ),
+            None
+        );
+        // Long path (> 260 chars) extracts intact and is checked by verifier.
+        let long_path = format!(
+            r"C:\Users\Alice\AppData\Local\Microsoft\WindowsApps\{}\stub.exe",
+            "a".repeat(260)
+        );
+        let long_line = format!(
+            "2026/12/28 08:16:00 ERROR 1920 (0x00000780) Copying File {long_path} The file cannot be accessed by the system."
+        );
+        assert_eq!(
+            extract_robocopy_copy_error_path(&long_line).as_deref(),
+            Some(long_path.as_str())
+        );
+        // Duplicate error lines matching failed count=2 succeed only if verifier confirms each.
+        let dup_lines = vec![benign[0].clone(), benign[0].clone()];
+        assert_eq!(
+            only_benign_appexeclink_failures_with(&dup_lines, &summary, |_| true).map(|v| v.len()),
+            Some(2)
+        );
+        assert_eq!(
+            only_benign_appexeclink_failures_with(&dup_lines, &summary, |_| false),
+            None
+        );
     }
 }

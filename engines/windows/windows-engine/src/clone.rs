@@ -1055,24 +1055,92 @@ fn collect_user_temp_dirs(source_os_drive: &str) -> Vec<String> {
     out
 }
 
-/// Validates the `/XD` section of an approved `robocopy.exe` plan command without mutating it.
-/// Ensures every full-path exclusion is strictly either `<src>\Windows\Temp` or a validated
-/// `<src>\Users\<user>\AppData\Local\Temp` directory, and returns the drive-relative per-user
-/// suffixes so empty `Temp` folders can be recreated on the target volume.
+/// Exact case-insensitive allowlist of bare directory names permitted inside `robocopy /XD`.
+/// Any other bare name (e.g. `Windows`, `Users`, `Program Files`, `System32`, `drivers`)
+/// is rejected so arbitrary directories can never be omitted from OS migration.
+const ALLOWED_BARE_EXCLUSIONS: &[&str] =
+    &["$RECYCLE.BIN", "System Volume Information", "Config.Msi"];
+
+/// Revalidates every existing component along `<drive>:\<rel>` is a real non-reparse directory.
+/// Fails closed if any component became a symlink, NTFS junction/reparse point, or non-directory
+/// between planning and execution.
+fn revalidate_excluded_dir_not_reparse(drive: &str, rel: &str) -> Result<(), PortableOsError> {
+    let mut cur = std::path::PathBuf::from(format!(r"{drive}\"));
+    for seg in rel.split('\\').filter(|s| !s.is_empty()) {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(_) if is_real_non_reparse_dir(&cur) => {}
+            Ok(_) => {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Excluded migration directory failed non-reparse revalidation: `{}`",
+                    cur.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Failed to revalidate excluded migration directory `{}`: {e}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates the complete `robocopy.exe` source/destination and `/XD` section of an approved
+/// migration plan command without mutating it.
+///
+/// Enforces:
+/// - Exact source (`<source_os_drive>\`) and destination (`<os_letter>:\`) arguments.
+/// - At most one `/XD` section, non-empty when present.
+/// - Bare exclusions restricted strictly to `ALLOWED_BARE_EXCLUSIONS` (case-insensitive).
+/// - Full-path exclusions restricted strictly to `<src>\Windows\Temp` or validated
+///   `<src>\Users\<single-user-segment>\AppData\Local\Temp`.
+/// - Live non-reparse directory revalidation along every excluded path when present on disk.
 fn validate_and_extract_planned_temp_rels(
     cmd: &PlannedCommand,
     source_os_drive: &str,
+    target_os_letter: char,
 ) -> Result<Vec<String>, PortableOsError> {
     if cmd.stage != "mirror-os-files" || !cmd.program.eq_ignore_ascii_case("robocopy.exe") {
         return Ok(Vec::new());
     }
     let drive = source_os_drive.trim().trim_end_matches('\\');
     let prefix = format!(r"{drive}\");
+    let expected_dst = format!(r"{target_os_letter}:\");
+    if cmd.args.len() < 2 {
+        return Err(PortableOsError::SafetyViolation(
+            "Malformed robocopy.exe migration command: missing source or destination arguments"
+                .to_string(),
+        ));
+    }
+    if !cmd.args[0].eq_ignore_ascii_case(&prefix) {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Robocopy source `{}` does not match approved source `{prefix}`",
+            cmd.args[0]
+        )));
+    }
+    if !cmd.args[1].eq_ignore_ascii_case(&expected_dst) {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Robocopy destination `{}` does not match approved destination `{expected_dst}`",
+            cmd.args[1]
+        )));
+    }
+
     let win_temp = format!(r"{drive}\Windows\Temp");
+    let mut xd_count = 0usize;
     let mut in_xd = false;
+    let mut xd_entries = 0usize;
     let mut rels = Vec::new();
     for arg in cmd.args.iter().skip(2) {
         if arg.eq_ignore_ascii_case("/XD") {
+            xd_count += 1;
+            if xd_count > 1 {
+                return Err(PortableOsError::SafetyViolation(
+                    "Rejected duplicate `/XD` section in robocopy migration plan".to_string(),
+                ));
+            }
             in_xd = true;
             continue;
         }
@@ -1083,23 +1151,41 @@ fn validate_and_extract_planned_temp_rels(
         if !in_xd {
             continue;
         }
-        // Bare folder names (`$RECYCLE.BIN`, `System Volume Information`, `Config.Msi`) have no
-        // separators; any path containing separators/colons MUST pass strict temp validation.
+        xd_entries += 1;
         if arg.contains('\\') || arg.contains('/') || arg.contains(':') {
             if arg.eq_ignore_ascii_case(&win_temp) {
+                revalidate_excluded_dir_not_reparse(drive, r"Windows\Temp")?;
                 continue;
             }
             if is_safe_user_temp_exclusion(drive, arg) {
                 let norm = arg.trim().trim_end_matches('\\');
                 if norm.len() > prefix.len() {
-                    rels.push(norm[prefix.len()..].to_string());
+                    let rel = norm[prefix.len()..].to_string();
+                    revalidate_excluded_dir_not_reparse(drive, &rel)?;
+                    if !rels.iter().any(|r: &String| r.eq_ignore_ascii_case(&rel)) {
+                        rels.push(rel);
+                    }
                 }
             } else {
                 return Err(PortableOsError::SafetyViolation(format!(
                     "Rejected unauthorized robocopy /XD exclusion in migration plan: `{arg}`"
                 )));
             }
+        } else {
+            let allowed = ALLOWED_BARE_EXCLUSIONS
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(arg));
+            if !allowed {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Rejected unauthorized bare robocopy /XD exclusion in migration plan: `{arg}`"
+                )));
+            }
         }
+    }
+    if xd_count == 1 && xd_entries == 0 {
+        return Err(PortableOsError::SafetyViolation(
+            "Malformed robocopy `/XD` section: no exclusion entries provided".to_string(),
+        ));
     }
     Ok(rels)
 }
@@ -1865,7 +1951,7 @@ where
         let (_source_live, _target_live) = verify_source_and_target_identity(storage, plan)?;
         let mut cmd_to_run = cmd.clone();
         let skipped_temp_rels =
-            validate_and_extract_planned_temp_rels(&cmd_to_run, &plan.source_os_drive)?;
+            validate_and_extract_planned_temp_rels(&cmd_to_run, &plan.source_os_drive, os_letter)?;
         if let Some(ref g) = vss_guard {
             rewrite_robocopy_source(&mut cmd_to_run, &g.mount_path());
         }
@@ -2176,6 +2262,7 @@ where
                         let skipped_temp_rels = validate_and_extract_planned_temp_rels(
                             &cmd_to_run,
                             &tp.source_os_drive,
+                            os_letter,
                         )?;
                         if let Some(mount) = vss_ref {
                             rewrite_robocopy_source(&mut cmd_to_run, mount);
@@ -2759,17 +2846,67 @@ mod tests {
         }
 
         // Execution-time `/XD` validator accepts the planned command and rejects tampered exclusions.
-        assert!(validate_and_extract_planned_temp_rels(&robo, "C:").is_err()); // already rewritten to VSS mount!
-        let mut clean_robo = plan
+        let planned_os_letter = plan.allocated_letters[1];
+        assert!(validate_and_extract_planned_temp_rels(&robo, "C:", planned_os_letter).is_err()); // already rewritten to VSS mount!
+        let clean_robo = plan
             .commands
             .iter()
             .find(|c| c.program.eq_ignore_ascii_case("robocopy.exe"))
             .unwrap()
             .clone();
-        assert!(validate_and_extract_planned_temp_rels(&clean_robo, "C:").is_ok());
-        clean_robo
+        assert!(
+            validate_and_extract_planned_temp_rels(&clean_robo, "C:", planned_os_letter).is_ok()
+        );
+
+        // Unauthorized full-path exclusion MUST be rejected.
+        let mut bad_full = clean_robo.clone();
+        bad_full
             .args
             .push(r"C:\Windows\System32\drivers".to_string());
-        assert!(validate_and_extract_planned_temp_rels(&clean_robo, "C:").is_err());
+        assert!(
+            validate_and_extract_planned_temp_rels(&bad_full, "C:", planned_os_letter).is_err()
+        );
+
+        // Unauthorized bare directory exclusions MUST be rejected.
+        for bad_bare in [
+            "Windows",
+            "Users",
+            "Program Files",
+            "System32",
+            "drivers",
+            "ArbitraryDir",
+        ] {
+            let mut tampered = clean_robo.clone();
+            tampered.args.push(bad_bare.to_string());
+            assert!(
+                validate_and_extract_planned_temp_rels(&tampered, "C:", planned_os_letter).is_err(),
+                "MUST reject unauthorized bare /XD exclusion: {bad_bare}"
+            );
+        }
+
+        // Duplicate `/XD`, empty `/XD`, and altered source/dest MUST be rejected.
+        let mut dup_xd = clean_robo.clone();
+        dup_xd.args.push("/XD".to_string());
+        dup_xd.args.push("$RECYCLE.BIN".to_string());
+        assert!(validate_and_extract_planned_temp_rels(&dup_xd, "C:", planned_os_letter).is_err());
+
+        let mut empty_xd = clean_robo.clone();
+        let xd_idx = empty_xd
+            .args
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case("/XD"))
+            .unwrap();
+        empty_xd.args.truncate(xd_idx + 1);
+        assert!(
+            validate_and_extract_planned_temp_rels(&empty_xd, "C:", planned_os_letter).is_err()
+        );
+
+        let mut bad_src = clean_robo.clone();
+        bad_src.args[0] = r"D:\".to_string();
+        assert!(validate_and_extract_planned_temp_rels(&bad_src, "C:", planned_os_letter).is_err());
+
+        let mut bad_dst = clean_robo;
+        bad_dst.args[1] = r"Z:\".to_string();
+        assert!(validate_and_extract_planned_temp_rels(&bad_dst, "C:", planned_os_letter).is_err());
     }
 }

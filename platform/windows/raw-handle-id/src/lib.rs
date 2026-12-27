@@ -98,6 +98,12 @@ mod win {
 
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x0000_0007;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
     const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
@@ -123,11 +129,20 @@ mod win {
             lp_overlapped: *mut c_void,
         ) -> i32;
 
-        fn FindFirstFileW(
+        fn CreateFileW(
             lp_file_name: *const u16,
-            lp_find_file_data: *mut Win32FindDataW,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
         ) -> *mut c_void;
-        fn FindClose(h_find_file: *mut c_void) -> i32;
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
     #[repr(C)]
@@ -137,51 +152,100 @@ mod win {
     }
 
     #[repr(C)]
-    struct Win32FindDataW {
+    struct ByHandleFileInformation {
         dw_file_attributes: u32,
         ft_creation_time: FileTime,
         ft_last_access_time: FileTime,
         ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
         n_file_size_high: u32,
         n_file_size_low: u32,
-        dw_reserved0: u32,
-        dw_reserved1: u32,
-        c_file_name: [u16; 260],
-        c_alternate_file_name: [u16; 14],
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
     }
 
+    /// Opens `path` with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` (never
+    /// following symlinks/reparse points) and reads attributes + `ReparseTag` directly from the
+    /// opened handle via `GetFileInformationByHandle` and `FSCTL_GET_REPARSE_POINT`.
     pub(super) fn probe_path_reparse_info(path: &str) -> Result<PathReparseInfo, String> {
         let wide: Vec<u16> = std::ffi::OsStr::new(path)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let mut data = std::mem::MaybeUninit::<Win32FindDataW>::zeroed();
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `data` is valid writable storage for
-        // `WIN32_FIND_DATAW`. Handle is immediately closed on success before returning.
-        let handle = unsafe { FindFirstFileW(wide.as_ptr(), data.as_mut_ptr()) };
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `CreateFileW` requests only attribute read
+        // access without following reparse points. Handle is closed before returning.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ_WRITE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
         if handle == INVALID_HANDLE_VALUE {
             return Err(format!(
-                "FindFirstFileW failed for `{path}`: {}",
+                "CreateFileW(OPEN_REPARSE_POINT) failed for `{path}`: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        // SAFETY: `FindFirstFileW` succeeded, so `data` is initialized and `handle` is valid.
-        let info = unsafe {
-            let d = data.assume_init();
-            let _ = FindClose(handle);
-            let is_dir = (d.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            let is_reparse_point = (d.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-            PathReparseInfo {
-                is_dir,
-                is_reparse_point,
-                reparse_tag: if is_reparse_point {
-                    Some(d.dw_reserved0)
-                } else {
-                    None
-                },
+
+        let mut file_info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        // SAFETY: `handle` is valid and `file_info` is writable storage for `BY_HANDLE_FILE_INFORMATION`.
+        let ok = unsafe { GetFileInformationByHandle(handle, file_info.as_mut_ptr()) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `handle` was successfully opened above and is closed once here.
+            unsafe { CloseHandle(handle) };
+            return Err(format!(
+                "GetFileInformationByHandle failed for `{path}`: {err}"
+            ));
+        }
+        // SAFETY: `GetFileInformationByHandle` returned non-zero so `file_info` is initialized.
+        let attrs = unsafe { file_info.assume_init().dw_file_attributes };
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let is_reparse_point = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+        let reparse_tag = if is_reparse_point {
+            // `MAXIMUM_REPARSE_DATA_BUFFER_SIZE` is 16 KiB; first 4 bytes are `ReparseTag` (`ULONG`).
+            let mut buf = vec![0u8; 16 * 1024];
+            let mut returned: u32 = 0;
+            // SAFETY: `handle` is valid, `buf` is uniquely owned writable storage of `buf.len()`.
+            let rc = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_GET_REPARSE_POINT,
+                    std::ptr::null(),
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            // SAFETY: `handle` is closed exactly once before returning.
+            unsafe { CloseHandle(handle) };
+            if rc == 0 || returned < 4 {
+                return Err(format!(
+                    "FSCTL_GET_REPARSE_POINT failed for `{path}`: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
+            Some(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]))
+        } else {
+            // SAFETY: `handle` is closed exactly once before returning.
+            unsafe { CloseHandle(handle) };
+            None
         };
-        Ok(info)
+
+        Ok(PathReparseInfo {
+            is_dir,
+            is_reparse_point,
+            reparse_tag,
+        })
     }
 
     #[repr(C)]
@@ -473,10 +537,21 @@ mod tests {
         let f = File::open(&tmp).unwrap();
         let res = query_opened_disk_identity(&f);
         drop(f);
+        let info = probe_path_reparse_info(&tmp.to_string_lossy()).unwrap();
         let _ = std::fs::remove_file(&tmp);
         assert!(
             res.is_err(),
             "regular file handle must not pass disk IOCTL probe"
         );
+        assert!(!info.is_dir);
+        assert!(!info.is_reparse_point);
+        assert!(!info.is_appexec_link_stub());
+
+        let dir = std::env::temp_dir();
+        let dir_info = probe_path_reparse_info(&dir.to_string_lossy()).unwrap();
+        assert!(dir_info.is_dir);
+        assert!(!dir_info.is_appexec_link_stub());
+
+        assert!(probe_path_reparse_info(r"C:\nonexistent-xivig-reparse-probe-check").is_err());
     }
 }
