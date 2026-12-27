@@ -12,22 +12,22 @@ export function SettingsView() {
   const setSoundEnabled = useAppStore((s) => s.setSoundEnabled);
 
   return (
-    <div className="d-flex flex-column gap-3">
+    <div className="d-flex flex-column gap-2">
       <div>
         <div className="xv-eyebrow">Preferences</div>
-        <h1 className="xv-page-title">Settings</h1>
-        <p className="small xv-text-secondary mb-0 mt-1">
-          Customize appearance and review enforced deployment safety policies.
+        <h1 className="xv-page-title mb-0">Settings</h1>
+        <p className="xv-text-secondary mb-0" style={{ fontSize: "0.76rem" }}>
+          Appearance, audio feedback &amp; enforced safety guardrails.
         </p>
       </div>
 
-      <div className="xv-panel d-flex flex-column gap-3">
+      <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
         <div className="xv-section-label mb-0">Appearance</div>
-        <div className="d-flex flex-wrap justify-content-between align-items-center gap-3">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
           <div>
-            <div className="fw-semibold">Color Theme</div>
-            <div className="small xv-text-secondary">
-              Switch between Obsidian Studio (Dark) and Porcelain Titanium (Light).
+            <div className="fw-semibold small">Color Theme</div>
+            <div className="xv-text-secondary" style={{ fontSize: "0.76rem" }}>
+              Obsidian Studio (Dark) or Porcelain Titanium (Light).
             </div>
           </div>
           <div className="xv-segmented" role="group" aria-label="Theme selection">
@@ -55,95 +55,94 @@ export function SettingsView() {
         </div>
       </div>
 
-      <div className="xv-panel d-flex flex-column gap-3">
+      <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
         <div className="xv-section-label mb-0">Audio Feedback</div>
-        <div className="d-flex flex-wrap justify-content-between align-items-center gap-3">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
           <div>
-            <div className="fw-semibold">Completion &amp; Error Chimes</div>
-            <div className="small xv-text-secondary">
-              Play synthesized chimes when deployments, clones, or partition operations
-              complete, warn before erasing, or stop with an error.
+            <div className="fw-semibold small">Completion &amp; Error Chimes</div>
+            <div className="xv-text-secondary" style={{ fontSize: "0.76rem" }}>
+              Synthesized tones for completed jobs, warnings &amp; errors.
             </div>
           </div>
-          <div className="xv-segmented" role="group" aria-label="Sound notifications">
-            <button
-              type="button"
-              className={`xv-segmented-btn ${
-                soundEnabled ? "xv-segmented-btn--active-safe" : ""
-              }`}
-              aria-pressed={soundEnabled}
-              onClick={() => {
-                setSoundEnabled(true);
-                playSuccessSound(true);
-              }}
-            >
-              On
-            </button>
-            <button
-              type="button"
-              className={`xv-segmented-btn ${
-                !soundEnabled ? "xv-segmented-btn--active-danger" : ""
-              }`}
-              aria-pressed={!soundEnabled}
-              onClick={() => setSoundEnabled(false)}
-            >
-              Muted
-            </button>
+          <div className="d-flex flex-wrap align-items-center gap-2">
+            <div className="xv-segmented" role="group" aria-label="Sound notifications">
+              <button
+                type="button"
+                className={`xv-segmented-btn ${
+                  soundEnabled ? "xv-segmented-btn--active-safe" : ""
+                }`}
+                aria-pressed={soundEnabled}
+                onClick={() => {
+                  setSoundEnabled(true);
+                  playSuccessSound(true);
+                }}
+              >
+                On
+              </button>
+              <button
+                type="button"
+                className={`xv-segmented-btn ${
+                  !soundEnabled ? "xv-segmented-btn--active-danger" : ""
+                }`}
+                aria-pressed={!soundEnabled}
+                onClick={() => setSoundEnabled(false)}
+              >
+                Muted
+              </button>
+            </div>
           </div>
         </div>
         <div className="d-flex flex-wrap gap-2">
           <button
             type="button"
-            className="btn btn-sm xv-btn-ghost"
+            className="btn btn-sm xv-btn-ghost py-1 px-3"
             onClick={() => playSuccessSound(true)}
           >
-            Test Success Chime
+            Test Success
           </button>
           <button
             type="button"
-            className="btn btn-sm xv-btn-ghost"
+            className="btn btn-sm xv-btn-ghost py-1 px-3"
             onClick={() => playWarningSound(true)}
           >
-            Test Warning Alert
+            Test Warning
           </button>
           <button
             type="button"
-            className="btn btn-sm xv-btn-ghost"
+            className="btn btn-sm xv-btn-ghost py-1 px-3"
             onClick={() => playErrorSound(true)}
           >
-            Test Error Tone
+            Test Error
           </button>
         </div>
       </div>
 
-      <div className="xv-panel d-flex flex-column gap-3">
+      <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
         <div className="xv-section-label mb-0">Safety Policies</div>
-        <div className="xv-cmd-item d-flex flex-wrap justify-content-between align-items-center gap-3">
+        <div className="xv-cmd-item py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
           <div>
-            <div className="fw-semibold">Dry-Run Default &amp; Explicit Approval</div>
-            <div className="small xv-text-secondary">
-              Real Mode requires typed disk confirmation (<code>ERASE DISK N</code>) and
-              pre-write identity revalidation.
+            <div className="fw-semibold small">Dry-Run Default &amp; Explicit Approval</div>
+            <div className="xv-text-secondary" style={{ fontSize: "0.75rem" }}>
+              Typed confirmation (<code>ERASE DISK N</code>) + identity revalidation.
             </div>
           </div>
           <span className="xv-badge xv-badge--safe">Enforced On</span>
         </div>
-        <div className="xv-cmd-item d-flex flex-wrap justify-content-between align-items-center gap-3">
+        <div className="xv-cmd-item py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
           <div>
-            <div className="fw-semibold">Host System Disk Hard-Block</div>
-            <div className="small xv-text-secondary">
-              Blocks selection, partitioning, or formatting of the active OS / boot disk.
+            <div className="fw-semibold small">Host System Disk Hard-Block</div>
+            <div className="xv-text-secondary" style={{ fontSize: "0.75rem" }}>
+              Blocks OS / boot / protected volumes from destructive writes.
             </div>
           </div>
           <span className="xv-badge xv-badge--safe">Locked On</span>
         </div>
-        <div className="xv-cmd-item d-flex flex-wrap justify-content-between align-items-center gap-3">
+        <div className="xv-cmd-item py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
           <div>
-            <div className="fw-semibold">Allowlisted Privileged Binaries</div>
-            <div className="small xv-text-secondary">
-              Only validated invocations of <code>diskpart</code>, <code>dism</code>,{" "}
-              <code>bcdboot</code>, <code>reagentc</code>, and <code>robocopy</code> are
-              permitted.
+            <div className="fw-semibold small">Allowlisted Privileged Binaries</div>
+            <div className="xv-text-secondary" style={{ fontSize: "0.75rem" }}>
+              Scoped to <code>diskpart</code>, <code>dism</code>, <code>bcdboot</code>,{" "}
+              <code>reagentc</code>, <code>robocopy</code> &amp; pinned <code>Ventoy2Disk</code>.
             </div>
           </div>
           <span className="xv-badge xv-badge--info">Verified</span>
