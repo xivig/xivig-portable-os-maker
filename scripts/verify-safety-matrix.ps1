@@ -48,16 +48,45 @@ $rustCmd = "${cmdPrefix}cargo fmt --all -- --check && " +
     "cargo check ${offlineFlag}-p xivig-os-worker -p xivig-os-studio-desktop --features experimental-destructive-tools"
 
 cmd /c $rustCmd
-if ($LASTEXITCODE -ne 0) {
-    throw "Rust safety matrix failed (exit $LASTEXITCODE)"
+$rustExit = $LASTEXITCODE
+if ($rustExit -ne 0) {
+    throw "Rust safety matrix failed (exit $rustExit)"
 }
 
 pnpm typecheck
-if ($LASTEXITCODE -ne 0) { throw "Frontend typecheck failed" }
+$typecheckExit = $LASTEXITCODE
+if ($typecheckExit -ne 0) { throw "Frontend typecheck failed" }
 pnpm test
-if ($LASTEXITCODE -ne 0) { throw "Frontend tests failed" }
+$testExit = $LASTEXITCODE
+if ($testExit -ne 0) { throw "Frontend tests failed" }
 pnpm build
-if ($LASTEXITCODE -ne 0) { throw "Frontend production build failed" }
+$buildExit = $LASTEXITCODE
+if ($buildExit -ne 0) { throw "Frontend production build failed" }
+
+# Emit machine-readable provenance report (gitignored under target/) for audit traceability.
+$reportDir = "target"
+if (-not (Test-Path -LiteralPath $reportDir)) { New-Item -ItemType Directory -Path $reportDir | Out-Null }
+$commitSha = (git rev-parse HEAD 2>$null | Out-String).Trim()
+$report = [ordered]@{
+    generatedUtc = (Get-Date).ToUniversalTime().ToString("o")
+    commitSha    = $commitSha
+    os           = [System.Environment]::OSVersion.VersionString
+    offlineMode  = (-not [bool]$AllowOnline)
+    toolchains   = [ordered]@{
+        rustc = (rustc --version 2>$null | Out-String).Trim()
+        node  = (node --version 2>$null | Out-String).Trim()
+        pnpm  = (pnpm --version 2>$null | Out-String).Trim()
+    }
+    exitCodes    = [ordered]@{
+        rustMatrix = $rustExit
+        typecheck  = $typecheckExit
+        vitest     = $testExit
+        viteBuild  = $buildExit
+    }
+}
+$reportPath = Join-Path $reportDir "safety-matrix-report.json"
+$report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $reportPath -Encoding UTF8
+Write-Host "Machine-readable provenance report written to $reportPath" -ForegroundColor DarkGray
 
 Write-Host "=== Automated Safety Matrix PASSED ===" -ForegroundColor Green
 Write-Host "Reminder: Disposable VM/VHDX & physical-disk hardware gates remain manual per docs/HARDWARE_TEST_MATRIX.md." -ForegroundColor Yellow

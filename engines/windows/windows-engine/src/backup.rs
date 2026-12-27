@@ -4205,6 +4205,40 @@ mod tests {
         }
         assert_eq!(tail.last().unwrap().2, "completed");
 
+        // 3. Verify partial truncation & unexpected record extension produce digests matching
+        //    NEITHER the committed NOR the prepared pending digest (fail closed under 2PC).
+        let probe_j = zip_dir.join("probe-journal.jsonl");
+        fs::write(&probe_j, b"").unwrap();
+        let rec = RestoreJournalRecord {
+            seq: 1,
+            rel_path: "hello.txt".to_string(),
+            had_existing: true,
+            state: "intent".to_string(),
+            detail: None,
+        };
+        let prev_sha = portableos_core::sha256_file_hex(&probe_j).unwrap();
+        let (line, pending_sha) = preview_wal_append_sha256(&probe_j, &rec).unwrap();
+        // Partial/truncated write during crash MUST differ from both prev and pending.
+        fs::write(&probe_j, &line[..line.len() / 2]).unwrap();
+        let trunc_sha = portableos_core::sha256_file_hex(&probe_j).unwrap();
+        assert_ne!(trunc_sha, prev_sha);
+        assert_ne!(trunc_sha, pending_sha);
+        // Full write matches pending digest exactly.
+        fs::write(&probe_j, line.as_bytes()).unwrap();
+        assert_eq!(
+            portableos_core::sha256_file_hex(&probe_j).unwrap(),
+            pending_sha
+        );
+        // Unexpected extra record appended MUST differ from both prev and pending.
+        let mut extended = line;
+        extended.push_str(
+            "{\"seq\":2,\"relPath\":\"evil.txt\",\"hadExisting\":false,\"state\":\"committed\"}\n",
+        );
+        fs::write(&probe_j, extended.as_bytes()).unwrap();
+        let ext_sha = portableos_core::sha256_file_hex(&probe_j).unwrap();
+        assert_ne!(ext_sha, prev_sha);
+        assert_ne!(ext_sha, pending_sha);
+
         for p in [src, dst, zip_dir] {
             let _ = fs::remove_dir_all(&p);
         }

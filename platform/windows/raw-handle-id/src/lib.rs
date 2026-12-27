@@ -13,12 +13,17 @@
 use std::fs::File;
 
 /// Hardware identity and geometry read directly from an opened physical-disk handle.
+///
+/// `physical_sector_size` is explicitly `Option<u64>`: when Windows cannot report an
+/// authoritative physical sector size via `StorageAccessAlignmentProperty`, this crate
+/// returns `None` rather than silently substituting `logical_sector_size` (which would
+/// misreport 512e drives as 512n).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenedDiskIdentity {
     pub device_number: u32,
     pub capacity_bytes: u64,
     pub logical_sector_size: u64,
-    pub physical_sector_size: u64,
+    pub physical_sector_size: Option<u64>,
     pub serial_number: Option<String>,
     pub gpt_disk_id: Option<String>,
     pub mbr_signature: Option<u32>,
@@ -207,7 +212,7 @@ mod win {
         ]
         .concat();
         let mut align_out = [0u8; std::mem::size_of::<StorageAccessAlignmentDescriptor>()];
-        let (mut logical_sector_size, mut physical_sector_size) = match ioctl_out(
+        let (mut logical_sector_size, physical_sector_size) = match ioctl_out(
             handle,
             IOCTL_STORAGE_QUERY_PROPERTY,
             Some((&align_q_bytes, align_q_bytes.len())),
@@ -226,9 +231,9 @@ mod win {
                     align_out[22],
                     align_out[23],
                 ]) as u64;
-                (logical, physical)
+                (logical, (physical > 0).then_some(physical))
             }
-            _ => (0, 0),
+            _ => (0, None),
         };
 
         if logical_sector_size == 0 {
@@ -246,9 +251,8 @@ mod win {
                 logical_sector_size =
                     u32::from_ne_bytes([geom_out[20], geom_out[21], geom_out[22], geom_out[23]])
                         as u64;
-                if physical_sector_size == 0 {
-                    physical_sector_size = logical_sector_size;
-                }
+                // NOTE: Do NOT substitute `logical_sector_size` for `physical_sector_size`:
+                // `DISK_GEOMETRY_EX` does not provide authoritative physical sector size (e.g. 512e).
             }
         }
         if logical_sector_size == 0 {

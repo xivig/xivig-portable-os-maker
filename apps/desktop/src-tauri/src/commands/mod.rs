@@ -3269,6 +3269,11 @@ fn verify_anchor_records(
             "RecoveryRequired: restore transaction `{operation_id}` is already RETIRED — refusing resurrection of a stale/replayed transaction directory."
         )));
     }
+    if latest.state == "completed" && latest.pending_journal_sha256.is_some() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: completed restore anchor for `{operation_id}` must not carry a dangling pending journal digest."
+        )));
+    }
     if !portableos_core::constant_time_eq(
         &latest.meta_sha256.to_ascii_lowercase(),
         &live_meta_sha256.to_ascii_lowercase(),
@@ -4049,11 +4054,27 @@ mod tests {
         // Rolling journal back to `j_prev` after Phase C MUST fail closed!
         assert!(verify_anchor_records(
             &key,
-            &[prepared, committed],
+            &[prepared.clone(), committed.clone()],
             "rst-2p",
             ".xivig-restore-tx-2p",
             &meta_sha,
             &j_prev
+        )
+        .is_err());
+
+        // Terminal `completed` state MUST NOT carry a dangling pending_journal_sha256!
+        let mut bad_completed = committed;
+        bad_completed.seq = 3;
+        bad_completed.state = "completed".to_string();
+        bad_completed.pending_journal_sha256 = Some(j_tampered.clone());
+        bad_completed.mac_hex = compute_anchor_mac(&key, &bad_completed);
+        assert!(verify_anchor_records(
+            &key,
+            &[prepared, bad_completed],
+            "rst-2p",
+            ".xivig-restore-tx-2p",
+            &meta_sha,
+            &j_tampered
         )
         .is_err());
     }

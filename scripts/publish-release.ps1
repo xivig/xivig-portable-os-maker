@@ -183,8 +183,12 @@ Signed Windows release for **$productName $tag** verified against ``SHA256SUMS.t
 $notesFile = Join-Path ([System.IO.Path]::GetTempPath()) ("xivig-release-notes-" + [guid]::NewGuid().ToString("N") + ".md")
 Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
 try {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     gh release view $tag *> $null
-    if ($LASTEXITCODE -eq 0) {
+    $releaseExists = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $prevEap
+    if ($releaseExists) {
         Write-Output "Release $tag already exists — uploading/clobbering assets..."
         gh release upload $tag @assets --clobber
         if ($LASTEXITCODE -ne 0) { throw "gh release upload failed (exit $LASTEXITCODE)" }
