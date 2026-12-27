@@ -99,7 +99,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bcdboot-adapter"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
 ]
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "debian-adapter"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "serde",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "dism-adapter"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "portableos-models",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "fedora-adapter"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "serde",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "filesystem-manager"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "portableos-models",
@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "grub-manager"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
 ]
@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "image-inspector"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "portableos-models",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "initramfs-manager"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
 ]
@@ -1626,7 +1626,7 @@ checksum = "91d3c7928816ab9ebef4682f0ade7e64c74f0ecd50428cef4eeaa5aa62155307"
 
 [[package]]
 name = "linux-engine"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "debian-adapter",
  "fedora-adapter",
@@ -2192,7 +2192,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-boot"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-models",
  "serde",
@@ -2200,7 +2200,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-core"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "getrandom 0.3.4",
  "portableos-errors",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-database"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-core",
  "portableos-errors",
@@ -2221,7 +2221,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-errors"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-executor"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "serde",
@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-iso"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "portableos-models",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-logging"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -2254,21 +2254,21 @@ dependencies = [
 
 [[package]]
 name = "portableos-models"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "portableos-partition"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-models",
 ]
 
 [[package]]
 name = "portableos-planner"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "portableos-iso",
@@ -2278,7 +2278,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-recovery"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "portableos-models",
@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-security"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-core",
  "portableos-errors",
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-storage"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "portableos-models",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-verification"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-models",
  "serde",
@@ -2316,14 +2316,14 @@ dependencies = [
 
 [[package]]
 name = "portableos-win-deploy-env"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "portableos-win-device-enum"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "portableos-models",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "portableos-win-privilege"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "serde",
@@ -2342,11 +2342,11 @@ dependencies = [
 
 [[package]]
 name = "portableos-win-raw-handle-id"
-version = "1.3.12"
+version = "1.3.13"
 
 [[package]]
 name = "portableos-win-storage"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "image-inspector",
  "portableos-core",
@@ -3538,7 +3538,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ubuntu-adapter"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
  "serde",
@@ -3941,7 +3941,7 @@ dependencies = [
 
 [[package]]
 name = "windows-engine"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "bcdboot-adapter",
  "dism-adapter",
@@ -4019,7 +4019,7 @@ dependencies = [
 
 [[package]]
 name = "windows-recovery"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-errors",
 ]
@@ -4241,7 +4241,7 @@ dependencies = [
 
 [[package]]
 name = "xivig-os-studio-desktop"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "linux-engine",
  "portableos-core",
@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "xivig-os-worker"
-version = "1.3.12"
+version = "1.3.13"
 dependencies = [
  "portableos-core",
  "portableos-errors",
