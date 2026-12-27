@@ -4,6 +4,7 @@ import { showDeploySuccessAlert, showErrorAlert } from "../../lib/alerts";
 import {
   formatBusLabel,
   formatBytesGiB,
+  formatDiskSerial,
   isSelectableTarget,
 } from "../../lib/format";
 import {
@@ -12,14 +13,19 @@ import {
   isTauriRuntime,
   issueDestructiveApproval,
   planMultiCloneMigration,
+  planRawDiskClone,
   runMultiCloneMigration,
+  runRawDiskClone,
 } from "../../lib/ipc";
 import { useAppStore } from "../../stores/appStore";
 import type {
   CloneMode,
+  DeploymentProgressEvent,
   MultiCloneExecutionReport,
   MultiCloneMigrationPlan,
   MultiCloneProgressEvent,
+  RawDiskClonePlan,
+  RawDiskCloneReport,
 } from "../../types";
 
 const CONCURRENCY_OPTIONS = [1, 2, 3, 4] as const;
@@ -45,6 +51,11 @@ export function CloneMigrateView() {
 
   const [plan, setPlan] = useState<MultiCloneMigrationPlan | null>(null);
   const [report, setReport] = useState<MultiCloneExecutionReport | null>(null);
+  const [rawPlan, setRawPlan] = useState<RawDiskClonePlan | null>(null);
+  const [rawReport, setRawReport] = useState<RawDiskCloneReport | null>(null);
+  const [verifyReadback, setVerifyReadback] = useState(true);
+  const [liveOsAck, setLiveOsAck] = useState(false);
+  const [rawProgress, setRawProgress] = useState<DeploymentProgressEvent | null>(null);
   const [externalAck, setExternalAck] = useState(false);
   const [typedPhrase, setTypedPhrase] = useState("");
   const [busy, setBusy] = useState(false);
@@ -94,9 +105,22 @@ export function CloneMigrateView() {
         unlisten = fn;
       }
     });
+    let unlistenRaw: (() => void) | undefined;
+    void listen<DeploymentProgressEvent>("deployment-progress", (event) => {
+      if (!disposed && event.payload.jobId.includes("raw-clone-")) {
+        setRawProgress(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenRaw = fn;
+      }
+    });
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenRaw?.();
     };
   }, []);
 
@@ -126,11 +150,16 @@ export function CloneMigrateView() {
   const toggleTarget = (deviceId: string) => {
     setPlan(null);
     setReport(null);
-    setTargetDeviceIds((prev) =>
-      prev.includes(deviceId)
+    setRawPlan(null);
+    setRawReport(null);
+    setTargetDeviceIds((prev) => {
+      if (mode === "disk-clone") {
+        return prev[0] === deviceId ? [] : [deviceId];
+      }
+      return prev.includes(deviceId)
         ? prev.filter((id) => id !== deviceId)
-        : [...prev, deviceId]
-    );
+        : [...prev, deviceId];
+    });
   };
 
   const selectAllEligible = () => {
@@ -160,12 +189,15 @@ export function CloneMigrateView() {
   const handleGeneratePlan = async () => {
     setError(null);
     setReport(null);
+    setRawReport(null);
+    setRawProgress(null);
     setPerTargetProgress({});
     setTypedPhrase("");
     setExternalAck(false);
+    setLiveOsAck(false);
     if (!isTauriRuntime()) {
       setError(
-        "Launch the desktop executable to generate a live multi-disk clone/migration plan."
+        "Launch the desktop executable to generate a live clone/migration plan."
       );
       return;
     }
@@ -175,17 +207,97 @@ export function CloneMigrateView() {
     }
     setBusy(true);
     try {
-      const p = await planMultiCloneMigration({
-        sourceDeviceId,
-        targetDeviceIds,
-        mode,
-        maxConcurrency,
-      });
-      setPlan(p);
+      if (mode === "disk-clone") {
+        const targetId = targetDeviceIds[0];
+        if (!targetId) {
+          setError("Select one destination disk for True Physical Disk Clone.");
+          return;
+        }
+        const rp = await planRawDiskClone({
+          sourceDeviceId,
+          targetDeviceId: targetId,
+          verifyReadback,
+        });
+        setPlan(null);
+        setRawPlan(rp);
+      } else {
+        const p = await planMultiCloneMigration({
+          sourceDeviceId,
+          targetDeviceIds,
+          mode,
+          maxConcurrency,
+        });
+        setRawPlan(null);
+        setPlan(p);
+      }
     } catch (err) {
       setError(formatIpcError(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleExecuteRawClone = async () => {
+    if (!rawPlan) return;
+    setError(null);
+    setRawReport(null);
+    setRawProgress(null);
+    setBusy(true);
+    if (!dryRun) {
+      setIsDeploying(true);
+    }
+    try {
+      if (!dryRun && !experimentalEnabled) {
+        throw new Error(
+          "Real True Physical Disk Clone execution is disabled in standard v1.0 builds. Rebuild with -IncludeExperimentalClone (--features experimental-destructive-tools)."
+        );
+      }
+      const targetId = rawPlan.targetFingerprint.deviceId;
+      let approvalId: string | undefined;
+      if (!dryRun) {
+        const issued = await issueDestructiveApproval({
+          planRequest: {
+            kind: "raw-disk-clone",
+            source_device_id: sourceDeviceId,
+            target_device_id: targetId,
+            verify_readback: rawPlan.verifyReadback,
+            live_os_ack: liveOsAck,
+          },
+          typedConfirmation: typedPhrase,
+          externalCaveatAck: externalAck,
+        });
+        approvalId = issued.approvalId;
+      }
+
+      const res = await runRawDiskClone({
+        sourceDeviceId,
+        targetDeviceId: targetId,
+        verifyReadback: rawPlan.verifyReadback,
+        liveOsAck,
+        dryRun,
+        typedConfirmation: typedPhrase,
+        approvalId,
+      });
+      setRawReport(res);
+      void refreshAuditData();
+      if (!dryRun) {
+        void showDeploySuccessAlert(
+          "True Physical Disk Clone Complete",
+          `Cloned ${formatBytesGiB(res.bytesCopied)} (SHA-256 verified: ${res.verificationPassed ? "YES" : "NO"}).`
+        );
+      }
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setError(msg);
+      if (!dryRun) {
+        void showErrorAlert("Raw Disk Clone Failed", msg);
+      }
+    } finally {
+      setBusy(false);
+      if (!dryRun) {
+        setIsDeploying(false);
+        void refreshDisks();
+      }
     }
   };
 
@@ -260,6 +372,15 @@ export function CloneMigrateView() {
     }
   };
 
+  const rawRealReady =
+    rawPlan !== null &&
+    rawPlan.compatible &&
+    (dryRun ||
+      (experimentalEnabled &&
+        typedPhrase.trim() === rawPlan.confirmationPhrase &&
+        (!rawPlan.requiresExternalCaveatAck || externalAck) &&
+        (!rawPlan.requiresLiveOsAck || liveOsAck)));
+
   const realReady =
     plan !== null &&
     plan.allCompatible &&
@@ -275,8 +396,17 @@ export function CloneMigrateView() {
           <div className="xv-eyebrow">Migration Studio · Multi-Disk</div>
           <h1 className="xv-page-title mb-0">Concurrent Disk Clone &amp; OS Migration</h1>
           <p className="small xv-text-secondary mb-0">
-            Sequential <code>diskpart.exe</code> partitioning + concurrent{" "}
-            <code>robocopy.exe</code> &amp; <code>bcdboot.exe /p</code> across targets.
+            {mode === "disk-clone" ? (
+              <>
+                Raw sector-by-sector copy (<code>4 MiB</code> aligned) + streaming{" "}
+                <code>SHA-256</code> verify + automatic Backup GPT relocation.
+              </>
+            ) : (
+              <>
+                Sequential <code>diskpart.exe</code> partitioning + concurrent{" "}
+                <code>robocopy.exe</code> &amp; <code>bcdboot.exe /p</code> across targets.
+              </>
+            )}
           </p>
         </div>
         <div className="xv-segmented" role="group" aria-label="Execution mode">
@@ -332,6 +462,9 @@ export function CloneMigrateView() {
                   setMode("os-migration");
                   setPlan(null);
                   setReport(null);
+                  setRawPlan(null);
+                  setRawReport(null);
+                  setRawProgress(null);
                 }}
               >
                 <div className="fw-semibold small mb-0">OS Migration (File-Level · Recommended)</div>
@@ -343,17 +476,28 @@ export function CloneMigrateView() {
             <div className="col-md-6">
               <button
                 type="button"
-                className="xv-mode-card p-2 px-3 opacity-50"
-                aria-pressed={false}
-                disabled
-                title="True sector/partition-aware Disk Clone (Gate 0.7) is hard-blocked in the backend until implemented."
+                className={`xv-mode-card p-2 px-3 ${mode === "disk-clone" ? "xv-mode-card--active" : ""}`}
+                aria-pressed={mode === "disk-clone"}
+                onClick={() => {
+                  setMode("disk-clone");
+                  setPlan(null);
+                  setReport(null);
+                  setRawPlan(null);
+                  setRawReport(null);
+                  setRawProgress(null);
+                  setTargetDeviceIds((prev) =>
+                    prev.length > 1 && prev[0] ? [prev[0]] : prev
+                  );
+                }}
               >
                 <div className="d-flex align-items-center justify-content-between gap-2">
                   <span className="fw-semibold small mb-0">True Physical Disk Clone</span>
-                  <span className="xv-badge xv-badge--warn">Unavailable</span>
+                  <span className={`xv-badge ${experimentalEnabled ? "xv-badge--safe" : "xv-badge--info"}`}>
+                    {experimentalEnabled ? "Real Engine" : "Dry-Run / Flag"}
+                  </span>
                 </div>
                 <div className="xv-text-secondary" style={{ fontSize: "0.75rem", lineHeight: 1.3 }}>
-                  Sector/partition-aware cloning is pending Gate 0.7 (hard-blocked in backend).
+                  Exact raw sector-by-sector copy, SHA-256 read-back verify &amp; GPT backup relocation.
                 </div>
               </button>
             </div>
@@ -387,32 +531,49 @@ export function CloneMigrateView() {
             </select>
           </div>
 
-          <div style={{ flex: "0 1 210px", minWidth: 185 }}>
-            <label htmlFor="clone-concurrency-select" className="xv-section-label mb-1">
-              Max Parallel Targets
-            </label>
-            <select
-              id="clone-concurrency-select"
-              className="form-select form-select-sm xv-select"
-              value={maxConcurrency}
-              onChange={(e) => {
-                setMaxConcurrency(Number(e.target.value));
-                setPlan(null);
-              }}
-            >
-              {CONCURRENCY_OPTIONS.map((n) => (
-                <option key={n} value={n}>
-                  {n === 1
-                    ? "1 (Sequential)"
-                    : n === 2
-                      ? "2 (Balanced · Default)"
-                      : n === 4
-                        ? "4 (Max Parallel)"
-                        : `${n} Parallel`}
-                </option>
-              ))}
-            </select>
-          </div>
+          {mode === "disk-clone" ? (
+            <div className="d-flex align-items-center" style={{ flex: "0 1 250px", minWidth: 210, paddingBottom: 6 }}>
+              <label className="form-check small d-flex align-items-center gap-2 mb-0" style={{ cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  className="form-check-input mt-0"
+                  checked={verifyReadback}
+                  onChange={(e) => {
+                    setVerifyReadback(e.target.checked);
+                    setRawPlan(null);
+                  }}
+                />
+                <span>Full SHA-256 read-back verify</span>
+              </label>
+            </div>
+          ) : (
+            <div style={{ flex: "0 1 210px", minWidth: 185 }}>
+              <label htmlFor="clone-concurrency-select" className="xv-section-label mb-1">
+                Max Parallel Targets
+              </label>
+              <select
+                id="clone-concurrency-select"
+                className="form-select form-select-sm xv-select"
+                value={maxConcurrency}
+                onChange={(e) => {
+                  setMaxConcurrency(Number(e.target.value));
+                  setPlan(null);
+                }}
+              >
+                {CONCURRENCY_OPTIONS.map((n) => (
+                  <option key={n} value={n}>
+                    {n === 1
+                      ? "1 (Sequential)"
+                      : n === 2
+                        ? "2 (Balanced · Default)"
+                        : n === 4
+                          ? "4 (Max Parallel)"
+                          : `${n} Parallel`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div style={{ flex: "0 0 auto" }}>
             <button
@@ -421,7 +582,11 @@ export function CloneMigrateView() {
               disabled={busy || !sourceDeviceId || targetDeviceIds.length === 0}
               onClick={() => void handleGeneratePlan()}
             >
-              {busy ? "Planning…" : "Build Batch Plan"}
+              {busy
+                ? "Planning…"
+                : mode === "disk-clone"
+                  ? "Build Raw Clone Plan"
+                  : "Build Batch Plan"}
             </button>
           </div>
         </div>
@@ -429,18 +594,21 @@ export function CloneMigrateView() {
         <div>
           <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
             <div className="xv-section-label mb-0">
-              Destination Disks — Select 1 or More ({targetDeviceIds.length} selected:{" "}
-              {selectedCounts.internal} internal, {selectedCounts.external} external)
+              {mode === "disk-clone"
+                ? `Destination Disk — Select 1 Target (≥ source capacity)`
+                : `Destination Disks — Select 1 or More (${targetDeviceIds.length} selected: ${selectedCounts.internal} internal, ${selectedCounts.external} external)`}
             </div>
             <div className="d-flex gap-2">
-              <button
-                type="button"
-                className="btn btn-sm btn-outline-secondary"
-                disabled={eligibleTargets.length === 0}
-                onClick={selectAllEligible}
-              >
-                Select All Eligible ({eligibleTargets.length})
-              </button>
+              {mode !== "disk-clone" && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline-secondary"
+                  disabled={eligibleTargets.length === 0}
+                  onClick={selectAllEligible}
+                >
+                  Select All Eligible ({eligibleTargets.length})
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-sm btn-outline-secondary"
@@ -507,7 +675,7 @@ export function CloneMigrateView() {
                       </div>
                       <div className="small xv-text-secondary font-monospace">
                         {formatBytesGiB(d.fingerprint.capacityBytes)} ·{" "}
-                        {d.partitionStyle} · SN: {d.fingerprint.serial ?? "N/A"}
+                        {d.partitionStyle} · SN: {formatDiskSerial(d.fingerprint.serial)}
                       </div>
                     </div>
                   </label>
@@ -521,6 +689,235 @@ export function CloneMigrateView() {
       {error && (
         <div className="alert alert-danger py-2 small mb-0" role="alert">
           {error}
+        </div>
+      )}
+
+      {rawPlan && (
+        <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
+          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div className="xv-section-label mb-0">
+              Raw Sector Clone Plan — {rawPlan.planId}
+            </div>
+            <span
+              className={`xv-badge ${
+                rawPlan.compatible ? "xv-badge--safe" : "xv-badge--danger"
+              }`}
+            >
+              {rawPlan.compatible ? "Ready" : "Blocked"}
+            </span>
+          </div>
+
+          <div className="row g-2">
+            <div className="col-6 col-md-3">
+              <div className="xv-card p-2">
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Source Disk</div>
+                <div className="fw-bold small">
+                  Disk {rawPlan.sourceFingerprint.diskNumber} · {formatBytesGiB(rawPlan.sourceCapacityBytes)}
+                </div>
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
+                  {rawPlan.sourcePartitionStyle} · {rawPlan.sourcePartitionCount} partition(s)
+                </div>
+              </div>
+            </div>
+            <div className="col-6 col-md-3">
+              <div className="xv-card p-2">
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Target Disk</div>
+                <div className="fw-bold small">
+                  Disk {rawPlan.targetFingerprint.diskNumber} · {formatBytesGiB(rawPlan.targetCapacityBytes)}
+                </div>
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
+                  SN: {formatDiskSerial(rawPlan.targetFingerprint.serial)}
+                </div>
+              </div>
+            </div>
+            <div className="col-6 col-md-3">
+              <div className="xv-card p-2">
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>GPT Layout</div>
+                <div className="fw-bold small">
+                  {rawPlan.requiresGptRelocation ? "Auto-Relocate" : "1:1 Exact"}
+                </div>
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
+                  {rawPlan.chunkSizeBytes / (1024 * 1024)} MiB aligned · {rawPlan.verifyReadback ? "SHA-256 verify" : "No verify"}
+                </div>
+              </div>
+            </div>
+            <div className="col-6 col-md-3">
+              <div className="xv-card p-2">
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>Consistency Tier</div>
+                <div className="fw-bold small font-monospace">
+                  {rawPlan.environment.isWinpe ? "WinPE Offline" : "Live Host"}
+                </div>
+                <div className="xv-text-secondary" style={{ fontSize: "0.72rem" }}>
+                  {rawPlan.environment.consistencyTier}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {rawPlan.errors.map((e) => (
+            <div key={e} className="alert alert-danger py-2 small mb-0">
+              {e}
+            </div>
+          ))}
+          {rawPlan.warnings.map((w) => (
+            <div key={w} className="xv-badge xv-badge--warn text-wrap py-2 px-3">
+              {w}
+            </div>
+          ))}
+
+          <details className="small">
+            <summary className="xv-text-secondary" style={{ cursor: "pointer" }}>
+              View Pre-Clone DiskPart Clean Script
+            </summary>
+            <div className="d-flex justify-content-end mt-2 mb-1">
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary py-0 px-2"
+                onClick={() =>
+                  void handleCopyScript(rawPlan.planId, rawPlan.cleanupDiskpartScript)
+                }
+              >
+                {copiedPlanId === rawPlan.planId ? "Copied" : "Copy Script"}
+              </button>
+            </div>
+            <pre
+              className="font-monospace xv-code-surface mb-0"
+              style={{ overflowWrap: "anywhere" }}
+            >
+              {rawPlan.cleanupDiskpartScript}
+            </pre>
+          </details>
+
+          {!dryRun && (
+            <div className="d-flex flex-column gap-2 border-top pt-3">
+              {rawPlan.requiresLiveOsAck && (
+                <div className="form-check small">
+                  <input
+                    id="raw-live-ack"
+                    type="checkbox"
+                    className="form-check-input"
+                    checked={liveOsAck}
+                    onChange={(e) => setLiveOsAck(e.target.checked)}
+                  />
+                  <label htmlFor="raw-live-ack" className="form-check-label">
+                    I acknowledge cloning from a live host/OS is best-effort (WinPE recommended for offline consistency).
+                  </label>
+                </div>
+              )}
+              {rawPlan.requiresExternalCaveatAck && (
+                <div className="form-check small">
+                  <input
+                    id="raw-ext-ack"
+                    type="checkbox"
+                    className="form-check-input"
+                    checked={externalAck}
+                    onChange={(e) => setExternalAck(e.target.checked)}
+                  />
+                  <label htmlFor="raw-ext-ack" className="form-check-label">
+                    I acknowledge external clones do not guarantee cross-PC portability and duplicate GUIDs may go offline.
+                  </label>
+                </div>
+              )}
+              <label
+                htmlFor="raw-confirm-input"
+                className="small fw-semibold text-danger"
+              >
+                Type <code>{rawPlan.confirmationPhrase}</code> to erase ALL sectors on Disk{" "}
+                {rawPlan.targetFingerprint.diskNumber}:
+              </label>
+              <input
+                id="raw-confirm-input"
+                type="text"
+                className="form-control form-control-sm font-monospace"
+                placeholder={rawPlan.confirmationPhrase}
+                value={typedPhrase}
+                onChange={(e) => setTypedPhrase(e.target.value)}
+              />
+            </div>
+          )}
+
+          <button
+            type="button"
+            className={`btn btn-sm fw-semibold w-100 ${
+              dryRun ? "btn-success" : "btn-danger"
+            }`}
+            disabled={busy || !rawRealReady}
+            onClick={() => void handleExecuteRawClone()}
+          >
+            {busy
+              ? "Cloning Raw Sectors…"
+              : dryRun
+                ? `Run Raw Disk Clone Dry-Run (Disk ${rawPlan.sourceFingerprint.diskNumber} → Disk ${rawPlan.targetFingerprint.diskNumber})`
+                : `EXECUTE REAL RAW DISK CLONE (DISK ${rawPlan.targetFingerprint.diskNumber})`}
+          </button>
+        </div>
+      )}
+
+      {rawProgress && (
+        <div className="xv-panel p-2 px-3 d-flex flex-column gap-1">
+          <div className="d-flex justify-content-between align-items-center gap-2">
+            <span className="fw-semibold small">{rawProgress.stageLabel}</span>
+            <span className={`xv-badge ${rawProgress.error ? "xv-badge--danger" : rawProgress.done ? "xv-badge--safe" : "xv-badge--info"}`}>
+              {rawProgress.error ? "Failed" : rawProgress.done ? "Done" : `${Math.round(rawProgress.percent)}%`}
+            </span>
+          </div>
+          <div className="progress" style={{ height: 6 }}>
+            <div
+              className={`progress-bar ${rawProgress.error ? "bg-danger" : rawProgress.done ? "bg-success" : ""}`}
+              style={{ width: `${Math.min(100, Math.max(2, rawProgress.percent))}%` }}
+            />
+          </div>
+          <div className="small xv-text-secondary font-monospace" style={{ overflowWrap: "anywhere" }}>
+            [{rawProgress.activeProgram}] {rawProgress.message} ({rawProgress.elapsedSeconds}s)
+          </div>
+        </div>
+      )}
+
+      {rawReport && (
+        <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
+          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div className="xv-section-label mb-0">
+              Raw Clone Result — {rawReport.planId}
+            </div>
+            <div className="d-flex gap-2">
+              <span className="xv-badge xv-badge--safe">{rawReport.status}</span>
+              <span className={`xv-badge ${rawReport.verificationPassed ? "xv-badge--safe" : "xv-badge--info"}`}>
+                {rawReport.dryRun
+                  ? "Dry-Run"
+                  : rawReport.verificationPassed
+                    ? "SHA-256 Verified"
+                    : "Unverified"}
+              </span>
+            </div>
+          </div>
+          <div className="small font-monospace xv-text-secondary" style={{ overflowWrap: "anywhere" }}>
+            Copied: {formatBytesGiB(rawReport.bytesCopied)} · Verified:{" "}
+            {formatBytesGiB(rawReport.bytesVerified)} · Elapsed: {rawReport.elapsedSeconds}s
+            {rawReport.postClonePartitionCount !== null
+              ? ` · Post-clone partitions: ${rawReport.postClonePartitionCount}`
+              : ""}
+          </div>
+          {rawReport.sourceSha256 && (
+            <div className="small font-monospace xv-text-secondary" style={{ overflowWrap: "anywhere" }}>
+              Source SHA-256: {rawReport.sourceSha256}
+              {rawReport.targetSha256 ? ` · Target SHA-256: ${rawReport.targetSha256}` : ""}
+            </div>
+          )}
+          {rawReport.gptRelocation && (
+            <div className="small font-monospace xv-text-secondary" style={{ overflowWrap: "anywhere" }}>
+              Backup GPT relocated to LBA {rawReport.gptRelocation.newBackupHeaderLba} (LastUsableLBA={" "}
+              {rawReport.gptRelocation.newLastUsableLba}, primary CRC={rawReport.gptRelocation.primaryHeaderCrc32Hex}, backup CRC=
+              {rawReport.gptRelocation.backupHeaderCrc32Hex}, MBR updated=
+              {rawReport.gptRelocation.protectiveMbrUpdated ? "yes" : "no"})
+            </div>
+          )}
+          <div className="d-flex flex-column gap-1">
+            {rawReport.notes.map((n, idx) => (
+              <div key={idx} className="small xv-text-secondary">
+                • {n}
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -617,7 +1014,7 @@ export function CloneMigrateView() {
                     {formatBytesGiB(tp.targetFingerprint.capacityBytes)} (min{" "}
                     {formatBytesGiB(tp.requiredTargetBytes)}) ·{" "}
                     {formatBusLabel(tp.targetFingerprint.busType)} · SN:{" "}
-                    {tp.targetFingerprint.serial ?? "N/A"}
+                    {formatDiskSerial(tp.targetFingerprint.serial)}
                   </div>
 
                   {tp.errors.map((e) => (

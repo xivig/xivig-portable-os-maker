@@ -1,4 +1,9 @@
-import { formatBusLabel, formatBytesGiB, isSelectableTarget } from "../../lib/format";
+import {
+  formatBusLabel,
+  formatBytesGiB,
+  formatDiskSerial,
+  isSelectableTarget,
+} from "../../lib/format";
 import { useAppStore } from "../../stores/appStore";
 
 export function DevicesView() {
@@ -90,7 +95,7 @@ export function DevicesView() {
                     style={{ maxWidth: 130 }}
                     title={disk.fingerprint.serial ?? "N/A"}
                   >
-                    {disk.fingerprint.serial ?? "N/A"}
+                    {formatDiskSerial(disk.fingerprint.serial)}
                   </td>
                   <td className="fw-medium font-monospace text-nowrap">
                     {formatBytesGiB(disk.fingerprint.capacityBytes)}

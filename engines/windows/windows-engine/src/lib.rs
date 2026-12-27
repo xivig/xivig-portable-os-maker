@@ -10,6 +10,7 @@ pub mod drivers;
 pub mod migration_clone;
 pub mod multiboot;
 pub mod partition_ops;
+pub mod raw_clone;
 pub mod real_runner;
 mod xivig_theme_assets;
 
@@ -71,6 +72,12 @@ use portableos_models::{DeploymentPlan, ImageFormat};
 use portableos_security::{enforce_pre_write_guard, DestructiveApprovalToken};
 use portableos_storage::StorageProvider;
 use portableos_verification::{verify_windows_uefi_deployment, DeploymentArtifactsSnapshot};
+pub use raw_clone::{
+    build_raw_disk_clone_plan, build_target_clean_diskpart_script, execute_raw_disk_clone_real,
+    execute_raw_disk_clone_streams, ieee_crc32, inspect_and_relocate_gpt_backup,
+    run_raw_disk_clone_dry_run, verify_gpt_header_crc, GptRelocationSummary, RawCloneProgress,
+    RawCloneStreamOutcome, RawDiskClonePlan, RawDiskCloneReport, RAW_CLONE_CHUNK_BYTES,
+};
 pub use real_runner::{
     parse_diskpart_operations, validate_diskpart_script, validate_windows_deploy_diskpart_script,
     validate_windows_deploy_script_against_plan, ActiveJobCancel, DiskPartFs, DiskPartOperation,

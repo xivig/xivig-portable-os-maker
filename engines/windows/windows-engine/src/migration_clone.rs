@@ -152,8 +152,8 @@ pub fn build_os_migration_descriptor(
 }
 
 /// Evaluates whether a target disk satisfies strict physical disk-clone prerequisites.
-/// Always sets `engine_available = false` until a true sector/partition clone engine is implemented,
-/// so the UI and worker never pretend Robocopy file copy is a physical disk clone.
+/// Uses the pure-Rust raw sector-by-sector engine (`raw_clone.rs`) for `WholeDisk` clones;
+/// `SelectedPartitions` stays blocked until partition-granular imaging is implemented.
 pub fn build_disk_clone_preflight(
     source: &DiskInfo,
     target: &DiskInfo,
@@ -207,10 +207,13 @@ pub fn build_disk_clone_preflight(
             unsupported_filesystems.join(", ")
         ));
     }
-    blockers.push(
-        "True sector/partition-aware Disk Clone engine (Gate 0.7) is not yet enabled in this build. Use 'OS Migration (File-Level)' for Windows volume migration."
-            .to_string(),
-    );
+    let engine_available = scope == DiskCloneScope::WholeDisk;
+    if !engine_available {
+        blockers.push(
+            "Selected-partition raw cloning is not yet supported. Choose Whole Disk raw clone or OS Migration (File-Level)."
+                .to_string(),
+        );
+    }
 
     Ok(DiskClonePlan {
         plan_id: format!(
@@ -227,7 +230,7 @@ pub fn build_disk_clone_preflight(
         preflight_compatible: target.fingerprint.capacity_bytes
             >= source.fingerprint.capacity_bytes
             && unsupported_filesystems.is_empty(),
-        engine_available: false,
+        engine_available,
         unsupported_filesystems,
         blockers,
         warnings,
@@ -302,14 +305,17 @@ mod tests {
         let small = make_disk(1, "uid-1", 256, false, true);
         let plan = build_disk_clone_preflight(&src, &small, DiskCloneScope::WholeDisk).unwrap();
         assert!(!plan.preflight_compatible);
-        assert!(!plan.engine_available);
+        assert!(plan.engine_available);
         assert!(plan.blockers.iter().any(|b| b.contains("smaller")));
 
         let large = make_disk(2, "uid-2", 512, false, false);
         let ok_preflight =
             build_disk_clone_preflight(&src, &large, DiskCloneScope::WholeDisk).unwrap();
         assert!(ok_preflight.preflight_compatible);
-        assert!(!ok_preflight.engine_available);
+        assert!(ok_preflight.engine_available);
+        let partial_preflight =
+            build_disk_clone_preflight(&src, &large, DiskCloneScope::SelectedPartitions).unwrap();
+        assert!(!partial_preflight.engine_available);
     }
 
     #[test]

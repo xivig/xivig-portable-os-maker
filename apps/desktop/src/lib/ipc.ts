@@ -18,6 +18,8 @@ import type {
   MultibootCategoryInfo,
   MultibootDriveStatus,
   PrepareMultibootReport,
+  RawDiskClonePlan,
+  RawDiskCloneReport,
   RestoreConflictReport,
   VentoyBootloaderStatus,
   CompatibilityCheck,
@@ -802,6 +804,38 @@ export async function runCloneMigration(params: {
     sourceDeviceId: params.sourceDeviceId,
     targetDeviceId: params.targetDeviceId,
     mode: params.mode,
+    dryRun: params.dryRun,
+    typedConfirmation: params.typedConfirmation,
+    approvalId: params.approvalId ?? null,
+  });
+}
+
+export async function planRawDiskClone(params: {
+  sourceDeviceId: string;
+  targetDeviceId: string;
+  verifyReadback: boolean;
+}): Promise<RawDiskClonePlan> {
+  return invoke<RawDiskClonePlan>("plan_raw_disk_clone", {
+    sourceDeviceId: params.sourceDeviceId,
+    targetDeviceId: params.targetDeviceId,
+    verifyReadback: params.verifyReadback,
+  });
+}
+
+export async function runRawDiskClone(params: {
+  sourceDeviceId: string;
+  targetDeviceId: string;
+  verifyReadback: boolean;
+  liveOsAck: boolean;
+  dryRun: boolean;
+  typedConfirmation: string;
+  approvalId?: string;
+}): Promise<RawDiskCloneReport> {
+  return invoke<RawDiskCloneReport>("run_raw_disk_clone", {
+    sourceDeviceId: params.sourceDeviceId,
+    targetDeviceId: params.targetDeviceId,
+    verifyReadback: params.verifyReadback,
+    liveOsAck: params.liveOsAck,
     dryRun: params.dryRun,
     typedConfirmation: params.typedConfirmation,
     approvalId: params.approvalId ?? null,

@@ -10,6 +10,7 @@ import {
 import {
   formatBusLabel,
   formatBytesGiB,
+  formatDiskSerial,
   isSelectableTarget,
 } from "../../lib/format";
 import {
@@ -585,7 +586,7 @@ export function DeployView() {
                       {disk.fingerprint.model} —{" "}
                       {formatBytesGiB(disk.fingerprint.capacityBytes)} (
                       {formatBusLabel(disk.fingerprint.busType)}, {disk.partitionStyle}) ·{" "}
-                      {disk.fingerprint.serial ?? "No Serial"}
+                      {formatDiskSerial(disk.fingerprint.serial, "No Serial")}
                       {disk.isSystemDisk ? " [LOCKED: System Disk]" : ""}
                     </option>
                   );

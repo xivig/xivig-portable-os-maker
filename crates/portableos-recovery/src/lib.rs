@@ -34,6 +34,9 @@ pub enum OperationCheckpointKind {
     MigrationPartitioningCompleted,
     MigrationFileCopyCompleted,
     MigrationVerified,
+    RawCloneStarted,
+    RawCloneCopyCompleted,
+    RawCloneVerified,
     BootVerificationFailed,
     OperationFailed,
 }
@@ -55,6 +58,8 @@ impl OperationCheckpointKind {
                 | Self::PartitionVerified
                 | Self::MigrationPartitioningStarted
                 | Self::MigrationVerified
+                | Self::RawCloneStarted
+                | Self::RawCloneVerified
         )
     }
 }

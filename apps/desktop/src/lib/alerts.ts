@@ -1,6 +1,6 @@
 import Swal from "sweetalert2";
 import type { DiskInfo, ImageMetadata, PartitionOperationPlan } from "../types";
-import { formatBusLabel, formatBytesGiB } from "./format";
+import { formatBusLabel, formatBytesGiB, formatDiskSerial } from "./format";
 import { playErrorSound, playSuccessSound, playWarningSound } from "./sound";
 
 function escapeHtml(raw: string): string {
@@ -49,7 +49,7 @@ export async function confirmPartitionActionAlert(params: {
       <div class="xv-swal-grid">
         <div class="xv-swal-row"><span>ACTION</span><code>${escapeHtml(plan.summary)}</code></div>
         <div class="xv-swal-row"><span>TARGET</span><code>Disk ${disk.fingerprint.diskNumber} · ${escapeHtml(disk.fingerprint.model)}</code></div>
-        <div class="xv-swal-row"><span>SERIAL</span><code>${escapeHtml(disk.fingerprint.serial ?? "N/A")}</code></div>
+        <div class="xv-swal-row"><span>SERIAL</span><code>${escapeHtml(formatDiskSerial(disk.fingerprint.serial))}</code></div>
         <div class="xv-swal-row"><span>CAPACITY</span><code>${escapeHtml(formatBytesGiB(disk.fingerprint.capacityBytes))} · ${escapeHtml(formatBusLabel(disk.fingerprint.busType))}</code></div>
         <div class="xv-swal-row"><span>CONFIRM</span><code>${escapeHtml(plan.confirmationPhrase)}</code></div>
       </div>
@@ -97,7 +97,7 @@ export async function confirmRealDeployAlert(params: {
       </div>
       <div class="xv-swal-grid">
         <div class="xv-swal-row"><span>TARGET</span><code>Disk ${disk.fingerprint.diskNumber} · ${escapeHtml(disk.fingerprint.model)}</code></div>
-        <div class="xv-swal-row"><span>SERIAL</span><code>${escapeHtml(disk.fingerprint.serial ?? "N/A")}</code></div>
+        <div class="xv-swal-row"><span>SERIAL</span><code>${escapeHtml(formatDiskSerial(disk.fingerprint.serial))}</code></div>
         <div class="xv-swal-row"><span>CAPACITY</span><code>${escapeHtml(formatBytesGiB(disk.fingerprint.capacityBytes))} · ${escapeHtml(formatBusLabel(disk.fingerprint.busType))}</code></div>
         <div class="xv-swal-row"><span>EDITION</span><code>${escapeHtml(editionName)}</code></div>
         <div class="xv-swal-row"><span>IMAGE</span><code>${escapeHtml(image.fileName)}</code></div>

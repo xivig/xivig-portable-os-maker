@@ -48,6 +48,14 @@ pub enum WorkerOperation {
         max_concurrency: usize,
         typed_confirmation: String,
     },
+    #[cfg(feature = "experimental-destructive-tools")]
+    RawDiskClone {
+        source_fingerprint: DiskFingerprint,
+        target_fingerprint: DiskFingerprint,
+        verify_readback: bool,
+        live_os_ack: bool,
+        typed_confirmation: String,
+    },
     #[cfg(feature = "partition-utility-real")]
     PartitionOp {
         target_fingerprint: DiskFingerprint,
@@ -65,6 +73,8 @@ impl WorkerOperation {
             WorkerOperation::CloneMigrate { .. } => "clone-migrate",
             #[cfg(feature = "experimental-destructive-tools")]
             WorkerOperation::MultiCloneMigrate { .. } => "multi-clone-migrate",
+            #[cfg(feature = "experimental-destructive-tools")]
+            WorkerOperation::RawDiskClone { .. } => "raw-disk-clone",
             #[cfg(feature = "partition-utility-real")]
             WorkerOperation::PartitionOp { .. } => "partition-op",
         }

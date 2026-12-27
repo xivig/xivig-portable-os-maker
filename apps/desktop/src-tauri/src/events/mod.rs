@@ -78,7 +78,11 @@ pub struct MultiCloneProgressEvent {
 pub fn map_overall_percent(stage: &str, stage_percent: Option<f32>) -> (f32, &'static str) {
     let p = stage_percent.unwrap_or(0.0).clamp(0.0, 100.0);
     match stage {
-        "revalidate-disk-identity" => (2.0 + p * 0.03, "Revalidating Disk Identity"),
+        "revalidate-disk-identity" | "revalidate" => (2.0 + p * 0.03, "Revalidating Disk Identity"),
+        "clean-target" => (5.0 + p * 0.05, "Cleaning Target Disk"),
+        "raw-copy" => (10.0 + p * 0.60, "Cloning Raw Sectors"),
+        "verify-readback" => (70.0 + p * 0.25, "Verifying Target SHA-256"),
+        "gpt-relocate" => (95.0 + p * 0.04, "Relocating Backup GPT"),
         "partition-layout" | "partition-target" => (5.0 + p * 0.10, "Partitioning & Formatting"),
         "apply-image" => (15.0 + p * 0.75, "Applying Windows Image (DISM)"),
         "mirror-os-files" => (15.0 + p * 0.75, "Mirroring OS Files (Robocopy)"),

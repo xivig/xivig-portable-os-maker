@@ -46,8 +46,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{
     build_clone_migration_plan, build_multi_clone_migration_plan, build_os_migration_descriptor,
-    detect_winpe_environment, execute_clone_migration_real_streaming,
-    execute_multi_clone_migration_real_streaming, CloneMode,
+    build_raw_disk_clone_plan, detect_winpe_environment, execute_clone_migration_real_streaming,
+    execute_multi_clone_migration_real_streaming, execute_raw_disk_clone_real, CloneMode,
 };
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::{
@@ -1090,6 +1090,128 @@ fn run_request(
                     }
                 },
             )?;
+            serde_json::to_string(&report)
+                .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
+        }
+        #[cfg(feature = "experimental-destructive-tools")]
+        WorkerOperation::RawDiskClone {
+            source_fingerprint,
+            target_fingerprint,
+            verify_readback,
+            live_os_ack,
+            typed_confirmation,
+        } => {
+            let source = storage.revalidate_identity(&source_fingerprint)?;
+            let target = storage.revalidate_identity(&target_fingerprint)?;
+            let env = detect_winpe_environment();
+            let plan = build_raw_disk_clone_plan(&source, &target, env, verify_readback)?;
+            if !plan.compatible {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Raw disk clone plan rejected by worker: {}",
+                    plan.errors.join("; ")
+                )));
+            }
+            if plan.requires_external_caveat_ack && !req.approval_token.external_caveat_acknowledged
+            {
+                return Err(PortableOsError::SafetyViolation(
+                    "External target raw clone requires explicit external-caveat acknowledgement."
+                        .to_string(),
+                ));
+            }
+            if plan.requires_live_os_ack && !live_os_ack {
+                return Err(PortableOsError::SafetyViolation(
+                    "Live-host/live-OS raw disk clone requires explicit best-effort acknowledgement (use WinPE for offline snapshot consistency)."
+                        .to_string(),
+                ));
+            }
+            let canonical = serde_json::to_string(&plan).map_err(|e| {
+                PortableOsError::ParseError(format!("canonical raw clone json: {e}"))
+            })?;
+            let actual_digest = compute_canonical_plan_digest(
+                "raw-disk-clone",
+                &plan.plan_id,
+                &target.fingerprint,
+                &plan.confirmation_phrase,
+                &canonical,
+            );
+            verify_digest(&req.expected_plan_digest, &actual_digest)?;
+            validate_diskpart_script(
+                &plan.cleanup_diskpart_script,
+                Some(target.fingerprint.disk_number),
+            )?;
+
+            let details = format!(
+                "Xivig OS Studio Privileged Worker\n\nERASE ALL SECTORS on target:\n• Target Disk {}: {}\n• Target Serial: {}\n• Target Capacity: {:.2} GiB\n• Source Disk {}: {} ({:.2} GiB)\n• Operation: True Physical Disk Clone (raw sector-by-sector)\n• Consistency: {}\n• Read-Back SHA-256 Verify: {}\n\nProceed with raw sector-by-sector clone?",
+                target.fingerprint.disk_number,
+                target.fingerprint.model,
+                target.fingerprint.serial.as_deref().unwrap_or("N/A"),
+                target.fingerprint.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                source.fingerprint.disk_number,
+                source.fingerprint.model,
+                source.fingerprint.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                plan.environment.consistency_tier,
+                if verify_readback { "YES" } else { "NO" }
+            );
+            confirm_elevated_destructive_op("Confirm True Physical Disk Clone", &details)?;
+            worker_persist_checkpoint(
+                request_id,
+                "raw-disk-clone",
+                Some(&source.fingerprint),
+                &target.fingerprint,
+                OperationCheckpointKind::RawCloneStarted,
+                "Worker revalidated source and target; beginning raw sector-by-sector clone.",
+                None,
+            )?;
+
+            let report = execute_raw_disk_clone_real(
+                &storage,
+                &plan,
+                &typed_confirmation,
+                req.approval_token.external_caveat_acknowledged,
+                live_os_ack,
+                Some(cancel),
+                |u| {
+                    send_signed_progress(
+                        pipe,
+                        key,
+                        request_id,
+                        plan_digest,
+                        &ProgressUpdate {
+                            stage: u.stage,
+                            program: u.program,
+                            stage_percent: Some(u.stage_percent),
+                            message: u.message,
+                        },
+                    );
+                },
+            )
+            .inspect_err(|err| {
+                if let Err(cp_err) = worker_persist_checkpoint(
+                    request_id,
+                    "raw-disk-clone",
+                    Some(&source.fingerprint),
+                    &target.fingerprint,
+                    OperationCheckpointKind::OperationFailed,
+                    "Target may be partially overwritten; re-clone or wipe target before reuse.",
+                    Some(err.to_string()),
+                ) {
+                    eprintln!("worker-checkpoint-failure [raw-disk-clone/{request_id}]: {cp_err}");
+                }
+            })?;
+            worker_persist_checkpoint(
+                request_id,
+                "raw-disk-clone",
+                Some(&source.fingerprint),
+                &target.fingerprint,
+                OperationCheckpointKind::RawCloneVerified,
+                "Raw sector-by-sector disk clone completed inside worker.",
+                None,
+            )
+            .map_err(|e| {
+                PortableOsError::StorageReadError(format!(
+                    "Raw disk clone finished, but mandatory final checkpoint persistence failed: {e}"
+                ))
+            })?;
             serde_json::to_string(&report)
                 .map_err(|e| PortableOsError::ParseError(format!("serialize report: {e}")))
         }

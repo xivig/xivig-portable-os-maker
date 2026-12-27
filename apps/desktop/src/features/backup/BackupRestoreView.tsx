@@ -6,7 +6,7 @@ import {
   showDeploySuccessAlert,
   showErrorAlert,
 } from "../../lib/alerts";
-import { formatBytesGiB, isSelectableTarget } from "../../lib/format";
+import { formatBytesGiB, formatDiskSerial, isSelectableTarget } from "../../lib/format";
 import {
   createDriveBackup,
   executePartitionAction,
@@ -644,7 +644,7 @@ export function BackupRestoreView() {
       html: `
         <div class="xv-swal-subtitle mb-2">
           Erases <strong>ALL partitions and data</strong> on <strong>${drive.model}</strong>
-          (${formatGb(drive.sizeBytes)}, serial <code>${drive.serial ?? "N/A"}</code>) and creates one clean volume.
+          (${formatGb(drive.sizeBytes)}, serial <code>${formatDiskSerial(drive.serial)}</code>) and creates one clean volume.
           ${dryRun ? "<br/><strong style='color:#2563eb'>Dry Run Preview is ON — zero bytes will be written.</strong>" : ""}
         </div>
         <div class="text-start small d-flex flex-column gap-2 mt-2">
@@ -821,7 +821,7 @@ export function BackupRestoreView() {
                 <div className="small xv-text-secondary mt-1">
                   {formatGb(selectedDrive.sizeBytes)} ·{" "}
                   {driveIsXivig ? "XIVIG multiboot drive" : selectedDrive.model} ·{" "}
-                  {selectedDrive.serial ?? "no serial reported"}
+                  {formatDiskSerial(selectedDrive.serial, "no serial reported")}
                 </div>
               </>
             ) : (

@@ -40,21 +40,22 @@ use windows_engine::execute_partition_operation_streaming;
 use windows_engine::PartitionOperationResult;
 use windows_engine::{
     add_multiboot_images_root, build_clone_migration_plan, build_multi_clone_migration_plan,
-    build_os_migration_descriptor, build_partition_operation_plan, clone_drive_files_root,
-    collect_used_drive_letters, create_drive_backup_root, detect_ventoy_exe_in,
-    detect_winpe_environment, has_vtoy_efi_partition, init_multiboot_layout_root,
-    inspect_restore_transaction, inspect_zip_backup, multiboot_categories,
-    preview_restore_conflicts, read_restore_tx_metadata, recover_restore_transaction,
-    remove_multiboot_image_root, restore_drive_backup_root_with_binding,
-    run_multi_clone_migration_dry_run, run_windows_deployment_dry_run,
+    build_os_migration_descriptor, build_partition_operation_plan, build_raw_disk_clone_plan,
+    clone_drive_files_root, collect_used_drive_letters, create_drive_backup_root,
+    detect_ventoy_exe_in, detect_winpe_environment, has_vtoy_efi_partition,
+    init_multiboot_layout_root, inspect_restore_transaction, inspect_zip_backup,
+    multiboot_categories, preview_restore_conflicts, read_restore_tx_metadata,
+    recover_restore_transaction, remove_multiboot_image_root,
+    restore_drive_backup_root_with_binding, run_multi_clone_migration_dry_run,
+    run_raw_disk_clone_dry_run, run_windows_deployment_dry_run,
     scan_incomplete_restore_transactions, scan_multiboot_root,
     validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
     verify_restore_tx_disk_binding, verify_ventoy_exe_pin, ActiveJobCancel, BackupArchiveSummary,
     BackupCreateReport, BackupRestoreReport, CloneMigrationPlan, CloneMode, FastCloneReport,
     MultiCloneExecutionReport, MultiCloneMigrationPlan, MultibootAddReport, MultibootAddRequest,
     MultibootCategoryInfo, MultibootDriveStatus, PartitionAction, PartitionOperationPlan,
-    PrepareMultibootReport, RestoreConflictReport, RestoreTxMetadata, VentoyBootloaderStatus,
-    VentoyInstallRequest,
+    PrepareMultibootReport, RawDiskClonePlan, RawDiskCloneReport, RestoreConflictReport,
+    RestoreTxMetadata, VentoyBootloaderStatus, VentoyInstallRequest,
 };
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
@@ -237,6 +238,12 @@ pub enum ApprovalPlanRequest {
         target_device_ids: Vec<String>,
         mode: CloneMode,
         max_concurrency: usize,
+    },
+    RawDiskClone {
+        source_device_id: String,
+        target_device_id: String,
+        verify_readback: bool,
+        live_os_ack: bool,
     },
     PartitionOp {
         device_id: String,
@@ -480,6 +487,40 @@ pub async fn issue_destructive_approval(
                     "multi-clone-migrate",
                     &plan.batch_id,
                     first_fp,
+                    &plan.confirmation_phrase,
+                    &typed_confirmation,
+                    &json,
+                    plan.requires_external_caveat_ack,
+                    external_caveat_ack,
+                )
+            }
+            ApprovalPlanRequest::RawDiskClone {
+                source_device_id,
+                target_device_id,
+                verify_readback,
+                live_os_ack,
+            } => {
+                let source = storage.inspect_disk(&source_device_id)?;
+                let target = storage.inspect_disk(&target_device_id)?;
+                let env = detect_winpe_environment();
+                let plan = build_raw_disk_clone_plan(&source, &target, env, verify_readback)?;
+                if !plan.compatible {
+                    return Err(PortableOsError::SafetyViolation(format!(
+                        "Raw disk clone plan failed compatibility checks: {}",
+                        plan.errors.join("; ")
+                    )));
+                }
+                if plan.requires_live_os_ack && !live_os_ack {
+                    return Err(PortableOsError::SafetyViolation(
+                        "Live-host/live-OS raw disk clone requires explicit best-effort acknowledgement (use WinPE for offline snapshot consistency)."
+                            .to_string(),
+                    ));
+                }
+                let json = canonical_json(&plan)?;
+                store.issue(
+                    "raw-disk-clone",
+                    &plan.plan_id,
+                    &plan.target_fingerprint,
                     &plan.confirmation_phrase,
                     &typed_confirmation,
                     &json,
@@ -799,6 +840,218 @@ pub async fn run_linux_dry_run(
     })
     .await
     .map_err(|err| PortableOsError::StorageReadError(format!("dry-run task failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn plan_raw_disk_clone(
+    source_device_id: String,
+    target_device_id: String,
+    verify_readback: bool,
+) -> Result<RawDiskClonePlan, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = WindowsReadOnlyStorageBackend;
+        let source = storage.inspect_disk(&source_device_id)?;
+        let target = storage.inspect_disk(&target_device_id)?;
+        let env = detect_winpe_environment();
+        build_raw_disk_clone_plan(&source, &target, env, verify_readback)
+    })
+    .await
+    .map_err(|err| {
+        PortableOsError::StorageReadError(format!("raw disk clone plan task failed: {err}"))
+    })?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_raw_disk_clone(
+    app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, ActiveJobCancel>,
+    approvals: tauri::State<'_, ApprovalStore>,
+    source_device_id: String,
+    target_device_id: String,
+    verify_readback: bool,
+    live_os_ack: bool,
+    dry_run: bool,
+    typed_confirmation: String,
+    approval_id: Option<String>,
+) -> Result<RawDiskCloneReport, PortableOsError> {
+    let cancel = cancel_state.inner().clone();
+    let store = approvals.inner().clone();
+    cancel.reset();
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let storage = WindowsReadOnlyStorageBackend;
+        let source = storage.inspect_disk(&source_device_id)?;
+        let target = storage.inspect_disk(&target_device_id)?;
+        let env = detect_winpe_environment();
+        let plan = build_raw_disk_clone_plan(&source, &target, env, verify_readback)?;
+        let job_id = format!(
+            "job-{}-{}",
+            if dry_run { "sim" } else { "real" },
+            plan.plan_id
+        );
+
+        let report = if dry_run {
+            run_raw_disk_clone_dry_run(&storage, &plan, |u| {
+                let (mapped, label) = map_overall_percent(&u.stage, Some(u.stage_percent));
+                let _ = app.emit(
+                    PROGRESS_EVENT,
+                    DeploymentProgressEvent {
+                        job_id: job_id.clone(),
+                        stage: u.stage,
+                        stage_label: label.to_string(),
+                        percent: mapped.clamp(0.0, 100.0),
+                        active_program: u.program,
+                        message: u.message,
+                        elapsed_seconds: started.elapsed().as_secs(),
+                        done: true,
+                        error: None,
+                    },
+                );
+            })?
+        } else {
+            #[cfg(not(feature = "experimental-destructive-tools"))]
+            {
+                let _ = (
+                    &store,
+                    &cancel,
+                    &typed_confirmation,
+                    &approval_id,
+                    live_os_ack,
+                );
+                return Err(PortableOsError::SafetyViolation(
+                    "Real True Physical Disk Clone execution is disabled in standard v1.0 builds. Rebuild with `-IncludeExperimentalClone` (`--features experimental-destructive-tools`) to enable."
+                        .to_string(),
+                ));
+            }
+            #[cfg(feature = "experimental-destructive-tools")]
+            {
+                let aid = approval_id.as_deref().ok_or_else(|| {
+                    PortableOsError::SafetyViolation(
+                        "Backend approval token is required for real physical disk clone"
+                            .to_string(),
+                    )
+                })?;
+                if plan.requires_live_os_ack && !live_os_ack {
+                    return Err(PortableOsError::SafetyViolation(
+                        "Live-host/live-OS raw disk clone requires explicit best-effort acknowledgement (use WinPE for offline snapshot consistency)."
+                            .to_string(),
+                    ));
+                }
+                if typed_confirmation.trim() != plan.confirmation_phrase {
+                    return Err(PortableOsError::SafetyViolation(format!(
+                        "Confirmation phrase mismatch (expected `{}`)",
+                        plan.confirmation_phrase
+                    )));
+                }
+                let plan_json = canonical_json(&plan)?;
+                let (approval, plan_digest) = store.consume(
+                    aid,
+                    "raw-disk-clone",
+                    &plan.plan_id,
+                    &plan.target_fingerprint,
+                    &plan.confirmation_phrase,
+                    &plan_json,
+                )?;
+                persist_operation_checkpoint_required(
+                    &job_id,
+                    "raw-disk-clone",
+                    Some(source.fingerprint.clone()),
+                    &target.fingerprint,
+                    OperationCheckpointKind::PreWriteCheckpoint,
+                    "Raw disk clone approved; handing off to elevated worker.",
+                    None,
+                )?;
+                let out_json = run_elevated_worker_cancellable(
+                    Some(&app),
+                    "rawclone",
+                    &approval,
+                    &plan_digest,
+                    WorkerOperationPayload::RawDiskClone {
+                        source_fingerprint: source.fingerprint.clone(),
+                        target_fingerprint: target.fingerprint.clone(),
+                        verify_readback,
+                        live_os_ack,
+                        typed_confirmation,
+                    },
+                    Some(&cancel),
+                    |u| {
+                        let (mapped, label) = map_overall_percent(&u.stage, u.stage_percent);
+                        let _ = app.emit(
+                            PROGRESS_EVENT,
+                            DeploymentProgressEvent {
+                                job_id: job_id.clone(),
+                                stage: u.stage,
+                                stage_label: label.to_string(),
+                                percent: mapped.clamp(0.0, 100.0),
+                                active_program: u.program,
+                                message: u.message,
+                                elapsed_seconds: started.elapsed().as_secs(),
+                                done: false,
+                                error: None,
+                            },
+                        );
+                    },
+                )?;
+                let res: RawDiskCloneReport = serde_json::from_str(&out_json).map_err(|e| {
+                    PortableOsError::ParseError(format!("parse raw clone worker report: {e}"))
+                })?;
+                let _ = app.emit(
+                    PROGRESS_EVENT,
+                    DeploymentProgressEvent {
+                        job_id: job_id.clone(),
+                        stage: "complete".to_string(),
+                        stage_label: "Raw Disk Clone Complete".to_string(),
+                        percent: 100.0,
+                        active_program: "raw-clone".to_string(),
+                        message: format!(
+                            "Cloned {:.2} GiB (SHA-256 verified: {}).",
+                            res.bytes_copied as f64 / (1024.0 * 1024.0 * 1024.0),
+                            if res.verification_passed { "YES" } else { "NO" }
+                        ),
+                        elapsed_seconds: started.elapsed().as_secs(),
+                        done: true,
+                        error: None,
+                    },
+                );
+                res
+            }
+        };
+
+        let _ = append_job_record(
+            &audit_log_path(),
+            &JobHistoryRecord {
+                job_id: job_id.clone(),
+                plan_id: plan.plan_id.clone(),
+                target_device_id: target.fingerprint.device_id.clone(),
+                target_model: target.fingerprint.model.clone(),
+                target_serial: target.fingerprint.serial.clone(),
+                edition_name: if plan.requires_gpt_relocation {
+                    "Raw Disk Clone (GPT Relocated)".to_string()
+                } else {
+                    format!("Raw Disk Clone ({:?} 1:1)", plan.source_partition_style)
+                },
+                dry_run,
+                status: if report.verification_passed || dry_run {
+                    "completed".to_string()
+                } else {
+                    "completed-unverified".to_string()
+                },
+                timestamp_utc: sample_timestamp_utc(),
+                summary: format!(
+                    "Copied {} bytes, verified {} bytes (SHA-256 verified: {}).",
+                    report.bytes_copied, report.bytes_verified, report.verification_passed
+                ),
+                prev_hash: String::new(),
+                record_hash: String::new(),
+            },
+        );
+        Ok(report)
+    })
+    .await
+    .map_err(|err| {
+        PortableOsError::StorageReadError(format!("raw disk clone task failed: {err}"))
+    })?
 }
 
 #[tauri::command]

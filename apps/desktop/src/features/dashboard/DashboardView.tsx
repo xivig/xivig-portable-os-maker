@@ -1,6 +1,7 @@
 import {
   formatBusLabel,
   formatBytesGiB,
+  formatDiskSerial,
   isSelectableTarget,
 } from "../../lib/format";
 import { useAppStore } from "../../stores/appStore";
@@ -412,7 +413,7 @@ export function DashboardView() {
                       style={{ maxWidth: 170 }}
                       title={disk.fingerprint.serial ?? "N/A"}
                     >
-                      {disk.fingerprint.serial ?? "N/A"}
+                      {formatDiskSerial(disk.fingerprint.serial)}
                     </td>
                     <td className="fw-medium text-nowrap">
                       {formatBytesGiB(disk.fingerprint.capacityBytes)}

@@ -290,6 +290,63 @@ export interface MultiCloneExecutionReport {
   outcomes: MultiTargetOutcome[];
 }
 
+export interface WinPeEnvironmentStatus {
+  isWinpe: boolean;
+  consistencyTier: string;
+  warning: string | null;
+}
+
+export interface GptRelocationSummary {
+  sectorSize: number;
+  primaryHeaderLba: number;
+  newBackupHeaderLba: number;
+  newBackupEntryLba: number;
+  newLastUsableLba: number;
+  partitionEntryCount: number;
+  partitionEntrySize: number;
+  entryArrayCrc32Hex: string;
+  primaryHeaderCrc32Hex: string;
+  backupHeaderCrc32Hex: string;
+  protectiveMbrUpdated: boolean;
+}
+
+export interface RawDiskClonePlan {
+  planId: string;
+  sourceFingerprint: DiskFingerprint;
+  targetFingerprint: DiskFingerprint;
+  sourcePartitionStyle: PartitionStyle;
+  sourcePartitionCount: number;
+  sourceCapacityBytes: number;
+  targetCapacityBytes: number;
+  chunkSizeBytes: number;
+  requiresGptRelocation: boolean;
+  verifyReadback: boolean;
+  environment: WinPeEnvironmentStatus;
+  requiresLiveOsAck: boolean;
+  requiresExternalCaveatAck: boolean;
+  compatible: boolean;
+  warnings: string[];
+  errors: string[];
+  cleanupDiskpartScript: string;
+  confirmationPhrase: string;
+}
+
+export interface RawDiskCloneReport {
+  planId: string;
+  dryRun: boolean;
+  status: string;
+  identityRevalidated: boolean;
+  bytesCopied: number;
+  bytesVerified: number;
+  sourceSha256: string;
+  targetSha256: string | null;
+  verificationPassed: boolean;
+  gptRelocation: GptRelocationSummary | null;
+  postClonePartitionCount: number | null;
+  elapsedSeconds: number;
+  notes: string[];
+}
+
 export interface MultiCloneProgressEvent {
   batchId: string;
   planId: string;
@@ -424,6 +481,13 @@ export type ApprovalPlanRequest =
       target_device_ids: string[];
       mode: CloneMode;
       max_concurrency: number;
+    }
+  | {
+      kind: "raw-disk-clone";
+      source_device_id: string;
+      target_device_id: string;
+      verify_readback: boolean;
+      live_os_ack: boolean;
     }
   | {
       kind: "partition-op";

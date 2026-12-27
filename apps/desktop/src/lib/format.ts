@@ -25,6 +25,17 @@ export function formatBusLabel(bus: string): string {
   }
 }
 
+export function formatDiskSerial(
+  serial: string | null | undefined,
+  fallback = "N/A",
+): string {
+  const trimmed = serial?.trim();
+  if (!trimmed) return fallback;
+  const stripped = trimmed.replace(/^[0_]+/, "");
+  if (stripped.length > 0) return stripped;
+  return trimmed.includes("0") ? "0" : trimmed;
+}
+
 export function isSelectableTarget(disk: {
   isSystemDisk: boolean;
   isBootDisk: boolean;
