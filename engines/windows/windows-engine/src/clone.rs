@@ -364,33 +364,41 @@ pub fn build_clone_migration_plan_with_letters(
     });
 
     if !source_os_drive.is_empty() {
+        let mut robo_args = vec![
+            format!("{source_os_drive}\\"),
+            format!(r"{os_letter}:\"),
+            "/E".to_string(),
+            "/COPYALL".to_string(),
+            "/DCOPY:DAT".to_string(),
+            "/B".to_string(),
+            "/XJ".to_string(),
+            "/R:0".to_string(),
+            "/W:0".to_string(),
+            "/NFL".to_string(),
+            "/NDL".to_string(),
+            "/NP".to_string(),
+            "/XF".to_string(),
+            "pagefile.sys".to_string(),
+            "hiberfil.sys".to_string(),
+            "swapfile.sys".to_string(),
+            "DumpStack.log".to_string(),
+            "DumpStack.log.tmp".to_string(),
+            "/XD".to_string(),
+            "$RECYCLE.BIN".to_string(),
+            "System Volume Information".to_string(),
+            "Config.Msi".to_string(),
+            format!(r"{source_os_drive}\Windows\Temp"),
+        ];
+        // Bind strictly validated per-user AppData\Local\Temp exclusions into the approved plan
+        // command itself (and canonical digest) — never injected silently at execution time.
+        for user_temp in collect_user_temp_dirs(&source_os_drive) {
+            if !robo_args.iter().any(|a| a.eq_ignore_ascii_case(&user_temp)) {
+                robo_args.push(user_temp);
+            }
+        }
         commands.push(PlannedCommand {
             program: "robocopy.exe".to_string(),
-            args: vec![
-                format!("{source_os_drive}\\"),
-                format!(r"{os_letter}:\"),
-                "/E".to_string(),
-                "/COPYALL".to_string(),
-                "/DCOPY:DAT".to_string(),
-                "/B".to_string(),
-                "/XJ".to_string(),
-                "/R:0".to_string(),
-                "/W:0".to_string(),
-                "/NFL".to_string(),
-                "/NDL".to_string(),
-                "/NP".to_string(),
-                "/XF".to_string(),
-                "pagefile.sys".to_string(),
-                "hiberfil.sys".to_string(),
-                "swapfile.sys".to_string(),
-                "DumpStack.log".to_string(),
-                "DumpStack.log.tmp".to_string(),
-                "/XD".to_string(),
-                "$RECYCLE.BIN".to_string(),
-                "System Volume Information".to_string(),
-                "Config.Msi".to_string(),
-                format!(r"{source_os_drive}\Windows\Temp"),
-            ],
+            args: robo_args,
             stage: "mirror-os-files".to_string(),
             destructive: true,
         });
@@ -1047,39 +1055,53 @@ fn collect_user_temp_dirs(source_os_drive: &str) -> Vec<String> {
     out
 }
 
-/// Appends strictly validated per-user `AppData\Local\Temp` exclusions right inside the
-/// `robocopy /XD` section and returns their drive-relative suffixes so empty `Temp` folders
-/// can be recreated and logged on the target volume.
-fn append_user_temp_exclusions(cmd: &mut PlannedCommand, source_os_drive: &str) -> Vec<String> {
+/// Validates the `/XD` section of an approved `robocopy.exe` plan command without mutating it.
+/// Ensures every full-path exclusion is strictly either `<src>\Windows\Temp` or a validated
+/// `<src>\Users\<user>\AppData\Local\Temp` directory, and returns the drive-relative per-user
+/// suffixes so empty `Temp` folders can be recreated on the target volume.
+fn validate_and_extract_planned_temp_rels(
+    cmd: &PlannedCommand,
+    source_os_drive: &str,
+) -> Result<Vec<String>, PortableOsError> {
     if cmd.stage != "mirror-os-files" || !cmd.program.eq_ignore_ascii_case("robocopy.exe") {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let dirs = collect_user_temp_dirs(source_os_drive);
-    if dirs.is_empty() {
-        return Vec::new();
-    }
-    let prefix = format!("{}\\", source_os_drive.trim().trim_end_matches('\\'));
+    let drive = source_os_drive.trim().trim_end_matches('\\');
+    let prefix = format!(r"{drive}\");
+    let win_temp = format!(r"{drive}\Windows\Temp");
+    let mut in_xd = false;
     let mut rels = Vec::new();
-    let mut insert_at = cmd
-        .args
-        .iter()
-        .position(|a| a.eq_ignore_ascii_case("/XD"))
-        .map(|i| i + 1);
-    if insert_at.is_none() {
-        cmd.args.push("/XD".to_string());
-        insert_at = Some(cmd.args.len());
-    }
-    let pos = insert_at.unwrap_or(cmd.args.len());
-    for d in dirs.into_iter().rev() {
-        if !cmd.args.iter().any(|a| a.eq_ignore_ascii_case(&d)) {
-            if d.len() > prefix.len() && d[..prefix.len()].eq_ignore_ascii_case(&prefix) {
-                rels.push(d[prefix.len()..].to_string());
+    for arg in cmd.args.iter().skip(2) {
+        if arg.eq_ignore_ascii_case("/XD") {
+            in_xd = true;
+            continue;
+        }
+        if in_xd && arg.starts_with('/') {
+            in_xd = false;
+            continue;
+        }
+        if !in_xd {
+            continue;
+        }
+        // Bare folder names (`$RECYCLE.BIN`, `System Volume Information`, `Config.Msi`) have no
+        // separators; any path containing separators/colons MUST pass strict temp validation.
+        if arg.contains('\\') || arg.contains('/') || arg.contains(':') {
+            if arg.eq_ignore_ascii_case(&win_temp) {
+                continue;
             }
-            cmd.args.insert(pos, d);
+            if is_safe_user_temp_exclusion(drive, arg) {
+                let norm = arg.trim().trim_end_matches('\\');
+                if norm.len() > prefix.len() {
+                    rels.push(norm[prefix.len()..].to_string());
+                }
+            } else {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "Rejected unauthorized robocopy /XD exclusion in migration plan: `{arg}`"
+                )));
+            }
         }
     }
-    rels.reverse();
-    rels
+    Ok(rels)
 }
 
 /// Recreates excluded temporary directories on the migrated target OS volume.
@@ -1842,7 +1864,8 @@ where
         )?;
         let (_source_live, _target_live) = verify_source_and_target_identity(storage, plan)?;
         let mut cmd_to_run = cmd.clone();
-        let skipped_temp_rels = append_user_temp_exclusions(&mut cmd_to_run, &plan.source_os_drive);
+        let skipped_temp_rels =
+            validate_and_extract_planned_temp_rels(&cmd_to_run, &plan.source_os_drive)?;
         if let Some(ref g) = vss_guard {
             rewrite_robocopy_source(&mut cmd_to_run, &g.mount_path());
         }
@@ -2150,8 +2173,10 @@ where
                             });
                         };
                         let mut cmd_to_run = cmd.clone();
-                        let skipped_temp_rels =
-                            append_user_temp_exclusions(&mut cmd_to_run, &tp.source_os_drive);
+                        let skipped_temp_rels = validate_and_extract_planned_temp_rels(
+                            &cmd_to_run,
+                            &tp.source_os_drive,
+                        )?;
                         if let Some(mount) = vss_ref {
                             rewrite_robocopy_source(&mut cmd_to_run, mount);
                         }
@@ -2732,5 +2757,19 @@ mod tests {
                 "MUST reject unsafe exclusion path: {forbidden}"
             );
         }
+
+        // Execution-time `/XD` validator accepts the planned command and rejects tampered exclusions.
+        assert!(validate_and_extract_planned_temp_rels(&robo, "C:").is_err()); // already rewritten to VSS mount!
+        let mut clean_robo = plan
+            .commands
+            .iter()
+            .find(|c| c.program.eq_ignore_ascii_case("robocopy.exe"))
+            .unwrap()
+            .clone();
+        assert!(validate_and_extract_planned_temp_rels(&clean_robo, "C:").is_ok());
+        clean_robo
+            .args
+            .push(r"C:\Windows\System32\drivers".to_string());
+        assert!(validate_and_extract_planned_temp_rels(&clean_robo, "C:").is_err());
     }
 }
