@@ -348,17 +348,17 @@ export function DashboardView() {
       </div>
 
       {/* Live Connected Storage Devices */}
-      <div className="xv-panel">
-        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+      <div className="xv-panel p-2 px-3">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
           <div>
             <div className="xv-section-label mb-0">Live Connected Storage Devices</div>
-            <div className="small xv-text-secondary">
-              Silent background hot-plug monitor active · System &amp; boot disks hard-locked
+            <div className="xv-text-secondary" style={{ fontSize: "0.74rem" }}>
+              Hot-plug monitor active · System &amp; boot disks hard-locked
             </div>
           </div>
           <button
             type="button"
-            className="btn btn-sm xv-btn-ghost px-3"
+            className="btn btn-sm xv-btn-ghost py-1 px-3"
             onClick={() => setActiveSection("devices")}
           >
             Full Disk Health →
@@ -382,7 +382,7 @@ export function DashboardView() {
                 <tr>
                   <th>Model</th>
                   <th>Bus</th>
-                  <th>Device ID</th>
+                  <th>Disk</th>
                   <th>Serial</th>
                   <th>Capacity</th>
                   <th>Table</th>
@@ -393,18 +393,31 @@ export function DashboardView() {
               <tbody>
                 {disks.map((disk) => (
                   <tr key={disk.fingerprint.uniqueId}>
-                    <td className="fw-semibold">{disk.fingerprint.model}</td>
-                    <td>{formatBusLabel(disk.fingerprint.busType)}</td>
-                    <td className="font-monospace small xv-text-secondary">
-                      {disk.fingerprint.deviceId}
+                    <td
+                      className="fw-semibold text-truncate"
+                      style={{ maxWidth: 185 }}
+                      title={disk.fingerprint.model}
+                    >
+                      {disk.fingerprint.model}
                     </td>
-                    <td className="font-monospace small xv-text-secondary">
+                    <td className="text-nowrap">{formatBusLabel(disk.fingerprint.busType)}</td>
+                    <td
+                      className="font-monospace small xv-text-secondary text-nowrap"
+                      title={disk.fingerprint.deviceId}
+                    >
+                      #{disk.fingerprint.diskNumber}
+                    </td>
+                    <td
+                      className="font-monospace small xv-text-secondary text-truncate"
+                      style={{ maxWidth: 170 }}
+                      title={disk.fingerprint.serial ?? "N/A"}
+                    >
                       {disk.fingerprint.serial ?? "N/A"}
                     </td>
-                    <td className="fw-medium">
+                    <td className="fw-medium text-nowrap">
                       {formatBytesGiB(disk.fingerprint.capacityBytes)}
                     </td>
-                    <td>
+                    <td className="text-nowrap">
                       <span
                         className={`xv-badge ${
                           disk.partitionStyle === "MBR" ? "xv-badge--warn" : ""
@@ -413,8 +426,8 @@ export function DashboardView() {
                         {disk.partitionStyle}
                       </span>
                     </td>
-                    <td className="font-monospace">{disk.partitions.length}</td>
-                    <td>
+                    <td className="font-monospace text-nowrap">{disk.partitions.length}</td>
+                    <td className="text-nowrap">
                       {disk.isSystemDisk ? (
                         <span className="xv-badge xv-badge--danger">Locked: System</span>
                       ) : disk.isBootDisk ? (

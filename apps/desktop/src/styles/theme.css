@@ -1042,26 +1042,24 @@ pre,
   --bs-table-color: var(--xv-text-primary);
   --bs-table-border-color: var(--xv-border-subtle);
   --bs-table-hover-bg: var(--xv-surface-subtle);
-  font-size: 0.835rem;
+  font-size: 0.79rem;
   margin-bottom: 0;
   font-variant-numeric: tabular-nums;
 }
 
 .xv-table th {
-  font-size: 0.67rem;
+  font-size: 0.64rem;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.07em;
   color: var(--xv-text-muted);
   white-space: nowrap;
-  padding-top: 0.5rem;
-  padding-bottom: 0.68rem;
+  padding: 0.36rem 0.5rem;
   border-bottom-color: var(--xv-border-strong);
 }
 
 .xv-table td {
-  padding-top: 0.72rem;
-  padding-bottom: 0.72rem;
+  padding: 0.38rem 0.5rem;
 }
 
 .xv-badge {
