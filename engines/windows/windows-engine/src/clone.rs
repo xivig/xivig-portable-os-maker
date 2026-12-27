@@ -1387,6 +1387,110 @@ fn verify_vss_record_authentic(key: &[u8; 32], rec: &VssOwnershipRecord) -> bool
     )
 }
 
+/// Strictly verifies an SDDL DACL string allows access ONLY to `SYSTEM` (`SY` / `S-1-5-18`)
+/// and `Administrators` (`BA` / `S-1-5-32-544`), with no inherited (`ID`) or foreign ACEs.
+fn verify_vss_dacl_sddl_strict(sddl: &str) -> Result<(), String> {
+    let trimmed = sddl.trim();
+    let dacl_start = trimmed
+        .find("D:")
+        .ok_or_else(|| "VSS ACL SDDL missing DACL (`D:`) section".to_string())?;
+    let mut rest = &trimmed[dacl_start + 2..];
+    if let Some(sacl_pos) = rest.find("S:") {
+        rest = &rest[..sacl_pos];
+    }
+    let first_paren = rest
+        .find('(')
+        .ok_or_else(|| "VSS ACL SDDL contains no ACE entries".to_string())?;
+    let mut ace_stream = &rest[first_paren..];
+    let mut count = 0usize;
+    while let Some(open) = ace_stream.find('(') {
+        let after = &ace_stream[open + 1..];
+        let close = after
+            .find(')')
+            .ok_or_else(|| "Malformed ACE in VSS ACL SDDL".to_string())?;
+        let ace = &after[..close];
+        let parts: Vec<&str> = ace.split(';').collect();
+        if parts.len() != 6 {
+            return Err(format!("Unexpected ACE field count in VSS ACL: `({ace})`"));
+        }
+        let ace_type = parts[0];
+        let ace_flags = parts[1];
+        let trustee = parts[5];
+        if ace_flags.contains("ID") {
+            return Err(format!(
+                "VSS ACL contains inherited ACE `({ace})`; inheritance must be disabled"
+            ));
+        }
+        if ace_type != "A" {
+            return Err(format!("VSS ACL contains unexpected ACE type `({ace})`"));
+        }
+        let allowed_sid = matches!(trustee, "SY" | "BA" | "S-1-5-18" | "S-1-5-32-544");
+        if !allowed_sid {
+            return Err(format!(
+                "VSS ACL grants access to unauthorized trustee `{trustee}`"
+            ));
+        }
+        count += 1;
+        ace_stream = &after[close + 1..];
+    }
+    if count == 0 {
+        return Err("VSS ACL SDDL contains zero ACE entries".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_vss_admin_system_acl(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp =
+        std::env::temp_dir().join(format!("xivig-vss-acl-{}-{nonce}.sddl", std::process::id()));
+    let target = path.to_string_lossy().to_string();
+    let tmp_str = tmp.to_string_lossy().to_string();
+    let out = std::process::Command::new("icacls.exe")
+        .args([&target, "/save", &tmp_str])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed invoking icacls /save for `{target}`: {e}"))?;
+    let bytes = std::fs::read(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "Failed reading ACL for VSS path `{target}` (exit {:?}): {err}",
+            out.status.code()
+        ));
+    }
+    let raw = bytes.map_err(|e| format!("Failed reading icacls /save output: {e}"))?;
+    let u16_bytes = if raw.starts_with(&[0xFF, 0xFE]) {
+        &raw[2..]
+    } else {
+        &raw[..]
+    };
+    let text = if u16_bytes.len() % 2 == 0 {
+        let units: Vec<u16> = u16_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(&raw).to_string()
+    };
+    let sddl_line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("D:"))
+        .ok_or_else(|| format!("No SDDL DACL returned for VSS path `{target}`"))?;
+    verify_vss_dacl_sddl_strict(sddl_line)
+}
+
 #[cfg(windows)]
 fn load_or_create_vss_key(
     dir: &std::path::Path,
@@ -1397,6 +1501,8 @@ fn load_or_create_vss_key(
     let key_path = vss_records_key_path(dir);
     reject_vss_reparse_point(&key_path, "VSS records key")?;
     if key_path.is_file() {
+        verify_vss_admin_system_acl(dir)?;
+        verify_vss_admin_system_acl(&key_path)?;
         let raw = std::fs::read_to_string(&key_path)
             .map_err(|e| format!("Failed reading VSS records key: {e}"))?;
         return Ok(Some(parse_vss_key_32(&raw)?));
@@ -1407,6 +1513,7 @@ fn load_or_create_vss_key(
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("Failed creating VSS records dir `{}`: {e}", dir.display()))?;
     restrict_vss_admin_system_acl(dir, true)?;
+    verify_vss_admin_system_acl(dir)?;
     let key_hex = portableos_core::csprng_hex::<32>()
         .map_err(|e| format!("Failed generating VSS HMAC key: {e}"))?;
     let mut f = std::fs::OpenOptions::new()
@@ -1419,6 +1526,7 @@ fn load_or_create_vss_key(
         .map_err(|e| format!("Failed flushing VSS records key: {e}"))?;
     drop(f);
     restrict_vss_admin_system_acl(&key_path, false)?;
+    verify_vss_admin_system_acl(&key_path)?;
     Ok(Some(parse_vss_key_32(&key_hex)?))
 }
 
@@ -2908,5 +3016,37 @@ mod tests {
         let mut bad_dst = clean_robo;
         bad_dst.args[1] = r"Z:\".to_string();
         assert!(validate_and_extract_planned_temp_rels(&bad_dst, "C:", planned_os_letter).is_err());
+
+        // Strict VSS SDDL ACL verifier allows only non-inherited SYSTEM/Administrators ACEs.
+        assert!(verify_vss_dacl_sddl_strict("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)").is_ok());
+        assert!(
+            verify_vss_dacl_sddl_strict("D:PAI(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)").is_ok()
+        );
+        for insecure in [
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)",
+            "D:P(A;OICI;FA;;;WD)",
+            "D:P(A;OICI;FA;;;AU)",
+            "D:(A;OICIID;FA;;;SY)(A;OICI;FA;;;BA)",
+            "D:P(A;OICI;FA;;;S-1-5-21-123456-7890-1111-1001)",
+            "D:P",
+        ] {
+            assert!(
+                verify_vss_dacl_sddl_strict(insecure).is_err(),
+                "MUST reject insecure VSS ACL SDDL: {insecure}"
+            );
+        }
+
+        // Full command approval binding: ANY command alteration changes canonical digest JSON.
+        let base_digest = serde_json::to_string(&normalize_clone_plan_for_digest(&plan)).unwrap();
+        let mut altered_plan = plan.clone();
+        let idx = altered_plan
+            .commands
+            .iter()
+            .position(|c| c.program.eq_ignore_ascii_case("robocopy.exe"))
+            .unwrap();
+        altered_plan.commands[idx].args.push("Users".to_string());
+        let altered_digest =
+            serde_json::to_string(&normalize_clone_plan_for_digest(&altered_plan)).unwrap();
+        assert_ne!(base_digest, altered_digest);
     }
 }
