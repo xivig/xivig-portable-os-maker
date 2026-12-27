@@ -1385,8 +1385,9 @@ pre,
 
 .xv-part-inspector-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.25fr) minmax(0, 0.85fr) minmax(0, 1.15fr) minmax(0, 0.85fr);
-  gap: 0.75rem 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(88px, auto));
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
   align-items: start;
 }
 

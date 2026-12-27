@@ -870,9 +870,9 @@ export function DeployView() {
         </div>
 
         <div className="row g-3 align-items-start">
-          <div className="col-lg-8">
+          <div className="col-lg-7 d-flex flex-column gap-3">
             {selectedPartition ? (
-              <div className="xv-card mb-3">
+              <div className="xv-card p-2 px-3">
                 <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
                   <span className="small xv-text-secondary fw-semibold">
                     Selected Partition Inspector
@@ -891,13 +891,13 @@ export function DeployView() {
                 </div>
                 <div className="xv-part-inspector-grid">
                   <div style={{ minWidth: 0 }}>
-                    <div className="small xv-text-secondary">Label</div>
+                    <div className="small xv-text-secondary text-nowrap">Label</div>
                     <div className="fw-bold" style={{ overflowWrap: "anywhere" }}>
                       {selectedPartition.label}
                     </div>
                   </div>
                   <div style={{ minWidth: 0 }}>
-                    <div className="small xv-text-secondary">Filesystem</div>
+                    <div className="small xv-text-secondary text-nowrap">Filesystem</div>
                     <div
                       className="fw-semibold font-monospace"
                       style={{ overflowWrap: "anywhere" }}
@@ -906,14 +906,14 @@ export function DeployView() {
                     </div>
                   </div>
                   <div style={{ minWidth: 0 }}>
-                    <div className="small xv-text-secondary">Role</div>
+                    <div className="small xv-text-secondary text-nowrap">Role</div>
                     <div className="text-uppercase fw-semibold">
                       {selectedPartition.role}
                     </div>
                   </div>
                   <div style={{ minWidth: 0 }}>
-                    <div className="small xv-text-secondary">Exact Size</div>
-                    <div className="fw-bold font-monospace">
+                    <div className="small xv-text-secondary text-nowrap">Exact Size</div>
+                    <div className="fw-bold font-monospace text-nowrap">
                       {formatBytesGiB(selectedPartition.sizeBytes)}
                       {selectedPartition.sizeBytes >= 1024 ** 3 && (
                         <>
@@ -926,8 +926,8 @@ export function DeployView() {
                     </div>
                   </div>
                   <div style={{ minWidth: 0 }}>
-                    <div className="small xv-text-secondary">Disk Share</div>
-                    <div className="fw-semibold font-monospace">
+                    <div className="small xv-text-secondary text-nowrap">Disk Share</div>
+                    <div className="fw-semibold font-monospace text-nowrap">
                       {(
                         (selectedPartition.sizeBytes /
                           Math.max(selectedDisk.fingerprint.capacityBytes, 1)) *
@@ -940,11 +940,14 @@ export function DeployView() {
               </div>
             ) : null}
 
-            <div className="xv-card">
+            <div className="xv-card p-2 px-3">
               <div className="small fw-semibold mb-2">
                 Planned Execution Steps ({plan.steps.length})
               </div>
-              <ol className="small xv-text-secondary mb-0 ps-3">
+              <ol
+                className="small xv-text-secondary mb-0 ps-3"
+                style={{ lineHeight: 1.45 }}
+              >
                 {plan.steps.map((step) => (
                   <li key={step.order} className="mb-1">
                     {step.description}{" "}
@@ -955,14 +958,24 @@ export function DeployView() {
                 ))}
               </ol>
             </div>
+
+            {!dryRunMode && selectedImage.osFamily === "windows" && (
+              <WindowsOobeOptionsCard
+                idPrefix="deploy"
+                value={oobeState}
+                onChange={setOobeState}
+                disabled={execBusy}
+                mode="deploy"
+              />
+            )}
           </div>
 
-          <div className="col-lg-4">
-            <div className="xv-card">
+          <div className="col-lg-5">
+            <div className="xv-card p-2 px-3">
               <div className="small fw-semibold text-warning mb-2">
                 Destructive Changes ({plan.destructiveSummary.length})
               </div>
-              <ul className="small xv-text-secondary ps-3 mb-3">
+              <ul className="small xv-text-secondary ps-3 mb-2">
                 {plan.destructiveSummary.map((line) => (
                   <li key={line}>{line}</li>
                 ))}
@@ -976,12 +989,12 @@ export function DeployView() {
                   onChange={(e) => setPlanApproved(e.target.checked)}
                 />
                 <label className="form-check-label small" htmlFor="approve-plan-checkbox">
-                  I reviewed the exact disk identity & plan
+                  I reviewed the exact disk identity &amp; plan
                 </label>
               </div>
               {!dryRunMode && (
                 <div className="d-flex flex-column gap-2 mb-2 pt-2 border-top">
-                  <div className="form-check small">
+                  <div className="form-check small mb-0">
                     <input
                       id="deploy-compact-os"
                       className="form-check-input"
@@ -992,19 +1005,10 @@ export function DeployView() {
                     <label htmlFor="deploy-compact-os" className="form-check-label">
                       <strong>CompactOS compression</strong>{" "}
                       <span className="xv-text-secondary">
-                        (off = fastest; turn on only for small drives — recompression slows HDD/SSD installs)
+                        (off = fastest; small drives only)
                       </span>
                     </label>
                   </div>
-                  {selectedImage.osFamily === "windows" && (
-                    <WindowsOobeOptionsCard
-                      idPrefix="deploy"
-                      value={oobeState}
-                      onChange={setOobeState}
-                      disabled={execBusy}
-                      mode="deploy"
-                    />
-                  )}
                   {selectedDisk.isRemovable && (
                     <div
                       className="small p-2 rounded-2"

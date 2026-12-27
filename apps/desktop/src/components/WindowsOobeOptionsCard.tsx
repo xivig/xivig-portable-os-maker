@@ -48,10 +48,10 @@ export function WindowsOobeOptionsCard({
       }}
     >
       <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
-        <span className="xv-section-label mb-0">
-          Windows User Experience (Optional · Win11 OOBE)
+        <span className="xv-section-label mb-0 text-nowrap">
+          Windows User Experience (Win11 OOBE)
         </span>
-        <span className="xv-badge xv-badge--info" style={{ fontSize: "0.66rem" }}>
+        <span className="xv-badge xv-badge--info text-nowrap" style={{ fontSize: "0.66rem" }}>
           {mode === "deploy"
             ? "Panther\\unattend.xml"
             : "Ventoy auto_install"}
