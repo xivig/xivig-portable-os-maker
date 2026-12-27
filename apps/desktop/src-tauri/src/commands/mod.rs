@@ -1479,77 +1479,84 @@ pub fn get_audit_chain_status() -> Result<AuditChainStatus, PortableOsError> {
 
 /// Returns recovery diagnoses preferring durable `checkpoints.jsonl` stage records,
 /// cross-checked read-only against live disk state when the target is attached.
+/// Runs inside `spawn_blocking` so CIM disk enumeration NEVER freezes the Tauri UI thread.
 #[tauri::command]
-pub fn get_recovery_diagnoses() -> Result<Vec<RecoveryDiagnosis>, PortableOsError> {
-    let storage = WindowsReadOnlyStorageBackend;
-    let live_disks = storage.list_disks().unwrap_or_default();
-    let mut seen_ids = std::collections::HashSet::new();
-    let mut out = Vec::new();
+pub async fn get_recovery_diagnoses() -> Result<Vec<RecoveryDiagnosis>, PortableOsError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = WindowsReadOnlyStorageBackend;
+        let live_disks = storage.list_disks().unwrap_or_default();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut out = Vec::new();
 
-    for cp in load_latest_checkpoints(&checkpoints_log_path())? {
-        if cp.last_stage == DeploymentStage::VerifiedComplete {
-            seen_ids.insert(cp.job_id);
-            continue;
+        for cp in load_latest_checkpoints(&checkpoints_log_path())? {
+            if cp.last_stage == DeploymentStage::VerifiedComplete {
+                seen_ids.insert(cp.job_id);
+                continue;
+            }
+            seen_ids.insert(cp.job_id.clone());
+            let mut diag = diagnose_interruption(&cp);
+            let live_note = match live_disks
+                .iter()
+                .find(|d| d.fingerprint.device_id == cp.target_fingerprint.device_id)
+            {
+                Some(d) => format!(
+                    " Live disk check: attached ({:?}, {} partition(s), unique_id match={}).",
+                    d.partition_style,
+                    d.partitions.len(),
+                    !cp.target_fingerprint.unique_id.is_empty()
+                        && d.fingerprint.unique_id == cp.target_fingerprint.unique_id
+                ),
+                None => " Live disk check: target device currently disconnected.".to_string(),
+            };
+            diag.explanation.push_str(&live_note);
+            out.push(diag);
         }
-        seen_ids.insert(cp.job_id.clone());
-        let mut diag = diagnose_interruption(&cp);
-        let live_note = match live_disks
-            .iter()
-            .find(|d| d.fingerprint.device_id == cp.target_fingerprint.device_id)
-        {
-            Some(d) => format!(
-                " Live disk check: attached ({:?}, {} partition(s), unique_id match={}).",
-                d.partition_style,
-                d.partitions.len(),
-                !cp.target_fingerprint.unique_id.is_empty()
-                    && d.fingerprint.unique_id == cp.target_fingerprint.unique_id
-            ),
-            None => " Live disk check: target device currently disconnected.".to_string(),
-        };
-        diag.explanation.push_str(&live_note);
-        out.push(diag);
-    }
 
-    let records = load_job_records(&audit_log_path())?;
-    for rec in records {
-        if rec.dry_run || seen_ids.contains(&rec.job_id) {
-            continue;
+        let records = load_job_records(&audit_log_path())?;
+        for rec in records {
+            if rec.dry_run || seen_ids.contains(&rec.job_id) {
+                continue;
+            }
+            let lower = rec.status.to_ascii_lowercase();
+            if !lower.contains("recovery") && !lower.contains("fail") {
+                continue;
+            }
+            let stage = if rec.summary.contains("dism.exe") {
+                DeploymentStage::PartitionsFormatted
+            } else if rec.summary.contains("bcdboot.exe") {
+                DeploymentStage::ImageApplied
+            } else if rec.summary.contains("reagentc.exe") {
+                DeploymentStage::BootloaderConfigured
+            } else if rec.summary.contains("diskpart.exe") {
+                DeploymentStage::PartitionTableModified
+            } else {
+                DeploymentStage::IdentityRevalidated
+            };
+            let cp = DeploymentCheckpoint {
+                job_id: rec.job_id,
+                plan_id: rec.plan_id,
+                target_fingerprint: DiskFingerprint {
+                    disk_number: 0,
+                    device_id: rec.target_device_id,
+                    model: rec.target_model,
+                    serial: rec.target_serial,
+                    capacity_bytes: 0,
+                    bus_type: BusType::Unknown,
+                    unique_id: String::new(),
+                },
+                last_stage: stage,
+                disk_may_be_modified: stage != DeploymentStage::IdentityRevalidated,
+                error_summary: Some(rec.summary),
+                timestamp_utc: rec.timestamp_utc,
+            };
+            out.push(diagnose_interruption(&cp));
         }
-        let lower = rec.status.to_ascii_lowercase();
-        if !lower.contains("recovery") && !lower.contains("fail") {
-            continue;
-        }
-        let stage = if rec.summary.contains("dism.exe") {
-            DeploymentStage::PartitionsFormatted
-        } else if rec.summary.contains("bcdboot.exe") {
-            DeploymentStage::ImageApplied
-        } else if rec.summary.contains("reagentc.exe") {
-            DeploymentStage::BootloaderConfigured
-        } else if rec.summary.contains("diskpart.exe") {
-            DeploymentStage::PartitionTableModified
-        } else {
-            DeploymentStage::IdentityRevalidated
-        };
-        let cp = DeploymentCheckpoint {
-            job_id: rec.job_id,
-            plan_id: rec.plan_id,
-            target_fingerprint: DiskFingerprint {
-                disk_number: 0,
-                device_id: rec.target_device_id,
-                model: rec.target_model,
-                serial: rec.target_serial,
-                capacity_bytes: 0,
-                bus_type: BusType::Unknown,
-                unique_id: String::new(),
-            },
-            last_stage: stage,
-            disk_may_be_modified: stage != DeploymentStage::IdentityRevalidated,
-            error_summary: Some(rec.summary),
-            timestamp_utc: rec.timestamp_utc,
-        };
-        out.push(diagnose_interruption(&cp));
-    }
-    Ok(out)
+        Ok(out)
+    })
+    .await
+    .map_err(|err| {
+        PortableOsError::StorageReadError(format!("recovery diagnosis task failed: {err}"))
+    })?
 }
 
 fn sample_timestamp_utc() -> String {

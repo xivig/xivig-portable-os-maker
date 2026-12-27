@@ -185,6 +185,14 @@ export function BackupRestoreView() {
 
   // Activity footer state
   const [busy, setBusy] = useState(false);
+  const setIsDeploying = useAppStore((s) => s.setIsDeploying);
+
+  useEffect(() => {
+    setIsDeploying(busy);
+    return () => {
+      setIsDeploying(false);
+    };
+  }, [busy, setIsDeploying]);
   const [activityState, setActivityState] = useState<"IDLE" | "RUNNING" | "DONE" | "ERROR">("IDLE");
   const [activityText, setActivityText] = useState("Idle");
   const [activityPercent, setActivityPercent] = useState(0);

@@ -3,10 +3,15 @@ import { useAppStore } from "../../stores/appStore";
 
 export function RecoveryView() {
   const recoveryItems = useAppStore((s) => s.recoveryItems);
+  const isDeploying = useAppStore((s) => s.isDeploying);
+  const isRefreshingAudit = useAppStore((s) => s.isRefreshingAudit);
   const refreshAuditData = useAppStore((s) => s.refreshAuditData);
 
   useEffect(() => {
-    void refreshAuditData();
+    // Avoid triggering heavy CIM disk enumeration while an active operation is writing.
+    if (!useAppStore.getState().isDeploying) {
+      void refreshAuditData();
+    }
   }, [refreshAuditData]);
 
   return (
@@ -23,11 +28,25 @@ export function RecoveryView() {
         <button
           type="button"
           className="btn btn-sm xv-btn-ghost px-3"
+          disabled={isRefreshingAudit}
           onClick={() => void refreshAuditData()}
         >
-          Refresh
+          {isRefreshingAudit ? "Refreshing…" : "Refresh"}
         </button>
       </div>
+
+      {isDeploying && (
+        <div
+          className="small p-2 px-3 rounded-3"
+          role="note"
+          style={{
+            backgroundColor: "var(--xv-accent-soft)",
+            border: "1px solid var(--xv-accent-border)",
+          }}
+        >
+          An operation is currently running — live CIM disk re-scan paused automatically to keep the UI responsive.
+        </div>
+      )}
 
       <div className="xv-panel d-flex flex-column gap-3">
         <div className="xv-section-label mb-0">Active Recovery Items</div>

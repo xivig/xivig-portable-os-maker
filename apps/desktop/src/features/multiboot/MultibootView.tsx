@@ -168,6 +168,14 @@ export function MultibootView() {
   const [queue, setQueue] = useState<QueuedImage[]>([]);
   const [dryRun, setDryRun] = useState(false);
   const [busy, setBusy] = useState(false);
+  const setIsDeploying = useAppStore((s) => s.setIsDeploying);
+
+  useEffect(() => {
+    setIsDeploying(busy);
+    return () => {
+      setIsDeploying(false);
+    };
+  }, [busy, setIsDeploying]);
   const [progress, setProgress] = useState<MultibootProgressEvent | null>(null);
   const [lastReport, setLastReport] = useState<MultibootAddReport | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);

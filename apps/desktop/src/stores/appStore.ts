@@ -54,6 +54,7 @@ interface AppStoreState {
   recoveryItems: RecoveryDiagnosis[];
   isScanningDisks: boolean;
   isManualRefreshing: boolean;
+  isRefreshingAudit: boolean;
   isDeploying: boolean;
   lastScanError: string | null;
   selectedDeviceId: string;
@@ -123,6 +124,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   recoveryItems: [],
   isScanningDisks: false,
   isManualRefreshing: false,
+  isRefreshingAudit: false,
   isDeploying: false,
   lastScanError: null,
   selectedDeviceId: "",
@@ -253,17 +255,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
   refreshAuditData: async () => {
-    if (!isTauriRuntime()) {
+    if (!isTauriRuntime() || get().isRefreshingAudit) {
       return;
     }
+    set({ isRefreshingAudit: true });
     try {
       const [history, recoveryItems] = await Promise.all([
         getJobHistory(),
         getRecoveryDiagnoses(),
       ]);
-      set({ history, recoveryItems });
+      set({ history, recoveryItems, isRefreshingAudit: false });
     } catch {
       // Preserve last loaded real audit records on transient error.
+      set({ isRefreshingAudit: false });
     }
   },
   setIsDeploying: (isDeploying) => set({ isDeploying }),

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import Swal from "sweetalert2";
 
 export type ActivityBarState = "IDLE" | "RUNNING" | "DONE" | "ERROR";
 
@@ -65,6 +66,55 @@ export function ActivityProgressBar({
     }
   };
 
+  const escapeHtml = (raw: string) =>
+    raw
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+
+  const handleDiagnosticsClick = () => {
+    if (state !== "RUNNING") {
+      onDiagnostics();
+      return;
+    }
+    // Never unmount the active running view (which stops listeners & appears hung).
+    // Show a live, non-blocking diagnostics modal instead.
+    const logPreview =
+      logLines.length > 0 ? logLines.slice(0, 25).join("\n") : text || "Running…";
+    const speedTxt =
+      typeof speedMbps === "number" && speedMbps > 0 ? `${speedMbps.toFixed(1)} MB/s` : "—";
+    const etaTxt =
+      typeof etaSeconds === "number" && etaSeconds > 0 ? formatElapsed(etaSeconds) : "—";
+    void Swal.fire({
+      icon: "info",
+      title: "Live Operation Diagnostics",
+      html: `
+        <div class="text-start small">
+          <div class="mb-2">
+            <strong>Status:</strong> ${escapeHtml(state)} &nbsp;·&nbsp;
+            <strong>Progress:</strong> ${clamped.toFixed(0)}% &nbsp;·&nbsp;
+            <strong>Speed:</strong> ${speedTxt} &nbsp;·&nbsp;
+            <strong>ETA:</strong> ${etaTxt} &nbsp;·&nbsp;
+            <strong>Elapsed:</strong> ${formatElapsed(elapsed)}
+          </div>
+          <div class="mb-2 text-secondary">${escapeHtml(text)}</div>
+          <pre style="max-height:200px;overflow:auto;font-size:0.72rem;padding:0.5rem;border-radius:8px;background:rgba(15,23,42,0.08);white-space:pre-wrap;word-break:break-word;">${escapeHtml(logPreview)}</pre>
+          <div class="text-secondary mt-2" style="font-size:0.74rem;">
+            Keeping this view open so the running operation continues uninterrupted.
+          </div>
+        </div>
+      `,
+      confirmButtonText: "Keep Watching",
+      buttonsStyling: false,
+      customClass: {
+        popup: "xv-swal-popup",
+        title: "xv-swal-title",
+        confirmButton: "btn btn-sm xv-btn-primary-glow px-4",
+      },
+    });
+  };
+
   const pillClass =
     state === "RUNNING"
       ? "xv-dt-pill--info"
@@ -118,7 +168,12 @@ export function ActivityProgressBar({
           <button
             type="button"
             className="xv-dt-btn-outline py-1 px-3"
-            onClick={onDiagnostics}
+            onClick={handleDiagnosticsClick}
+            title={
+              state === "RUNNING"
+                ? "Inspect live diagnostics without interrupting the running operation"
+                : "Open Recovery & Diagnostics"
+            }
           >
             Diagnostics...
           </button>
