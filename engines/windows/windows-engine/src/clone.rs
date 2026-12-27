@@ -245,7 +245,7 @@ pub fn build_clone_migration_plan_with_letters(
 
     if source.is_system_disk {
         warnings.push(
-            "Source is the live running OS disk. Robocopy excludes pagefile/hiberfil/swapfile; rebooting into WinPE is recommended for guaranteed VSS consistency."
+            "Source is the live running OS disk. Real migration mirrors from a temporary read-only Windows VSS snapshot when available (falling back to /R:0 /W:0 with volatile exclusions if VSS is unavailable). Rebooting into WinPE remains best for strict offline consistency."
                 .to_string(),
         );
     }
@@ -370,8 +370,8 @@ pub fn build_clone_migration_plan_with_letters(
                 "/DCOPY:DAT".to_string(),
                 "/B".to_string(),
                 "/XJ".to_string(),
-                "/R:1".to_string(),
-                "/W:1".to_string(),
+                "/R:0".to_string(),
+                "/W:0".to_string(),
                 "/NFL".to_string(),
                 "/NDL".to_string(),
                 "/NP".to_string(),
@@ -379,9 +379,12 @@ pub fn build_clone_migration_plan_with_letters(
                 "pagefile.sys".to_string(),
                 "hiberfil.sys".to_string(),
                 "swapfile.sys".to_string(),
+                "DumpStack.log".to_string(),
+                "DumpStack.log.tmp".to_string(),
                 "/XD".to_string(),
                 "$RECYCLE.BIN".to_string(),
                 "System Volume Information".to_string(),
+                "Config.Msi".to_string(),
             ],
             stage: "mirror-os-files".to_string(),
             destructive: true,
@@ -888,6 +891,173 @@ pub fn execute_clone_migration_real<S: StorageProvider, R: CommandRunner>(
     })
 }
 
+fn validate_vss_shadow_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() == 38
+        && s.starts_with('{')
+        && s.ends_with('}')
+        && s[1..37].chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn validate_vss_device_object(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_end_matches('\\');
+    const PREFIX: &str = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy";
+    let rest = s.strip_prefix(PREFIX)?;
+    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_live_host_system_drive(source_os_drive: &str) -> bool {
+    let src = source_os_drive.trim().trim_end_matches('\\');
+    if src.len() != 2 || !src.ends_with(':') {
+        return false;
+    }
+    let host = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    src.eq_ignore_ascii_case(host.trim().trim_end_matches('\\'))
+}
+
+fn rewrite_robocopy_source(cmd: &mut PlannedCommand, vss_mount_path: &str) {
+    if cmd.stage == "mirror-os-files"
+        && cmd.program.eq_ignore_ascii_case("robocopy.exe")
+        && !cmd.args.is_empty()
+    {
+        cmd.args[0] = vss_mount_path.to_string();
+    }
+}
+
+/// RAII guard owning a temporary read-only Windows Volume Shadow Copy (VSS) and directory
+/// symlink so live-OS `robocopy.exe` can mirror locked Registry hives (`SYSTEM`, `SOFTWARE`,
+/// `SAM`, `SECURITY`, `DEFAULT`), user profiles (`NTUSER.DAT`), and open app files without
+/// `ERROR 32 (being used by another process)` or `ERROR: RETRY LIMIT EXCEEDED`.
+///
+/// Always removes ONLY the symlink via `fs::remove_dir` (never `remove_dir_all`!) and deletes
+/// the exact validated `ShadowID` on drop.
+struct VssSnapshotGuard {
+    shadow_id: String,
+    link_path: std::path::PathBuf,
+}
+
+impl VssSnapshotGuard {
+    fn mount_path(&self) -> String {
+        self.link_path.to_string_lossy().to_string()
+    }
+
+    #[cfg(windows)]
+    fn try_create_for_live_drive(source_os_drive: &str) -> Result<Option<Self>, String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if !is_live_host_system_drive(source_os_drive) {
+            return Ok(None);
+        }
+        let drive = source_os_drive
+            .trim()
+            .trim_end_matches('\\')
+            .to_ascii_uppercase();
+        let ps = format!(
+            "$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{{ Volume = '{drive}\\'; Context = 'ClientAccessible' }} -ErrorAction Stop; \
+             if ($r.ReturnValue -ne 0) {{ throw \"VSS Create returned $($r.ReturnValue)\" }}; \
+             $s = Get-CimInstance -ClassName Win32_ShadowCopy -Filter \"ID='$($r.ShadowID)'\" -ErrorAction Stop; \
+             [Console]::Out.Write(\"$($s.ID)|$($s.DeviceObject)\")"
+        );
+        let out = std::process::Command::new(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        )
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed invoking VSS PowerShell helper: {e}"))?;
+        if !out.status.success() {
+            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("VSS snapshot unavailable: {err_txt}"));
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let (raw_id, raw_dev) = raw
+            .split_once('|')
+            .ok_or_else(|| format!("Unexpected VSS output: `{raw}`"))?;
+        let shadow_id = validate_vss_shadow_id(raw_id)
+            .ok_or_else(|| format!("Invalid VSS ShadowID format: `{raw_id}`"))?;
+        let device_obj = validate_vss_device_object(raw_dev)
+            .ok_or_else(|| format!("Invalid VSS DeviceObject format: `{raw_dev}`"))?;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let link_path = std::env::temp_dir().join(format!("xivig-vss-{nanos}"));
+        let target_with_slash = format!(r"{device_obj}\");
+        let link_str = link_path.to_string_lossy().to_string();
+        let mk = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/d", &link_str, &target_with_slash])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match mk {
+            Ok(res) if res.status.success() => Ok(Some(Self {
+                shadow_id,
+                link_path,
+            })),
+            Ok(res) => {
+                let err_txt = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                Self::delete_shadow(&shadow_id);
+                Err(format!(
+                    "Failed mounting VSS symlink `{link_str}`: {err_txt}"
+                ))
+            }
+            Err(e) => {
+                Self::delete_shadow(&shadow_id);
+                Err(format!("Failed spawning mklink for VSS mount: {e}"))
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn try_create_for_live_drive(_source_os_drive: &str) -> Result<Option<Self>, String> {
+        Ok(None)
+    }
+
+    #[cfg(windows)]
+    fn delete_shadow(shadow_id: &str) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Some(id) = validate_vss_shadow_id(shadow_id) else {
+            return;
+        };
+        let ps = format!(
+            "Get-CimInstance -ClassName Win32_ShadowCopy -Filter \"ID='{id}'\" -ErrorAction SilentlyContinue | Remove-CimInstance -ErrorAction SilentlyContinue"
+        );
+        let _ = std::process::Command::new(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        )
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    }
+}
+
+impl Drop for VssSnapshotGuard {
+    fn drop(&mut self) {
+        // SAFETY: `remove_dir` removes ONLY the directory symlink itself without recursing into
+        // the snapshotted C:\ volume.
+        let _ = std::fs::remove_dir(&self.link_path);
+        #[cfg(windows)]
+        Self::delete_shadow(&self.shadow_id);
+    }
+}
+
 /// Streaming variant of `execute_clone_migration_real` forwarding live stdout/progress updates.
 pub fn execute_clone_migration_real_streaming<S, F>(
     storage: &S,
@@ -946,6 +1116,41 @@ where
     let (_source_live, _revalidated) = verify_source_and_target_identity(storage, plan)?;
     let _revalidated_guard = enforce_pre_write_guard(storage, &guard_plan, approval)?;
 
+    // Acquire a temporary read-only VSS snapshot for live host OS migration so locked Registry
+    // hives and in-use files copy cleanly without ERROR 32 / RETRY LIMIT EXCEEDED.
+    let vss_guard = if plan.commands.iter().any(|c| c.stage == "mirror-os-files")
+        && is_live_host_system_drive(&plan.source_os_drive)
+    {
+        match VssSnapshotGuard::try_create_for_live_drive(&plan.source_os_drive) {
+            Ok(Some(g)) => {
+                on_progress(crate::ProgressUpdate {
+                    stage: "mirror-os-files".to_string(),
+                    program: "vss".to_string(),
+                    stage_percent: Some(0.0),
+                    message: format!(
+                        "Created read-only VSS snapshot for live {} — locked OS & Registry files will copy cleanly.",
+                        plan.source_os_drive
+                    ),
+                });
+                Some(g)
+            }
+            Ok(None) => None,
+            Err(reason) => {
+                on_progress(crate::ProgressUpdate {
+                    stage: "mirror-os-files".to_string(),
+                    program: "vss".to_string(),
+                    stage_percent: Some(0.0),
+                    message: format!(
+                        "Warning: {reason}. Falling back to direct Robocopy (/R:0 /W:0) — locked files may fail."
+                    ),
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut outputs = Vec::new();
     let mut commands_run = Vec::new();
     let os_letter = plan.allocated_letters[1];
@@ -956,6 +1161,9 @@ where
         )?;
         let (_source_live, _target_live) = verify_source_and_target_identity(storage, plan)?;
         let mut cmd_to_run = cmd.clone();
+        if let Some(ref g) = vss_guard {
+            rewrite_robocopy_source(&mut cmd_to_run, &g.mount_path());
+        }
         if cmd_to_run.stage == "configure-bootloader" {
             let efi_ex = std::path::PathBuf::from(format!(
                 r"{os_letter}:\Windows\Boot\EFI_EX\bootmgfw_EX.efi"
@@ -1157,6 +1365,47 @@ where
     }
 
     // Phase 2: Bounded concurrent Robocopy + BCDBoot across partitioned targets.
+    // Acquire ONE shared read-only VSS snapshot for live host OS migration before spawning
+    // concurrent copy workers so every target mirrors the exact same unlocked point-in-time view.
+    let shared_vss: Option<VssSnapshotGuard> = if !copy_queue.is_empty()
+        && is_live_host_system_drive(&plan.source_os_drive)
+    {
+        match VssSnapshotGuard::try_create_for_live_drive(&plan.source_os_drive) {
+            Ok(Some(g)) => {
+                on_progress(MultiProgressUpdate {
+                    batch_id: plan.batch_id.clone(),
+                    plan_id: plan.batch_id.clone(),
+                    disk_number: plan.source_fingerprint.disk_number,
+                    stage: "mirror-os-files".to_string(),
+                    program: "vss".to_string(),
+                    stage_percent: Some(0.0),
+                    message: format!(
+                        "Created shared read-only VSS snapshot for live {} — locked OS & Registry files will copy cleanly.",
+                        plan.source_os_drive
+                    ),
+                });
+                Some(g)
+            }
+            Ok(None) => None,
+            Err(reason) => {
+                on_progress(MultiProgressUpdate {
+                    batch_id: plan.batch_id.clone(),
+                    plan_id: plan.batch_id.clone(),
+                    disk_number: plan.source_fingerprint.disk_number,
+                    stage: "mirror-os-files".to_string(),
+                    program: "vss".to_string(),
+                    stage_percent: Some(0.0),
+                    message: format!(
+                        "Warning: {reason}. Falling back to direct Robocopy (/R:0 /W:0) — locked files may fail."
+                    ),
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let vss_mount = shared_vss.as_ref().map(VssSnapshotGuard::mount_path);
     let queue_arc = Arc::new(Mutex::new(copy_queue));
     let outcomes_arc = Arc::new(Mutex::new(outcomes));
     let batch_id = plan.batch_id.clone();
@@ -1166,6 +1415,7 @@ where
             let q = Arc::clone(&queue_arc);
             let out = Arc::clone(&outcomes_arc);
             let bid = batch_id.clone();
+            let vss_ref = vss_mount.as_deref();
             let progress_ref = &on_progress;
             scope.spawn(move || loop {
                 let next = {
@@ -1205,6 +1455,9 @@ where
                             });
                         };
                         let mut cmd_to_run = cmd.clone();
+                        if let Some(mount) = vss_ref {
+                            rewrite_robocopy_source(&mut cmd_to_run, mount);
+                        }
                         if cmd_to_run.stage == "configure-bootloader" {
                             let efi_ex = std::path::PathBuf::from(format!(
                                 r"{os_letter}:\Windows\Boot\EFI_EX\bootmgfw_EX.efi"
@@ -1643,5 +1896,62 @@ mod tests {
             serde_json::to_string(&normalize_clone_plan_for_digest(&single_b)).unwrap(),
             "live C: used_bytes drift must not invalidate approved single-clone digest"
         );
+    }
+
+    #[test]
+    fn robocopy_plan_uses_zero_retry_and_vss_helpers_validate_strictly() {
+        let storage = SimulatedStorageBackend::default();
+        let disks = storage.list_disks().unwrap();
+        let plan =
+            build_clone_migration_plan(&disks[0], &disks[2], CloneMode::OsMigration).unwrap();
+        let mut robo = plan
+            .commands
+            .iter()
+            .find(|c| c.program.eq_ignore_ascii_case("robocopy.exe"))
+            .unwrap()
+            .clone();
+        for required in [
+            "/R:0",
+            "/W:0",
+            "/XJ",
+            "DumpStack.log",
+            "DumpStack.log.tmp",
+            "Config.Msi",
+        ] {
+            assert!(
+                robo.args.iter().any(|a| a == required),
+                "missing `{required}` in robocopy args: {:?}",
+                robo.args
+            );
+        }
+        assert!(!robo.args.iter().any(|a| a == "/R:1" || a == "/W:1"));
+
+        // Strict VSS identifier validation (prevents command injection).
+        assert!(validate_vss_shadow_id("{12345678-1234-5678-9abc-def011223344}").is_some());
+        assert!(validate_vss_shadow_id("{1234'; calc.exe}").is_none());
+        assert!(
+            validate_vss_device_object(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy12")
+                .is_some()
+        );
+        assert!(validate_vss_device_object(
+            r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy12 & whoami"
+        )
+        .is_none());
+
+        // Source rewrite only touches robocopy mirror stage.
+        let orig_dst = robo.args[1].clone();
+        rewrite_robocopy_source(&mut robo, r"C:\Temp\xivig-vss-test");
+        assert_eq!(robo.args[0], r"C:\Temp\xivig-vss-test");
+        assert_eq!(robo.args[1], orig_dst);
+
+        let mut dp = plan
+            .commands
+            .iter()
+            .find(|c| c.program.eq_ignore_ascii_case("diskpart.exe"))
+            .unwrap()
+            .clone();
+        let dp_orig = dp.args.clone();
+        rewrite_robocopy_source(&mut dp, r"C:\Temp\xivig-vss-test");
+        assert_eq!(dp.args, dp_orig);
     }
 }

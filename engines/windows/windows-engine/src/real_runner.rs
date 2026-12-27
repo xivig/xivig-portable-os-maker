@@ -1324,8 +1324,17 @@ impl RealWindowsCommandRunner {
 
         let tail = last_lines.join("\n");
         if !ok {
+            let hint = if allowed == AllowedBinary::Robocopy
+                && (code >= 8
+                    || tail.contains("being used by another process")
+                    || tail.contains("RETRY LIMIT EXCEEDED"))
+            {
+                " (Hint: locked live-OS files detected. Enable the Windows Volume Shadow Copy (VSS) service, close apps holding locks, or run OS Migration from WinPE.)"
+            } else {
+                ""
+            };
             return Err(PortableOsError::StorageReadError(format!(
-                "`{}` failed (exit {code}): {} {}",
+                "`{}` failed (exit {code}): {} {}{hint}",
                 cmd.program,
                 stderr.trim(),
                 tail
