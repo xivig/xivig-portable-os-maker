@@ -389,6 +389,7 @@ pub fn build_clone_migration_plan_with_letters(
                 "$RECYCLE.BIN".to_string(),
                 "System Volume Information".to_string(),
                 "Config.Msi".to_string(),
+                format!(r"{source_os_drive}\Windows\Temp"),
             ],
             stage: "mirror-os-files".to_string(),
             destructive: true,
@@ -936,7 +937,28 @@ fn rewrite_robocopy_source(cmd: &mut PlannedCommand, vss_mount_path: &str) {
         && cmd.program.eq_ignore_ascii_case("robocopy.exe")
         && !cmd.args.is_empty()
     {
+        let orig_prefix = format!("{}\\", cmd.args[0].trim_end_matches('\\'));
+        let mount_base = vss_mount_path.trim_end_matches('\\');
         cmd.args[0] = vss_mount_path.to_string();
+        // Rewrite full-path `/XD` entries (e.g. `C:\Windows\Temp`) to point inside the VSS snapshot.
+        let mut in_xd = false;
+        for arg in cmd.args.iter_mut().skip(2) {
+            if arg.eq_ignore_ascii_case("/XD") {
+                in_xd = true;
+                continue;
+            }
+            if arg.starts_with('/') {
+                in_xd = false;
+                continue;
+            }
+            if in_xd
+                && arg.len() > orig_prefix.len()
+                && arg[..orig_prefix.len()].eq_ignore_ascii_case(&orig_prefix)
+            {
+                let rel = &arg[orig_prefix.len()..];
+                *arg = format!(r"{mount_base}\{rel}");
+            }
+        }
     }
 }
 
@@ -1638,6 +1660,7 @@ where
         commands_run.push(cmd_to_run.clone());
         outputs.push(out);
         if cmd_to_run.stage == "mirror-os-files" {
+            let _ = std::fs::create_dir_all(format!(r"{os_letter}:\Windows\Temp"));
             verify_critical_windows_hives(os_letter)?;
         }
     }
@@ -1949,6 +1972,7 @@ where
                         cmds_run.push(cmd_to_run.clone());
                         outs.push(out_text);
                         if cmd_to_run.stage == "mirror-os-files" {
+                            let _ = std::fs::create_dir_all(format!(r"{os_letter}:\Windows\Temp"));
                             verify_critical_windows_hives(os_letter)?;
                         }
                     }
@@ -2371,6 +2395,7 @@ mod tests {
             "DumpStack.log",
             "DumpStack.log.tmp",
             "Config.Msi",
+            r"C:\Windows\Temp",
         ] {
             assert!(
                 robo.args.iter().any(|a| a == required),
@@ -2392,11 +2417,18 @@ mod tests {
         )
         .is_none());
 
-        // Source rewrite only touches robocopy mirror stage.
+        // Source rewrite touches robocopy source AND full-path `/XD` entries (e.g. Windows\Temp).
         let orig_dst = robo.args[1].clone();
         rewrite_robocopy_source(&mut robo, r"C:\Temp\xivig-vss-test");
         assert_eq!(robo.args[0], r"C:\Temp\xivig-vss-test");
         assert_eq!(robo.args[1], orig_dst);
+        assert!(
+            robo.args
+                .iter()
+                .any(|a| a == r"C:\Temp\xivig-vss-test\Windows\Temp"),
+            "expected Windows\\Temp exclusion rewritten into VSS snapshot: {:?}",
+            robo.args
+        );
 
         let mut dp = plan
             .commands
