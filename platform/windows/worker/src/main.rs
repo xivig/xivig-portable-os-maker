@@ -1578,11 +1578,20 @@ mod tests {
             "USB DISK 2.0"
         ))
         .is_err());
-        // Unknown media with USBSTOR\ must be rejected even at large capacity.
-        let mut usbstor_unknown = disk(BusType::Usb, MediaType::Unknown, false, "Generic Bridge");
-        usbstor_unknown.fingerprint.unique_id = r"USBSTOR\DISK&VEN_GEN\1234".to_string();
-        assert!(check_v1_target_media_policy(&usbstor_unknown).is_err());
-        // Unknown media with SMALL capacity (< 120 GiB) must be rejected.
+        // Unknown media with USBSTOR\ and missing/zero serial must be rejected even at large capacity.
+        let mut usbstor_no_serial = disk(BusType::Usb, MediaType::Unknown, false, "Generic Bridge");
+        usbstor_no_serial.fingerprint.unique_id = r"USBSTOR\DISK&VEN_GEN\1234".to_string();
+        usbstor_no_serial.fingerprint.serial = Some("000000000000".to_string());
+        assert!(check_v1_target_media_policy(&usbstor_no_serial).is_err());
+        // Verified 256 GB USBSTOR external SSD enclosure (External hard disk media + valid serial) passes.
+        let mut usbstor_ssd = disk(BusType::Usb, MediaType::Unknown, false, "Generic External");
+        usbstor_ssd.fingerprint.capacity_bytes = 256_060_513_792;
+        usbstor_ssd.fingerprint.serial = Some("GXG256VC29H609547".to_string());
+        usbstor_ssd.fingerprint.unique_id =
+            r"USBSTOR\DISK&VEN_GENERIC&PROD_EXTERNAL&REV_1.14\475847323536564332394836&0:ABC"
+                .to_string();
+        assert!(check_v1_target_media_policy(&usbstor_ssd).is_ok());
+        // Unknown media with SMALL capacity (< 100 GiB) must be rejected.
         let mut small_unknown = disk(BusType::Usb, MediaType::Unknown, false, "Generic Bridge");
         small_unknown.fingerprint.capacity_bytes = 64 * 1024 * 1024 * 1024;
         assert!(check_v1_target_media_policy(&small_unknown).is_err());

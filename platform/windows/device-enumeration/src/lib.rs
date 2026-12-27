@@ -157,7 +157,7 @@ fn parse_media_type(raw: &str, bus_type: BusType, spindle_speed: Option<u32>) ->
     }
 }
 
-const MIN_UASP_UNKNOWN_MEDIA_BYTES: u64 = 120 * 1024 * 1024 * 1024;
+const MIN_UASP_UNKNOWN_MEDIA_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
 fn has_valid_hardware_serial(serial: Option<&str>) -> bool {
     serial.is_some_and(|s| {
@@ -178,9 +178,10 @@ fn has_valid_hardware_serial(serial: Option<&str>) -> bool {
 /// - Non-empty `UniqueId`
 /// - Either:
 ///   (a) `Get-PhysicalDisk.MediaType` explicitly reports `SSD` or `HDD` (with valid serial if `USBSTOR\`), OR
-///   (b) Genuine UASP/SCSI bridge (`PNPDeviceID` starts with `SCSI\DISK` or `UASPSTOR\`, never `USBSTOR\`)
-///   whose bridge strips `MediaType` to `Unspecified`/`Unknown`, WITH a valid non-zero hardware
-///   serial AND capacity >= 120 GiB (common for real JMicron/ASMedia/Realtek SATA/NVMe USB enclosures).
+///   (b) Genuine external HDD/SSD USB bridge (UASP/SCSI OR `USBSTOR\` reporting `External hard disk media`
+///   / `Fixed hard disk media`, never `Removable Media`) whose bridge strips `MediaType` to
+///   `Unspecified`/`Unknown`, WITH a valid non-zero hardware serial AND capacity >= 100 GiB
+///   (covers 120 GB / 128 GB / 256 GB / 500 GB / 1 TB+ SATA/NVMe USB enclosures).
 #[allow(clippy::too_many_arguments)]
 pub fn classify_is_removable(
     bus_type: BusType,
@@ -219,7 +220,9 @@ pub fn classify_is_removable(
     let confirms_real_drive = match media_type {
         MediaType::Ssd | MediaType::Hdd => !is_usbstor || has_serial,
         MediaType::Unknown => {
-            is_uasp_scsi && has_serial && capacity_bytes >= MIN_UASP_UNKNOWN_MEDIA_BYTES
+            (is_uasp_scsi || is_usbstor)
+                && has_serial
+                && capacity_bytes >= MIN_UASP_UNKNOWN_MEDIA_BYTES
         }
         MediaType::Virtual => false,
     };
@@ -271,12 +274,11 @@ pub fn check_v1_target_media_policy(disk: &DiskInfo) -> Result<(), PortableOsErr
         let media_ok = match disk.media_type {
             MediaType::Ssd | MediaType::Hdd => !is_usbstor || has_serial,
             MediaType::Unknown => {
-                // Legitimate UASP/SCSI SATA/NVMe USB enclosures commonly strip MediaType to
-                // `Unspecified`. Accept only when live enumeration already verified fixed
-                // non-removable UASP/SCSI identity, non-USBSTOR, valid serial, and >= 120 GiB.
-                !is_usbstor
-                    && has_serial
-                    && disk.fingerprint.capacity_bytes >= MIN_UASP_UNKNOWN_MEDIA_BYTES
+                // Legitimate external SATA/NVMe USB enclosures (both UASP/SCSI and USBSTOR\)
+                // commonly strip MediaType to `Unspecified`. Accept only when live enumeration
+                // already verified fixed non-removable media (`is_removable == false`), non-flash
+                // model, valid non-zero serial, and >= 100 GiB capacity.
+                has_serial && disk.fingerprint.capacity_bytes >= MIN_UASP_UNKNOWN_MEDIA_BYTES
             }
             MediaType::Virtual => false,
         };
@@ -580,6 +582,18 @@ mod tests {
             gib_64,
             "External hard disk media",
             "SCSI\\DISK&VEN_GENERIC\\456",
+            MediaType::Unknown,
+        ));
+        // Real 256 GB USBSTOR external SSD enclosure (Generic External / GXG256VC29H609547)
+        // reporting `External hard disk media` + `Unspecified` MediaType MUST pass.
+        assert!(!classify_is_removable(
+            BusType::Usb,
+            "Generic External",
+            r"USBSTOR\DISK&VEN_GENERIC&PROD_EXTERNAL&REV_1.14\475847323536564332394836&0:ABC",
+            Some("GXG256VC29H609547"),
+            256_060_513_792,
+            "External hard disk media",
+            r"USBSTOR\DISK&VEN_GENERIC&PROD_EXTERNAL&REV_1.14\475847323536564332394836&0",
             MediaType::Unknown,
         ));
         // Real external USB-UAS HDD whose bridge reports Unspecified MediaType (WDC WD5000LPCX) MUST pass.
