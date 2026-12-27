@@ -1387,10 +1387,28 @@ fn verify_vss_record_authentic(key: &[u8; 32], rec: &VssOwnershipRecord) -> bool
     )
 }
 
-/// Strictly verifies an SDDL DACL string allows access ONLY to `SYSTEM` (`SY` / `S-1-5-18`)
-/// and `Administrators` (`BA` / `S-1-5-32-544`), with no inherited (`ID`) or foreign ACEs.
+/// Strictly verifies an SDDL security descriptor allows ownership and DACL access ONLY to
+/// `SYSTEM` (`SY` / `S-1-5-18`) and `Administrators` (`BA` / `S-1-5-32-544`), with full-control
+/// rights (`FA`, `GA`, or `0x1f01ff`) and no inherited (`ID`) or foreign ACEs.
 fn verify_vss_dacl_sddl_strict(sddl: &str) -> Result<(), String> {
     let trimmed = sddl.trim();
+    // Validate optional Owner (`O:`) when present in a full security descriptor.
+    if let Some(o_pos) = trimmed.find("O:") {
+        let after_o = &trimmed[o_pos + 2..];
+        let owner_end = ["G:", "D:", "S:"]
+            .into_iter()
+            .filter_map(|tag| after_o.find(tag))
+            .min()
+            .unwrap_or(after_o.len());
+        let owner = after_o[..owner_end].trim();
+        let allowed_owner = matches!(owner, "SY" | "BA" | "S-1-5-18" | "S-1-5-32-544");
+        if !allowed_owner {
+            return Err(format!(
+                "VSS security descriptor has unauthorized owner `{owner}`"
+            ));
+        }
+    }
+
     let dacl_start = trimmed
         .find("D:")
         .ok_or_else(|| "VSS ACL SDDL missing DACL (`D:`) section".to_string())?;
@@ -1415,6 +1433,7 @@ fn verify_vss_dacl_sddl_strict(sddl: &str) -> Result<(), String> {
         }
         let ace_type = parts[0];
         let ace_flags = parts[1];
+        let rights = parts[2];
         let trustee = parts[5];
         if ace_flags.contains("ID") {
             return Err(format!(
@@ -1423,6 +1442,12 @@ fn verify_vss_dacl_sddl_strict(sddl: &str) -> Result<(), String> {
         }
         if ace_type != "A" {
             return Err(format!("VSS ACL contains unexpected ACE type `({ace})`"));
+        }
+        let allowed_rights = matches!(rights, "FA" | "GA" | "0x1f01ff" | "0x1F01FF" | "0x001f01ff");
+        if !allowed_rights {
+            return Err(format!(
+                "VSS ACL contains unexpected rights `{rights}` in `({ace})`"
+            ));
         }
         let allowed_sid = matches!(trustee, "SY" | "BA" | "S-1-5-18" | "S-1-5-32-544");
         if !allowed_sid {
@@ -2238,7 +2263,18 @@ where
                         message: u.message,
                     });
                 };
-                let out = runner.execute_streaming_cancellable(cmd, cancel, &mut emit)?;
+                let revalidator = || {
+                    storage
+                        .revalidate_identity(&tp.target_fingerprint)
+                        .map(|_| ())
+                };
+                let out = runner.execute_streaming_cancellable_with_revalidator(
+                    cmd,
+                    cancel,
+                    crate::real_runner::DiskPartRetryPolicy::ApprovedFullDiskReinit,
+                    Some(&revalidator),
+                    &mut emit,
+                )?;
                 cmds_run.push(cmd.clone());
                 outs.push(out);
             }
@@ -3017,12 +3053,16 @@ mod tests {
         bad_dst.args[1] = r"Z:\".to_string();
         assert!(validate_and_extract_planned_temp_rels(&bad_dst, "C:", planned_os_letter).is_err());
 
-        // Strict VSS SDDL ACL verifier allows only non-inherited SYSTEM/Administrators ACEs.
+        // Strict VSS SDDL security-descriptor verifier allows only non-inherited SYSTEM/Administrators
+        // full-control ACEs and rejects unauthorized owners or rights.
         assert!(verify_vss_dacl_sddl_strict("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)").is_ok());
-        assert!(
-            verify_vss_dacl_sddl_strict("D:PAI(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)").is_ok()
-        );
+        assert!(verify_vss_dacl_sddl_strict(
+            "O:SYG:SYD:PAI(A;;FA;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)"
+        )
+        .is_ok());
         for insecure in [
+            "O:WDD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "D:P(A;OICI;FR;;;SY)(A;OICI;FA;;;BA)",
             "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)",
             "D:P(A;OICI;FA;;;WD)",
             "D:P(A;OICI;FA;;;AU)",

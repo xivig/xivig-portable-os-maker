@@ -175,9 +175,9 @@ export function formatErrorDetails(raw: string): FormattedError {
     return {
       title: "Virtual Disk Service Cache Out of Date",
       summary:
-        "Windows DiskPart reported a stale Virtual Disk Service cache after recent disk changes (no partition layout was corrupted).",
+        "Windows DiskPart reported a stale Virtual Disk Service cache (VDS_E_OBJECT_OUT_OF_DATE). Target disk state was not independently re-verified.",
       recommendation:
-        "Click Refresh Disks and retry (v1.3.21+ auto-runs RESCAN, and restarts the Virtual Disk Service if needed). If it still persists, reboot the PC and retry.",
+        "Inspect the disk state, click Refresh Disks, and retry. Automatic recovery requires post-RESCAN disk-identity revalidation and an explicitly approved retry policy; if it persists, reboot and re-check the disk.",
       pills,
       details: trimmed,
     };

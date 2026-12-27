@@ -955,6 +955,16 @@ fn sha256_hex_bytes(data: &[u8]) -> String {
     out
 }
 
+/// Explicit typed retry policy for `VDS_E_OBJECT_OUT_OF_DATE` (`-2147211946` / `0x80042556`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskPartRetryPolicy {
+    /// Fail closed with zero automatic retries (default).
+    Never,
+    /// Explicitly approved full-disk reinitialization; retries are permitted **only** when
+    /// paired with a live target-fingerprint revalidator executed after every `RESCAN` / VDS restart.
+    ApprovedFullDiskReinit,
+}
+
 /// Executes validated Windows deployment/clone commands directly against real disks.
 pub struct RealWindowsCommandRunner {
     temp_script_path: Option<PathBuf>,
@@ -1056,28 +1066,41 @@ impl RealWindowsCommandRunner {
         self.execute_streaming_cancellable(cmd, None, &mut on_progress)
     }
 
-    fn staged_script_has_clean(&self) -> bool {
-        let Some(ref path) = self.temp_script_path else {
-            return false;
-        };
-        let Ok(text) = fs::read_to_string(path) else {
-            return false;
-        };
-        text.lines().any(|l| l.trim().eq_ignore_ascii_case("clean"))
-    }
-
-    /// Cancellable variant allowing immediate user abort via `ActiveJobCancel`.
-    /// When `diskpart.exe` fails with `VDS_E_OBJECT_OUT_OF_DATE` (`-2147211946` / `0x80042556`),
-    /// performs up to two targeted recovery attempts on the exact hash-verified script:
-    /// 1. Read-only `diskpart RESCAN` + retry.
-    /// 2. `Restart-Service vds -Force` + read-only `diskpart RESCAN` + retry.
-    ///
-    /// Retries are allowed only if no disk mutation completed yet, OR if the approved script
-    /// itself is a full-disk `clean` layout script (making a re-run idempotent on the approved disk).
+    /// Cancellable variant that fails closed (`DiskPartRetryPolicy::Never`, zero automatic retries).
     pub fn execute_streaming_cancellable<F>(
         &mut self,
         cmd: &PlannedCommand,
         cancel: Option<&ActiveJobCancel>,
+        on_progress: &mut F,
+    ) -> Result<String, PortableOsError>
+    where
+        F: FnMut(ProgressUpdate),
+    {
+        self.execute_streaming_cancellable_with_revalidator(
+            cmd,
+            cancel,
+            DiskPartRetryPolicy::Never,
+            None,
+            on_progress,
+        )
+    }
+
+    /// Cancellable variant with an explicit typed `DiskPartRetryPolicy` and live post-`RESCAN`
+    /// target-identity revalidator.
+    ///
+    /// Automatic recovery on `VDS_E_OBJECT_OUT_OF_DATE` (`-2147211946` / `0x80042556`) is
+    /// strictly forbidden unless:
+    /// - `retry_policy == DiskPartRetryPolicy::ApprovedFullDiskReinit`
+    /// - `revalidator` is `Some(...)` (fail closed when absent)
+    /// - `revalidator()` succeeds **after** `RESCAN` / VDS restart before every retry
+    /// - `cancel` is not triggered (checked between every recovery step and sleep slice)
+    #[allow(clippy::type_complexity)]
+    pub fn execute_streaming_cancellable_with_revalidator<F>(
+        &mut self,
+        cmd: &PlannedCommand,
+        cancel: Option<&ActiveJobCancel>,
+        retry_policy: DiskPartRetryPolicy,
+        revalidator: Option<&dyn Fn() -> Result<(), PortableOsError>>,
         on_progress: &mut F,
     ) -> Result<String, PortableOsError>
     where
@@ -1088,51 +1111,58 @@ impl RealWindowsCommandRunner {
             Err(err) => err,
         };
         let is_diskpart = cmd.program.eq_ignore_ascii_case("diskpart.exe");
-        if !is_diskpart {
+        if !is_diskpart || retry_policy != DiskPartRetryPolicy::ApprovedFullDiskReinit {
             return Err(last_err);
         }
+        // Fail closed: NEVER retry after RESCAN without a live identity revalidator.
+        let Some(revalidate_target) = revalidator else {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "{last_err} (Refusing automatic DiskPart retry without post-RESCAN target-identity revalidator.)"
+            )));
+        };
 
-        let script_idempotent_clean = self.staged_script_has_clean();
         for attempt in 1..=2u8 {
             let msg = last_err.to_string();
-            let cancelled = cancel.is_some_and(|c| c.is_cancelled());
-            let stale_vds = is_diskpart_stale_vds_cache_text(&msg);
-            let safe_to_retry = !diskpart_already_mutated_disk(&msg) || script_idempotent_clean;
-            if cancelled || !stale_vds || !safe_to_retry {
+            if cancel.is_some_and(|c| c.is_cancelled()) || !is_diskpart_stale_vds_cache_text(&msg) {
                 return Err(last_err);
             }
 
             if attempt == 1 {
                 tracing::warn!(
                     stage = %cmd.stage,
-                    "DiskPart reported stale VDS cache (0x80042556); running read-only RESCAN and retrying (attempt 1/2)"
+                    "DiskPart reported stale VDS cache (0x80042556); running secure read-only RESCAN + identity revalidation (attempt 1/2)"
                 );
                 on_progress(ProgressUpdate {
                     stage: cmd.stage.clone(),
                     program: cmd.program.clone(),
                     stage_percent: Some(25.0),
-                    message: "Windows VDS cache was out of date (0x80042556) — running diskpart RESCAN and retrying…"
+                    message: "Windows VDS cache was out of date (0x80042556) — running diskpart RESCAN and revalidating disk identity…"
                         .to_string(),
                 });
                 if let Err(rescan_err) = run_diskpart_rescan() {
-                    tracing::warn!(error = %rescan_err, "Auto-RESCAN failed; will try VDS restart");
+                    tracing::warn!(error = %rescan_err, "Auto-RESCAN failed; will try VDS restart if not cancelled");
                 }
             } else {
                 tracing::warn!(
                     stage = %cmd.stage,
-                    "DiskPart VDS cache remained corrupt after RESCAN; restarting Virtual Disk Service (vds) and retrying (attempt 2/2)"
+                    "DiskPart VDS cache remained corrupt after RESCAN; restarting Virtual Disk Service (vds) + RESCAN + identity revalidation (attempt 2/2)"
                 );
                 on_progress(ProgressUpdate {
                     stage: cmd.stage.clone(),
                     program: cmd.program.clone(),
                     stage_percent: Some(30.0),
-                    message: "VDS cache stayed corrupt after RESCAN — restarting Windows Virtual Disk Service (vds) + RESCAN and retrying…"
+                    message: "VDS cache stayed corrupt after RESCAN — restarting Windows Virtual Disk Service (vds), rescanning, and revalidating disk identity…"
                         .to_string(),
                 });
                 if let Err(vds_err) = restart_vds_service() {
                     return Err(PortableOsError::StorageReadError(format!(
                         "{msg} (Auto VDS restart failed: {vds_err})"
                     )));
+                }
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    return Err(PortableOsError::StorageReadError(
+                        "Cancelled during DiskPart VDS recovery before retry.".to_string(),
+                    ));
                 }
                 if let Err(rescan_err) = run_diskpart_rescan() {
                     return Err(PortableOsError::StorageReadError(format!(
@@ -1141,7 +1171,23 @@ impl RealWindowsCommandRunner {
                 }
             }
 
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            // Cancellation-aware settle delay (500 ms total in 100 ms slices).
+            for _ in 0..5 {
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    return Err(PortableOsError::StorageReadError(
+                        "Cancelled during DiskPart VDS recovery before retry.".to_string(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+
+            // Mandatory post-RESCAN physical disk identity revalidation before retrying!
+            revalidate_target().map_err(|id_err| {
+                PortableOsError::DiskIdentityMismatch(format!(
+                    "Post-RESCAN target identity revalidation failed; aborting DiskPart retry: {id_err}"
+                ))
+            })?;
+
             match self.execute_streaming_cancellable_once(cmd, cancel, on_progress) {
                 Ok(out) => return Ok(out),
                 Err(err) => last_err = err,
@@ -1149,7 +1195,7 @@ impl RealWindowsCommandRunner {
         }
 
         Err(PortableOsError::StorageReadError(format!(
-            "{last_err} (Hint: VDS cache stayed out of date even after auto-RESCAN and restarting Virtual Disk Service. Reboot the PC and retry.)"
+            "{last_err} (Hint: VDS cache stayed out of date even after auto-RESCAN and restarting Virtual Disk Service. Reboot the PC and inspect the target disk before retrying.)"
         )))
     }
 
@@ -1508,20 +1554,6 @@ fn is_diskpart_stale_vds_cache_text(text: &str) -> bool {
         || lower.contains("referenced an object which is not up-to-date")
 }
 
-fn diskpart_already_mutated_disk(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "succeeded in cleaning",
-        "successfully formatted",
-        "successfully created",
-        "successfully deleted",
-        "successfully converted",
-        "successfully assigned",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-}
-
 fn restart_vds_service() -> Result<(), String> {
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
@@ -1548,30 +1580,52 @@ fn restart_vds_service() -> Result<(), String> {
     Ok(())
 }
 
+/// Runs a strictly read-only `rescan\r\nexit\r\n` script staged exclusively inside the
+/// admin/SYSTEM-only, reparse-point-checked `XivigOSStudio\scripts` directory with SHA-256
+/// integrity verification before passing it to `diskpart.exe`.
 fn run_diskpart_rescan() -> Result<(), String> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "xivig-diskpart-rescan-{}-{nonce}.txt",
-        std::process::id()
-    ));
-    std::fs::write(&tmp, "rescan\r\nexit\r\n")
-        .map_err(|e| format!("failed writing rescan script: {e}"))?;
+    let base = std::env::var_os("ProgramData")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "ProgramData/LOCALAPPDATA unavailable for secure rescan script".to_string()
+        })?;
+    let dir = base.join("XivigOSStudio").join("scripts");
+    ensure_admin_only_dir(&dir).map_err(|e| e.to_string())?;
+    let entropy = csprng_hex::<16>().map_err(|e| e.to_string())?;
+    let path = dir.join(format!("xivig-dp-rescan-{entropy}.txt"));
+    let script_bytes = b"rescan\r\nexit\r\n";
+    let expected_hash = sha256_hex_bytes(script_bytes);
+    write_exclusive_file(&path, script_bytes).map_err(|e| e.to_string())?;
+
+    let verify_res = fs::read(&path)
+        .map_err(|e| format!("failed re-reading secure rescan script: {e}"))
+        .and_then(|bytes| {
+            let actual = sha256_hex_bytes(&bytes);
+            if constant_time_eq(&actual, &expected_hash) {
+                Ok(())
+            } else {
+                Err("secure rescan script hash mismatch before execution".to_string())
+            }
+        });
+    if let Err(err) = verify_res {
+        let _ = fs::remove_file(&path);
+        return Err(err);
+    }
+
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let exe_path = PathBuf::from(system_root)
         .join("System32")
         .join("diskpart.exe");
     let mut cmd = Command::new(&exe_path);
-    cmd.args(["/s", &tmp.to_string_lossy()])
+    cmd.args(["/s", &path.to_string_lossy()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let out = cmd.output();
-    let _ = std::fs::remove_file(&tmp);
+    let _ = fs::remove_file(&path);
     let out = out.map_err(|e| format!("failed launching diskpart.exe rescan: {e}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -2057,17 +2111,15 @@ mod tests {
     }
 
     #[test]
-    fn detects_stale_vds_cache_and_guards_against_retrying_mutated_disks() {
+    fn detects_stale_vds_cache_and_enforces_typed_retry_policy() {
         let stale = "`diskpart.exe` failed (exit -2147211946): Disk 0 is now the selected disk. Virtual Disk Service error: The service's cache has become corrupt. DiskPart has referenced an object which is not up-to-date.";
         assert!(is_diskpart_stale_vds_cache_text(stale));
-        assert!(!diskpart_already_mutated_disk(stale));
-
-        let mutated = "DiskPart succeeded in cleaning the disk. Virtual Disk Service error: The service's cache has become corrupt.";
-        assert!(is_diskpart_stale_vds_cache_text(mutated));
-        assert!(diskpart_already_mutated_disk(mutated));
-
         assert!(!is_diskpart_stale_vds_cache_text(
             "`diskpart.exe` failed (exit 5): Access is denied."
         ));
+        assert_ne!(
+            DiskPartRetryPolicy::Never,
+            DiskPartRetryPolicy::ApprovedFullDiskReinit
+        );
     }
 }

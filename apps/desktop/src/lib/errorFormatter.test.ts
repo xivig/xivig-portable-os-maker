@@ -48,6 +48,7 @@ describe("formatErrorDetails", () => {
     expect(f.title).toBe("Virtual Disk Service Cache Out of Date");
     expect(f.pills.map((p) => p.label)).toContain("Exit -2147211946");
     expect(f.pills.map((p) => p.label)).toContain("VDS 0x80042556");
+    expect(f.summary).toContain("not independently re-verified");
     expect(f.recommendation).toContain("RESCAN");
   });
 });
