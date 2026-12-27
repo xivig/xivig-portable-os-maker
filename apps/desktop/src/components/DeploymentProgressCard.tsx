@@ -9,6 +9,43 @@ import type { DeploymentProgressEvent } from "../types";
 
 const MAX_SPEED_SAMPLES = 40;
 
+const PIPELINE_STEPS = [
+  { key: "verify", label: "Verify" },
+  { key: "partition", label: "Partition" },
+  { key: "apply", label: "Apply" },
+  { key: "boot", label: "Boot" },
+  { key: "recovery", label: "WinRE" },
+  { key: "done", label: "Done" },
+] as const;
+
+function resolvePipelineIndex(stage: string | undefined, done: boolean): number {
+  if (done) return PIPELINE_STEPS.length;
+  switch (stage) {
+    case "revalidate-disk-identity":
+    case "revalidate":
+      return 0;
+    case "partition-layout":
+    case "partition-target":
+    case "clean-target":
+      return 1;
+    case "apply-image":
+    case "mirror-os-files":
+    case "raw-copy":
+    case "verify-readback":
+      return 2;
+    case "configure-bootloader":
+    case "gpt-relocate":
+      return 3;
+    case "configure-recovery":
+    case "cleanup-temp-letters":
+      return 4;
+    case "complete":
+      return PIPELINE_STEPS.length;
+    default:
+      return 0;
+  }
+}
+
 function formatElapsed(seconds: number): string {
   const hrs = Math.floor(seconds / 3600);
   const mins = Math.floor((seconds % 3600) / 60);
@@ -103,12 +140,12 @@ export function DeploymentProgressCard({
         : "Measuring…";
 
   const spark = useMemo(() => {
-    const width = 360;
-    const height = 74;
-    const padY = 8;
+    const width = 420;
+    const height = 76;
+    const padY = 9;
     const maxVal = Math.max(...speedHistory, peakRate, 1);
     if (speedHistory.length === 0) {
-      return { width, height, line: "", area: "", avgY: height / 2, maxVal };
+      return { width, height, line: "", area: "", avgY: height / 2, lastPt: null, maxVal };
     }
     const pts = speedHistory.map((v, i) => {
       const x =
@@ -122,21 +159,22 @@ export function DeploymentProgressCard({
       .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
       .join(" ");
     const firstPt = pts[0];
-    const lastPt = pts[pts.length - 1];
+    const lastPt = pts[pts.length - 1] ?? null;
     const area =
       firstPt && lastPt
         ? `${line} L${lastPt.x.toFixed(1)},${height} L${firstPt.x.toFixed(1)},${height} Z`
         : "";
     const avgVal = computedAvg ?? 0;
     const avgY = height - padY - (Math.min(avgVal, maxVal) / maxVal) * (height - padY * 2);
-    return { width, height, line, area, avgY, maxVal };
+    return { width, height, line, area, avgY, lastPt, maxVal };
   }, [speedHistory, peakRate, computedAvg]);
 
   if (!progress && !busy) return null;
 
   const pct = Math.max(0, Math.min(100, progress?.percent ?? 0));
+  const activeStepIdx = resolvePipelineIndex(progress?.stage, isDone);
   const strokeColor = isError
-    ? "var(--xv-danger)"
+    ? "#ef4444"
     : isDone
       ? "var(--xv-success)"
       : effectiveStatus === "slow" || effectiveStatus === "io-wait"
@@ -148,87 +186,133 @@ export function DeploymentProgressCard({
     progress?.stage === "apply-image" ||
     progress?.stage === "mirror-os-files";
 
+  const stateClass = isError
+    ? "xv-deploy-prog--error"
+    : isDone
+      ? "xv-deploy-prog--done"
+      : "xv-deploy-prog--active";
+
   return (
     <div
-      className="xv-panel"
+      className={`xv-panel xv-deploy-prog ${stateClass}`}
       aria-live="polite"
       aria-label="Real-time deployment progress"
-      style={{
-        borderColor: isError
-          ? "rgba(239, 68, 68, 0.45)"
-          : isDone
-            ? "var(--xv-success-border)"
-            : "var(--xv-accent-border)",
-      }}
     >
+      {/* Header row */}
       <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
-        <div className="d-flex align-items-center gap-2">
+        <div className="d-flex align-items-center gap-2 min-w-0">
           <span
             className={`xv-status-dot ${!isDone && !isError ? "xv-status-dot--live" : ""}`}
-            style={{ backgroundColor: strokeColor }}
+            style={{
+              backgroundColor: strokeColor,
+              boxShadow: `0 0 0 4px ${isError ? "rgba(239,68,68,0.18)" : isDone ? "rgba(16,185,129,0.2)" : "var(--xv-accent-glow)"}`,
+            }}
           />
-          <span className="xv-section-label mb-0">
-            {progress?.stageLabel ?? "Initializing…"}
-          </span>
-          {progress?.activeProgram && (
-            <span className="xv-badge xv-badge--info font-monospace">
-              {progress.activeProgram}
+          <div className="d-flex flex-wrap align-items-center gap-2 min-w-0">
+            <span className="xv-deploy-stage-title">
+              {progress?.stageLabel ?? "Initializing…"}
             </span>
-          )}
+            {progress?.activeProgram && (
+              <span className="xv-badge xv-badge--info font-monospace">
+                {progress.activeProgram}
+              </span>
+            )}
+          </div>
         </div>
-        <div className="d-flex align-items-center gap-2">
+
+        <div className="d-flex flex-wrap align-items-center gap-2">
           <span className="xv-badge font-monospace">
-            Elapsed {formatElapsed(displayedElapsed)}
-          </span>
-          <span
-            className={`xv-badge fw-bold font-monospace ${
-              isError
-                ? "xv-badge--danger"
-                : isDone
-                  ? "xv-badge--safe"
-                  : "xv-badge--info"
-            }`}
-          >
-            {pct.toFixed(1)}%
+            {formatElapsed(displayedElapsed)}
           </span>
           {busy && !isDone && !isError && onCancel && (
             <button
               type="button"
-              className="btn btn-sm btn-outline-danger py-0 px-2 fw-semibold"
+              className="btn btn-sm btn-outline-danger rounded-pill py-0 px-3 fw-semibold"
               style={{ fontSize: "0.73rem" }}
               onClick={onCancel}
             >
               Stop / Cancel
             </button>
           )}
+          <span
+            className={`xv-deploy-pct font-monospace ${
+              isError
+                ? "xv-deploy-pct--error"
+                : isDone
+                  ? "xv-deploy-pct--done"
+                  : ""
+            }`}
+          >
+            {pct.toFixed(1)}
+            <span className="xv-deploy-pct-sym">%</span>
+          </span>
         </div>
       </div>
 
+      {/* Glowing shimmer progress bar */}
       <div
-        className="xv-progress-track mb-3"
+        className="xv-progress-track xv-progress-track--elite mb-3"
         role="progressbar"
         aria-valuenow={Math.round(pct)}
         aria-valuemin={0}
         aria-valuemax={100}
       >
         <div
-          className={`xv-progress-fill ${
+          className={`xv-progress-fill xv-progress-fill--elite ${
             isError
               ? "xv-progress-fill--error"
               : isDone
                 ? "xv-progress-fill--done"
-                : ""
+                : "xv-progress-fill--running"
           }`}
           style={{
             width: `${busy && pct < 4 ? 5 : pct}%`,
           }}
-        />
+        >
+          {!isDone && !isError && <span className="xv-progress-tip" aria-hidden="true" />}
+        </div>
       </div>
 
+      {/* Compact pipeline stepper */}
+      <div className="xv-stage-rail mb-3" aria-label="Deployment pipeline stages">
+        {PIPELINE_STEPS.map((step, idx) => {
+          const stepDone = isDone || idx < activeStepIdx;
+          const stepActive = !isDone && !isError && idx === activeStepIdx;
+          const stepError = isError && idx === activeStepIdx;
+          return (
+            <div key={step.key} className="xv-stage-node-wrap">
+              <div
+                className={`xv-stage-pill ${
+                  stepError
+                    ? "xv-stage-pill--error"
+                    : stepDone
+                      ? "xv-stage-pill--done"
+                      : stepActive
+                        ? "xv-stage-pill--active"
+                        : ""
+                }`}
+              >
+                <span className="xv-stage-dot" aria-hidden="true">
+                  {stepDone ? "✓" : stepError ? "!" : idx + 1}
+                </span>
+                <span className="xv-stage-label">{step.label}</span>
+              </div>
+              {idx < PIPELINE_STEPS.length - 1 && (
+                <div
+                  className={`xv-stage-line ${stepDone ? "xv-stage-line--done" : ""}`}
+                  aria-hidden="true"
+                />
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Live write speed KPIs + sparkline */}
       {showTelemetryPanel && (
         <div className="xv-tele-wrap mb-3">
           <div className="xv-tele-kpis">
-            <div className="xv-tele-kpi">
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
               <div className="xv-tele-label">
                 Written {lastDrive ? `(${lastDrive}:\\)` : ""}
               </div>
@@ -238,7 +322,7 @@ export function DeploymentProgressCard({
               <div className="xv-tele-sub">est. ~20.0 GiB total</div>
             </div>
 
-            <div className="xv-tele-kpi">
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
               <div className="xv-tele-label">Write Speed</div>
               <div className="xv-tele-value font-monospace" style={{ color: strokeColor }}>
                 {currentRate !== null ? `${currentRate.toFixed(2)} MB/s` : "—"}
@@ -248,7 +332,7 @@ export function DeploymentProgressCard({
               </div>
             </div>
 
-            <div className="xv-tele-kpi">
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
               <div className="xv-tele-label">Average / ETA</div>
               <div className="xv-tele-value font-monospace">
                 {computedAvg !== null ? `${computedAvg.toFixed(2)} MB/s` : "—"}
@@ -256,7 +340,7 @@ export function DeploymentProgressCard({
               <div className="xv-tele-sub font-monospace">ETA {etaLabel}</div>
             </div>
 
-            <div className="xv-tele-kpi">
+            <div className="xv-tele-kpi xv-tele-kpi--elite">
               <div className="xv-tele-label">Transfer State</div>
               <div className="xv-tele-value">
                 <span
@@ -281,11 +365,11 @@ export function DeploymentProgressCard({
             </div>
           </div>
 
-          <div className="xv-tele-chart-box">
+          <div className="xv-tele-chart-box xv-tele-chart-box--elite">
             <div className="d-flex justify-content-between align-items-center mb-1">
-              <span className="xv-tele-label mb-0">Live Write Speed (MB/s)</span>
+              <span className="xv-tele-label mb-0">Live Write Throughput (MB/s)</span>
               <span className="xv-tele-sub font-monospace">
-                Scale 0 – {spark.maxVal.toFixed(1)} MB/s
+                0 – {spark.maxVal.toFixed(1)} MB/s
               </span>
             </div>
             {speedHistory.length === 0 ? (
@@ -302,10 +386,19 @@ export function DeploymentProgressCard({
               >
                 <defs>
                   <linearGradient id="xvSpeedGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor={strokeColor} stopOpacity="0.34" />
-                    <stop offset="100%" stopColor={strokeColor} stopOpacity="0.02" />
+                    <stop offset="0%" stopColor={strokeColor} stopOpacity="0.38" />
+                    <stop offset="65%" stopColor={strokeColor} stopOpacity="0.09" />
+                    <stop offset="100%" stopColor={strokeColor} stopOpacity="0.0" />
                   </linearGradient>
                 </defs>
+                <line
+                  x1="0"
+                  y1={spark.height * 0.25}
+                  x2={spark.width}
+                  y2={spark.height * 0.25}
+                  stroke="currentColor"
+                  strokeOpacity="0.07"
+                />
                 <line
                   x1="0"
                   y1={spark.height * 0.5}
@@ -315,6 +408,14 @@ export function DeploymentProgressCard({
                   strokeOpacity="0.1"
                   strokeDasharray="3 4"
                 />
+                <line
+                  x1="0"
+                  y1={spark.height * 0.75}
+                  x2={spark.width}
+                  y2={spark.height * 0.75}
+                  stroke="currentColor"
+                  strokeOpacity="0.07"
+                />
                 {computedAvg !== null && computedAvg > 0 && (
                   <line
                     x1="0"
@@ -322,7 +423,7 @@ export function DeploymentProgressCard({
                     x2={spark.width}
                     y2={spark.avgY}
                     stroke={strokeColor}
-                    strokeOpacity="0.45"
+                    strokeOpacity="0.5"
                     strokeDasharray="4 3"
                     strokeWidth="1"
                   />
@@ -332,27 +433,45 @@ export function DeploymentProgressCard({
                   d={spark.line}
                   fill="none"
                   stroke={strokeColor}
-                  strokeWidth="2.2"
+                  strokeWidth="2.4"
                   strokeLinejoin="round"
                   strokeLinecap="round"
                 />
+                {spark.lastPt && (
+                  <>
+                    <circle
+                      cx={spark.lastPt.x}
+                      cy={spark.lastPt.y}
+                      r="5.5"
+                      fill={strokeColor}
+                      fillOpacity="0.22"
+                    />
+                    <circle
+                      cx={spark.lastPt.x}
+                      cy={spark.lastPt.y}
+                      r="2.8"
+                      fill={strokeColor}
+                    />
+                  </>
+                )}
               </svg>
             )}
           </div>
         </div>
       )}
 
+      {/* Live console readout */}
       <div
-        className={`font-monospace small px-3 py-2 rounded-3 ${
-          isError ? "text-danger" : "xv-text-secondary"
+        className={`xv-deploy-log font-monospace small ${
+          isError ? "xv-deploy-log--error" : "xv-text-secondary"
         }`}
-        style={{
-          backgroundColor: "var(--xv-surface-subtle)",
-          border: "1px solid var(--xv-border-subtle)",
-          overflowWrap: "anywhere",
-        }}
       >
-        {progress?.message ?? "Preparing deployment pipeline…"}
+        <span className="xv-deploy-log-prompt" aria-hidden="true">
+          {isError ? "!" : isDone ? "✓" : "›"}
+        </span>
+        <span style={{ overflowWrap: "anywhere", minWidth: 0 }}>
+          {progress?.message ?? "Preparing deployment pipeline…"}
+        </span>
       </div>
     </div>
   );

@@ -1028,11 +1028,285 @@ pre,
 }
 
 .xv-progress-fill--done {
-  background: var(--xv-success);
+  background: linear-gradient(90deg, #059669 0%, #10b981 60%, #34d399 100%);
 }
 
 .xv-progress-fill--error {
+  background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
+}
+
+/* ==================== Elite Deployment Progress Card ==================== */
+
+@keyframes xv-progress-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.xv-deploy-prog {
+  position: relative;
+  overflow: hidden;
+  border-radius: 16px;
+  padding: 1rem 1.15rem;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.08);
+}
+
+.xv-deploy-prog::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--xv-accent) 0%, var(--xv-cyan) 50%, var(--xv-accent) 100%);
+}
+
+.xv-deploy-prog--active {
+  border-color: var(--xv-accent-border);
+}
+
+.xv-deploy-prog--done {
+  border-color: var(--xv-success-border);
+}
+
+.xv-deploy-prog--done::before {
+  background: linear-gradient(90deg, #059669 0%, #10b981 55%, #34d399 100%);
+}
+
+.xv-deploy-prog--error {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.xv-deploy-prog--error::before {
+  background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
+}
+
+.xv-deploy-stage-title {
+  font-size: 0.92rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--xv-text-primary);
+}
+
+.xv-deploy-pct {
+  font-size: 1.38rem;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  background: linear-gradient(135deg, var(--xv-accent) 0%, var(--xv-cyan) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.xv-deploy-pct--done {
+  background: linear-gradient(135deg, #059669 0%, #10b981 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.xv-deploy-pct--error {
+  background: none;
+  color: #ef4444;
+}
+
+.xv-deploy-pct-sym {
+  font-size: 0.82rem;
+  font-weight: 700;
+  margin-left: 1px;
+  opacity: 0.82;
+}
+
+.xv-progress-track--elite {
+  height: 15px;
+  padding: 2px;
+  box-shadow: inset 0 1px 3px rgba(15, 23, 42, 0.22);
+  border-color: var(--xv-border-strong);
+}
+
+.xv-progress-fill--elite {
+  position: relative;
+  overflow: hidden;
+  transition: width 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.xv-progress-fill--running {
+  background: linear-gradient(90deg, #4f46e5 0%, var(--xv-accent) 52%, var(--xv-cyan) 100%);
+  box-shadow: 0 0 14px var(--xv-accent-glow);
+}
+
+.xv-progress-fill--running::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.42) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  animation: xv-progress-shimmer 1.85s ease-in-out infinite;
+}
+
+.xv-progress-tip {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.95);
+}
+
+.xv-stage-rail {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.xv-stage-node-wrap {
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
+  min-width: max-content;
+}
+
+.xv-stage-node-wrap:last-child {
+  flex: 0 0 auto;
+}
+
+.xv-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.2rem 0.56rem 0.2rem 0.22rem;
+  border-radius: var(--xv-radius-pill);
+  border: 1px solid var(--xv-border-subtle);
+  background: var(--xv-surface-subtle);
+  color: var(--xv-text-muted);
+  font-size: 0.69rem;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: all 0.2s ease;
+}
+
+.xv-stage-dot {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  font-size: 0.63rem;
+  font-weight: 700;
+  background: var(--xv-surface-elevated);
+  color: var(--xv-text-secondary);
+}
+
+.xv-stage-pill--active {
+  border-color: var(--xv-accent);
+  background: var(--xv-accent-soft);
+  color: var(--xv-accent-bright);
+  box-shadow: 0 0 0 2px var(--xv-accent-glow);
+}
+
+.xv-stage-pill--active .xv-stage-dot {
+  background: var(--xv-accent);
+  color: #ffffff;
+}
+
+.xv-stage-pill--done {
+  border-color: var(--xv-success-border);
+  background: rgba(16, 185, 129, 0.1);
+  color: var(--xv-success);
+}
+
+.xv-stage-pill--done .xv-stage-dot {
+  background: var(--xv-success);
+  color: #ffffff;
+}
+
+.xv-stage-pill--error {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: #ef4444;
+}
+
+.xv-stage-pill--error .xv-stage-dot {
   background: #ef4444;
+  color: #ffffff;
+}
+
+.xv-stage-line {
+  flex: 1 1 12px;
+  height: 2px;
+  min-width: 8px;
+  margin: 0 0.22rem;
+  border-radius: 99px;
+  background: var(--xv-border-subtle);
+  transition: background-color 0.25s ease;
+}
+
+.xv-stage-line--done {
+  background: var(--xv-success);
+}
+
+.xv-tele-kpi--elite {
+  border-radius: 12px;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.xv-tele-kpi--elite:hover {
+  border-color: var(--xv-accent-border);
+  transform: translateY(-1px);
+}
+
+.xv-tele-chart-box--elite {
+  border-radius: 12px;
+}
+
+.xv-deploy-log {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: 12px;
+  background: var(--xv-surface-subtle);
+  border: 1px solid var(--xv-border-subtle);
+  font-size: 0.77rem;
+  line-height: 1.4;
+}
+
+.xv-deploy-log--error {
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #dc2626;
+}
+
+.xv-deploy-log-prompt {
+  font-weight: 800;
+  color: var(--xv-accent);
+  flex-shrink: 0;
+}
+
+.xv-deploy-log--error .xv-deploy-log-prompt {
+  color: #ef4444;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xv-progress-fill--running::after,
+  .xv-status-dot--live {
+    animation: none;
+  }
 }
 
 /* ==================== Tables & Badges ==================== */
