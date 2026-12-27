@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use windows_engine::CloneMode;
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::PartitionAction;
+use windows_engine::WindowsOobeOptions;
 
 /// Strictly minimal, untrusted intent payloads accepted by `xivig-os-worker.exe`.
 ///
@@ -22,6 +23,8 @@ pub enum WorkerOperation {
         install_method: InstallMethod,
         compact_os: bool,
         scratch_dir: Option<String>,
+        #[serde(default)]
+        oobe_options: Option<WindowsOobeOptions>,
         typed_confirmation: String,
     },
     VentoyInstall {

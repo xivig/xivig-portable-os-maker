@@ -66,3 +66,22 @@
 | HW-3 | External USB HDD | _TBD_ | Capacity alignment, OS Migration, backup/restore | ☐ | ☐ Pending | — |
 | HW-4 | Internal SATA SSD | _TBD_ | Windows deploy, post-op verify, cold boot | ☐ | ☐ Pending | — |
 | HW-5 | Internal NVMe SSD | _TBD_ | Windows deploy, source disconnect fail-safe | ☐ | ☐ Pending | — |
+
+## 4. Raw Physical Disk Clone Validation Matrix (Gate 0.7 — 0 / 12 Verified)
+
+> Note: Existing GPT layout VHDX test (`7f44bd1`) does **not** verify raw sector-by-sector cloning. All 12 items below remain pending disposable VM/hardware testing.
+
+| Status | Case | Required Verification |
+|--------|------|-----------------------|
+| ☐ | Same-size GPT clone | Exact copy SHA-256 matches, `copy_verified=true`, `layout_verified=true`, cold boot succeeds |
+| ☐ | Larger-target GPT clone | Backup GPT relocated to target final LBA, primary/backup CRCs & `0xEE` MBR verified, body SHA-256 matches |
+| ☐ | MBR clone (same-size & larger) | Sector-by-sector copy verified, MBR table intact, unallocated tail preserved |
+| ☐ | 512-byte vs 4096-byte sector devices | Compatible sector geometry verified; mismatched devices rejected |
+| ☐ | Invalid GPT headers & CRCs | Strict GPT validator rejects bad CRC, bad LBA bounds, and missing `0xEE` MBR |
+| ☐ | Target disconnect during write | Fails safely with `RecoveryRequired` checkpoint; target flagged unusable |
+| ☐ | Source disconnect during read | Fails safely with `RecoveryRequired` checkpoint |
+| ☐ | Cancellation during copy & verify | Explicit `RecoveryRequired` state recorded; never reported as clean failure |
+| ☐ | Read-back SHA-256 mismatch | Fails closed with `RecoveryRequired`; target flagged corrupt |
+| ☐ | DiskPart `clean` failure | Aborts before opening raw target handle |
+| ☐ | Worker restart & recovery | Incomplete raw-clone checkpoint surfaced cleanly in Recovery UI |
+| ☐ | Real boot from cloned disk | Verified UEFI/BIOS cold boot on disposable VM/hardware |

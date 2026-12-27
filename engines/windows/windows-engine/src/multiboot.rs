@@ -1074,6 +1074,22 @@ pub fn add_multiboot_images_root<F>(
     root: &Path,
     requests: &[MultibootAddRequest],
     dry_run: bool,
+    on_progress: F,
+) -> Result<MultibootAddReport, PortableOsError>
+where
+    F: FnMut(MultibootProgress),
+{
+    add_multiboot_images_root_with_oobe(root, requests, dry_run, None, on_progress)
+}
+
+/// Variant of `add_multiboot_images_root` that also writes Rufus-style Windows 11 OOBE
+/// `unattend.xml` templates under `ventoy/unattend/` and merges `auto_install` entries into
+/// `ventoy/ventoy.json` for added `Windows-Installers` ISOs.
+pub fn add_multiboot_images_root_with_oobe<F>(
+    root: &Path,
+    requests: &[MultibootAddRequest],
+    dry_run: bool,
+    oobe_options: Option<&crate::oobe_unattend::WindowsOobeOptions>,
     mut on_progress: F,
 ) -> Result<MultibootAddReport, PortableOsError>
 where
@@ -1084,6 +1100,10 @@ where
             "Select at least one ISO/IMG/VHD(x) file to add.".to_string(),
         ));
     }
+    let active_oobe_xml = match oobe_options.filter(|o| o.is_active()) {
+        Some(opts) => crate::oobe_unattend::generate_oobe_unattend_xml(opts)?,
+        None => None,
+    };
     if !dry_run {
         let _ = init_multiboot_layout_root(root)?;
     }
@@ -1369,15 +1389,76 @@ where
         match verified_res {
             Ok(bytes_copied) => {
                 added_count += 1;
+                let mut outcome_msg =
+                    "Copied, SHA-256 verified against source, and registered in Installed.txt (boot compatibility not pre-tested)."
+                        .to_string();
+                if let Some(ref xml) = active_oobe_xml {
+                    if category.eq_ignore_ascii_case("Windows-Installers")
+                        && file_name.to_ascii_lowercase().ends_with(".iso")
+                    {
+                        let unattend_dir = root.join("ventoy").join("unattend");
+                        let tpl_name = crate::oobe_unattend::safe_unattend_filename(&file_name);
+                        let tpl_path = unattend_dir.join(&tpl_name);
+                        let vjson_path = root.join("ventoy").join("ventoy.json");
+                        let iso_rel = format!("/XIVIG/{category}/{file_name}");
+                        let tpl_rel = format!("/ventoy/unattend/{tpl_name}");
+                        let write_oobe = (|| -> Result<(), PortableOsError> {
+                            fs::create_dir_all(&unattend_dir).map_err(|e| {
+                                PortableOsError::StorageReadError(format!(
+                                    "Failed creating ventoy/unattend dir: {e}"
+                                ))
+                            })?;
+                            let stage_xml = unattend_dir.join(format!("{tpl_name}.xivig-tmp"));
+                            fs::write(&stage_xml, xml.as_bytes()).map_err(|e| {
+                                PortableOsError::StorageReadError(format!(
+                                    "Failed writing staged unattend XML: {e}"
+                                ))
+                            })?;
+                            fs::rename(&stage_xml, &tpl_path).map_err(|e| {
+                                let _ = fs::remove_file(&stage_xml);
+                                PortableOsError::StorageReadError(format!(
+                                    "Failed committing unattend XML: {e}"
+                                ))
+                            })?;
+                            let existing = fs::read_to_string(&vjson_path).unwrap_or_default();
+                            let merged = crate::oobe_unattend::merge_ventoy_auto_install_json(
+                                &existing, &iso_rel, &tpl_rel,
+                            )?;
+                            let stage_json = root.join("ventoy").join("ventoy.json.xivig-tmp");
+                            fs::write(&stage_json, merged.as_bytes()).map_err(|e| {
+                                PortableOsError::StorageReadError(format!(
+                                    "Failed writing staged ventoy.json: {e}"
+                                ))
+                            })?;
+                            fs::rename(&stage_json, &vjson_path).map_err(|e| {
+                                let _ = fs::remove_file(&stage_json);
+                                PortableOsError::StorageReadError(format!(
+                                    "Failed committing ventoy.json: {e}"
+                                ))
+                            })?;
+                            Ok(())
+                        })();
+                        match write_oobe {
+                            Ok(()) => {
+                                outcome_msg.push_str(&format!(
+                                    " Auto-install OOBE unattend registered ({tpl_rel})."
+                                ));
+                            }
+                            Err(e) => {
+                                outcome_msg.push_str(&format!(
+                                    " WARNING: ISO copied, but OOBE auto_install config failed: {e}"
+                                ));
+                            }
+                        }
+                    }
+                }
                 outcomes.push(MultibootCopyOutcome {
                     file_name,
                     category,
                     ok: true,
                     skipped: false,
                     bytes_copied,
-                    message:
-                        "Copied, SHA-256 verified against source, and registered in Installed.txt (boot compatibility not pre-tested)."
-                            .to_string(),
+                    message: outcome_msg,
                 });
             }
             Err(err) => {
@@ -1542,6 +1623,35 @@ mod tests {
         let after_rm =
             remove_multiboot_image_root(&root, "System-Tools", "gparted-live-1.6.iso").unwrap();
         assert_eq!(after_rm.installed_count, 0);
+
+        // Windows ISO with OOBE options writes ventoy/unattend/<stem>.xml and merges auto_install
+        let win_iso = src_dir.join("Win11_24H2_x64.iso");
+        fs::write(&win_iso, b"fake-win11-iso-content").unwrap();
+        let oobe = crate::oobe_unattend::WindowsOobeOptions {
+            bypass_online_account: true,
+            local_account_username: Some("XivigUser".to_string()),
+        };
+        let win_report = add_multiboot_images_root_with_oobe(
+            &root,
+            &[MultibootAddRequest {
+                source_path: win_iso.to_string_lossy().to_string(),
+                category: Some("Windows-Installers".to_string()),
+            }],
+            false,
+            Some(&oobe),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(win_report.added_count, 1);
+        let xml_path = root.join("ventoy/unattend/Win11_24H2_x64.xml");
+        assert!(xml_path.is_file());
+        let xml_text = fs::read_to_string(&xml_path).unwrap();
+        assert!(xml_text.contains("<Name>XivigUser</Name>"));
+        assert!(xml_text.contains("BypassNRO"));
+        let vjson_after = fs::read_to_string(root.join("ventoy/ventoy.json")).unwrap();
+        assert!(vjson_after.contains("/ventoy/theme/XIVIG/theme.txt"));
+        assert!(vjson_after.contains("\"/XIVIG/Windows-Installers/Win11_24H2_x64.iso\""));
+        assert!(vjson_after.contains("\"/ventoy/unattend/Win11_24H2_x64.xml\""));
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&src_dir);

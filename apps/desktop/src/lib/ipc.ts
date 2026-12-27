@@ -22,6 +22,7 @@ import type {
   RawDiskCloneReport,
   RestoreConflictReport,
   VentoyBootloaderStatus,
+  WindowsOobeOptions,
   CompatibilityCheck,
   DeploymentPlan,
   DiskInfo,
@@ -734,6 +735,7 @@ export async function runWindowsReal(params: {
   typedConfirmation: string;
   approvalId: string;
   compactOs?: boolean;
+  oobeOptions?: WindowsOobeOptions | null;
 }): Promise<DryRunExecutionReport> {
   return invoke<DryRunExecutionReport>("run_windows_real", {
     localImage: params.localImage,
@@ -746,6 +748,7 @@ export async function runWindowsReal(params: {
     typedConfirmation: params.typedConfirmation,
     approvalId: params.approvalId,
     compactOs: params.compactOs,
+    oobeOptions: params.oobeOptions ?? null,
   });
 }
 
@@ -1138,11 +1141,13 @@ export async function addMultibootImages(params: {
   driveRoot: string;
   requests: MultibootAddRequest[];
   dryRun: boolean;
+  oobeOptions?: WindowsOobeOptions | null;
 }): Promise<MultibootAddReport> {
   return invoke<MultibootAddReport>("add_multiboot_images", {
     driveRoot: params.driveRoot,
     requests: params.requests,
     dryRun: params.dryRun,
+    oobeOptions: params.oobeOptions ?? null,
   });
 }
 

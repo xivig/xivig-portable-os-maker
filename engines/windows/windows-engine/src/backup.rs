@@ -2038,10 +2038,39 @@ pub fn restore_drive_backup_root_with_binding<F>(
     verify: bool,
     dry_run: bool,
     tx_binding: Option<&RestoreTxMetadata>,
+    on_progress: F,
+) -> Result<BackupRestoreReport, PortableOsError>
+where
+    F: FnMut(BackupProgress),
+{
+    let mut noop_anchor = |_: &RestoreTxMetadata, _: &str, _: &str, _: &str, _: &str| Ok(());
+    restore_drive_backup_root_with_binding_and_anchor(
+        zip_path,
+        dst_root,
+        verify,
+        dry_run,
+        tx_binding,
+        &mut noop_anchor,
+        on_progress,
+    )
+}
+
+/// Callback-verified restore variant (P0-1 & P1-11): invokes `on_anchor` with
+/// `(meta, tx_dir_name, meta_sha256, journal_sha256, state)` BEFORE the first destructive file
+/// move (`state = "active"`), after each WAL transition, after `"tx-complete"`, and `"retired"`
+/// once `tx_dir` is cleanly removed. Returning `Err` blocks further destructive writes.
+pub fn restore_drive_backup_root_with_binding_and_anchor<F, A>(
+    zip_path: &Path,
+    dst_root: &Path,
+    verify: bool,
+    dry_run: bool,
+    tx_binding: Option<&RestoreTxMetadata>,
+    on_anchor: &mut A,
     mut on_progress: F,
 ) -> Result<BackupRestoreReport, PortableOsError>
 where
     F: FnMut(BackupProgress),
+    A: FnMut(&RestoreTxMetadata, &str, &str, &str, &str) -> Result<(), PortableOsError>,
 {
     on_progress(BackupProgress::basic(
         "inspect",
@@ -2268,6 +2297,34 @@ where
         meta.original_hashes = orig_hashes;
         meta.replacement_hashes = repl_hashes;
         write_restore_tx_metadata(&tx_dir, &meta)?;
+        let tx_dir_name = tx_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // Create and flush initial empty WAL file so pre-write anchor binds real file hashes!
+        {
+            let jf = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&journal_path)
+                .map_err(|e| {
+                    PortableOsError::StorageReadError(format!(
+                        "Failed initializing WAL journal `{}`: {e}",
+                        journal_path.display()
+                    ))
+                })?;
+            jf.sync_all().map_err(|e| {
+                PortableOsError::StorageReadError(format!(
+                    "Failed syncing initial WAL journal `{}`: {e}",
+                    journal_path.display()
+                ))
+            })?;
+        }
+        let meta_sha = portableos_core::sha256_file_hex(&tx_dir.join(RESTORE_TX_META_FILE))?;
+        let init_j_sha = portableos_core::sha256_file_hex(&journal_path)?;
+        // P0-1: Persist authenticated off-volume anchor BEFORE touching a single destination file!
+        on_anchor(&meta, &tx_dir_name, &meta_sha, &init_j_sha, "active")?;
 
         for (rel, _) in staged_files {
             let src = validate_contained_destination(&stage_dir, &rel)?;
@@ -2286,6 +2343,8 @@ where
                     detail: None,
                 },
             )?;
+            let j_sha = portableos_core::sha256_file_hex(&journal_path)?;
+            on_anchor(&meta, &tx_dir_name, &meta_sha, &j_sha, "active")?;
             tx_entries.push((rel.clone(), had_existing, false, false));
             let idx = tx_entries.len() - 1;
 
@@ -2318,6 +2377,8 @@ where
                         detail: None,
                     },
                 )?;
+                let j_sha = portableos_core::sha256_file_hex(&journal_path)?;
+                on_anchor(&meta, &tx_dir_name, &meta_sha, &j_sha, "active")?;
             }
 
             // 4. Flush replacement data, move into place, flush again, then WAL commit!
@@ -2351,6 +2412,8 @@ where
                     detail: None,
                 },
             )?;
+            let j_sha = portableos_core::sha256_file_hex(&journal_path)?;
+            on_anchor(&meta, &tx_dir_name, &meta_sha, &j_sha, "active")?;
         }
         // Final durable tx-complete record BEFORE deleting tx_dir!
         journal_seq += 1;
@@ -2364,6 +2427,8 @@ where
                 detail: Some(format!("{} file(s) committed", tx_entries.len())),
             },
         )?;
+        let final_j_sha = portableos_core::sha256_file_hex(&journal_path)?;
+        on_anchor(&meta, &tx_dir_name, &meta_sha, &final_j_sha, "completed")?;
         Ok(())
     })();
     if let Err(commit_err) = commit_res {

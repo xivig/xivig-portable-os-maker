@@ -340,6 +340,8 @@ export interface RawDiskCloneReport {
   bytesVerified: number;
   sourceSha256: string;
   targetSha256: string | null;
+  copyVerified: boolean;
+  layoutVerified: boolean;
   verificationPassed: boolean;
   gptRelocation: GptRelocationSummary | null;
   postClonePartitionCount: number | null;
@@ -543,6 +545,11 @@ export interface PrepareMultibootReport {
   vtoyEfiVerified: boolean;
   driveStatus: MultibootDriveStatus;
   summary: string;
+}
+
+export interface WindowsOobeOptions {
+  bypassOnlineAccount: boolean;
+  localAccountUsername: string | null;
 }
 
 export interface MultibootAddRequest {

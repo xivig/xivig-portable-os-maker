@@ -1,6 +1,12 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useState } from "react";
 import { DeploymentProgressCard } from "../../components/DeploymentProgressCard";
+import {
+  DEFAULT_WINDOWS_OOBE_STATE,
+  toWindowsOobePayload,
+  WindowsOobeOptionsCard,
+  type WindowsOobeFormState,
+} from "../../components/WindowsOobeOptionsCard";
 import { formatExecutionNote } from "../../lib/noteFormatter";
 import {
   confirmRealDeployAlert,
@@ -113,6 +119,9 @@ export function DeployView() {
 
   const [dryRunMode, setDryRunMode] = useState(true);
   const [compactOs, setCompactOs] = useState(false);
+  const [oobeState, setOobeState] = useState<WindowsOobeFormState>(
+    DEFAULT_WINDOWS_OOBE_STATE
+  );
   const [expectedSha256, setExpectedSha256] = useState("");
   const [typedConfirm, setTypedConfirm] = useState("");
   const [externalAck, setExternalAck] = useState(false);
@@ -367,6 +376,7 @@ export function DeployView() {
           typedConfirmation: typedConfirm,
           approvalId: issued.approvalId,
           compactOs,
+          oobeOptions: toWindowsOobePayload(oobeState),
         });
         setDryRunReport(report);
         void refreshAuditData();
@@ -986,6 +996,15 @@ export function DeployView() {
                       </span>
                     </label>
                   </div>
+                  {selectedImage.osFamily === "windows" && (
+                    <WindowsOobeOptionsCard
+                      idPrefix="deploy"
+                      value={oobeState}
+                      onChange={setOobeState}
+                      disabled={execBusy}
+                      mode="deploy"
+                    />
+                  )}
                   {selectedDisk.isRemovable && (
                     <div
                       className="small p-2 rounded-2"

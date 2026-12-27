@@ -342,6 +342,7 @@ fn run_request(
             install_method,
             compact_os,
             scratch_dir,
+            oobe_options,
             typed_confirmation,
         } => {
             if image_metadata.id.starts_with("img-")
@@ -550,6 +551,7 @@ fn run_request(
                 &source_image_path,
                 compact_os,
                 scratch_dir.as_deref(),
+                oobe_options.as_ref(),
                 Some(cancel),
                 &mut runner,
                 |u| send_signed_progress(pipe, key, request_id, plan_digest, &u),
@@ -1185,18 +1187,21 @@ fn run_request(
                     );
                 },
             )
-            .inspect_err(|err| {
+            .map_err(|err| {
+                let mut msg = err.to_string();
                 if let Err(cp_err) = worker_persist_checkpoint(
                     request_id,
                     "raw-disk-clone",
                     Some(&source.fingerprint),
                     &target.fingerprint,
                     OperationCheckpointKind::OperationFailed,
-                    "Target may be partially overwritten; re-clone or wipe target before reuse.",
-                    Some(err.to_string()),
+                    "RecoveryRequired: target may be partially overwritten; re-clone or wipe target before reuse.",
+                    Some(msg.clone()),
                 ) {
                     eprintln!("worker-checkpoint-failure [raw-disk-clone/{request_id}]: {cp_err}");
+                    msg.push_str(&format!(" | checkpoint-persist-failed: {cp_err}"));
                 }
+                PortableOsError::SafetyViolation(msg)
             })?;
             worker_persist_checkpoint(
                 request_id,

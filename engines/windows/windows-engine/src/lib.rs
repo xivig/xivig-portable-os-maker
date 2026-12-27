@@ -9,6 +9,7 @@ pub mod diskpart;
 pub mod drivers;
 pub mod migration_clone;
 pub mod multiboot;
+pub mod oobe_unattend;
 pub mod partition_ops;
 pub mod raw_clone;
 pub mod real_runner;
@@ -18,12 +19,12 @@ pub use backup::{
     clone_drive_files_root, collect_backup_tree, create_drive_backup_root,
     inspect_restore_transaction, inspect_zip_backup, preview_restore_conflicts,
     read_restore_tx_metadata, recover_restore_transaction, restore_drive_backup_root,
-    restore_drive_backup_root_with_binding, scan_incomplete_restore_transactions,
-    verify_restore_tx_disk_binding, BackupArchiveSummary, BackupCreateReport, BackupFileEntry,
-    BackupManifest, BackupProgress, BackupRestoreReport, BackupVerification, FastCloneReport,
-    RestoreConflictReport, RestoreJournalRecord, RestoreTxMetadata, RestoreTxSummary,
-    RestoreVerificationStatus, BACKUP_FORMAT_V1, BACKUP_MANIFEST_NAME, MAX_REPORTED_MISMATCHES,
-    RESTORE_TX_META_FILE,
+    restore_drive_backup_root_with_binding, restore_drive_backup_root_with_binding_and_anchor,
+    scan_incomplete_restore_transactions, verify_restore_tx_disk_binding, BackupArchiveSummary,
+    BackupCreateReport, BackupFileEntry, BackupManifest, BackupProgress, BackupRestoreReport,
+    BackupVerification, FastCloneReport, RestoreConflictReport, RestoreJournalRecord,
+    RestoreTxMetadata, RestoreTxSummary, RestoreVerificationStatus, BACKUP_FORMAT_V1,
+    BACKUP_MANIFEST_NAME, MAX_REPORTED_MISMATCHES, RESTORE_TX_META_FILE,
 };
 use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
 pub use clone::{
@@ -48,15 +49,20 @@ pub use migration_clone::{
     DiskClonePlan, DiskCloneScope, OsMigrationPlan, WinPeEnvironmentStatus,
 };
 pub use multiboot::{
-    add_multiboot_images_root, build_ventoy_cli_args, detect_ventoy_exe_in, has_vtoy_efi_partition,
-    init_multiboot_layout_root, match_distro_category, merge_xivig_ventoy_json,
-    multiboot_categories, remove_multiboot_image_root, safe_rel_path, scan_multiboot_root,
-    validate_category, validate_non_system_drive_root,
-    validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
-    verify_ventoy_exe_pin, verify_ventoy_package_manifest, MultibootAddReport, MultibootAddRequest,
-    MultibootCategoryInfo, MultibootCopyOutcome, MultibootDriveStatus, MultibootInstalledItem,
-    MultibootProgress, PrepareMultibootReport, VentoyBootloaderStatus, VentoyInstallRequest,
-    MULTIBOOT_EXTENSIONS, PINNED_VENTOY_1_1_19_MANIFEST, PINNED_VENTOY_EXE_SHA256,
+    add_multiboot_images_root, add_multiboot_images_root_with_oobe, build_ventoy_cli_args,
+    detect_ventoy_exe_in, has_vtoy_efi_partition, init_multiboot_layout_root,
+    match_distro_category, merge_xivig_ventoy_json, multiboot_categories,
+    remove_multiboot_image_root, safe_rel_path, scan_multiboot_root, validate_category,
+    validate_non_system_drive_root, validate_non_system_drive_root_against_disks,
+    verify_drive_root_belongs_to_disk, verify_ventoy_exe_pin, verify_ventoy_package_manifest,
+    MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo, MultibootCopyOutcome,
+    MultibootDriveStatus, MultibootInstalledItem, MultibootProgress, PrepareMultibootReport,
+    VentoyBootloaderStatus, VentoyInstallRequest, MULTIBOOT_EXTENSIONS,
+    PINNED_VENTOY_1_1_19_MANIFEST, PINNED_VENTOY_EXE_SHA256,
+};
+pub use oobe_unattend::{
+    generate_oobe_unattend_xml, merge_ventoy_auto_install_json, safe_unattend_filename,
+    validate_local_account_username, write_panther_unattend, xml_escape, WindowsOobeOptions,
 };
 pub use partition_ops::{
     build_partition_operation_plan, execute_partition_operation_streaming,
@@ -75,8 +81,9 @@ use portableos_verification::{verify_windows_uefi_deployment, DeploymentArtifact
 pub use raw_clone::{
     build_raw_disk_clone_plan, build_target_clean_diskpart_script, execute_raw_disk_clone_real,
     execute_raw_disk_clone_streams, ieee_crc32, inspect_and_relocate_gpt_backup,
-    run_raw_disk_clone_dry_run, verify_gpt_header_crc, GptRelocationSummary, RawCloneProgress,
-    RawCloneStreamOutcome, RawDiskClonePlan, RawDiskCloneReport, RAW_CLONE_CHUNK_BYTES,
+    inspect_and_relocate_gpt_backup_strict, run_raw_disk_clone_dry_run, verify_gpt_header_crc,
+    verify_relocated_gpt_layout, GptRelocationSummary, RawCloneProgress, RawCloneStreamOutcome,
+    RawDiskClonePlan, RawDiskCloneReport, RAW_CLONE_CHUNK_BYTES,
 };
 pub use real_runner::{
     parse_diskpart_operations, validate_diskpart_script, validate_windows_deploy_diskpart_script,
@@ -226,6 +233,7 @@ pub fn execute_windows_deployment_real_streaming<S, F>(
     source_image_path: &str,
     compact_os: bool,
     scratch_dir: Option<&str>,
+    oobe_options: Option<&WindowsOobeOptions>,
     cancel: Option<&ActiveJobCancel>,
     runner: &mut RealWindowsCommandRunner,
     mut on_progress: F,
@@ -239,6 +247,10 @@ where
         return Err(PortableOsError::SafetyViolation(format!(
             "Confirmation phrase mismatch (expected `{expected_phrase}`)"
         )));
+    }
+    // Validate OOBE options BEFORE touching any disk!
+    if let Some(opts) = oobe_options {
+        let _ = opts.validated_username()?;
     }
 
     on_progress(ProgressUpdate {
@@ -357,7 +369,19 @@ where
             }
         }
         match runner.execute_streaming_cancellable(cmd, cancel, &mut on_progress) {
-            Ok(out) => notes.push(format!("{}: {}", cmd.stage, out)),
+            Ok(out) => {
+                notes.push(format!("{}: {}", cmd.stage, out));
+                if cmd.stage == "apply-image" {
+                    if let Some(opts) = oobe_options.filter(|o| o.is_active()) {
+                        let os_root = std::path::PathBuf::from(format!(r"{os_letter}:\"));
+                        if let Some(path) = write_panther_unattend(&os_root, opts)? {
+                            notes.push(format!(
+                                "oobe-unattend: wrote Windows User Experience answer file to {path}"
+                            ));
+                        }
+                    }
+                }
+            }
             Err(err) if cmd.stage == "configure-recovery" => {
                 notes.push(format!(
                     "configure-recovery (skipped/warning — WinRE remains inside {os_letter}:\\Windows\\System32\\Recovery): {err}"

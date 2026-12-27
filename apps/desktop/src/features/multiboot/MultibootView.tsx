@@ -5,6 +5,12 @@ import {
   ActivityProgressBar,
   type ActivityBarState,
 } from "../../components/ActivityProgressBar";
+import {
+  DEFAULT_WINDOWS_OOBE_STATE,
+  toWindowsOobePayload,
+  WindowsOobeOptionsCard,
+  type WindowsOobeFormState,
+} from "../../components/WindowsOobeOptionsCard";
 import distroCatalogJson from "../../data/distros.json";
 import {
   showDeploySuccessAlert,
@@ -167,6 +173,9 @@ export function MultibootView() {
   // Queue & operation state
   const [queue, setQueue] = useState<QueuedImage[]>([]);
   const [dryRun, setDryRun] = useState(false);
+  const [oobeState, setOobeState] = useState<WindowsOobeFormState>(
+    DEFAULT_WINDOWS_OOBE_STATE
+  );
   const [busy, setBusy] = useState(false);
   const setIsDeploying = useAppStore((s) => s.setIsDeploying);
 
@@ -369,6 +378,7 @@ export function MultibootView() {
           category: q.category || null,
         })),
         dryRun,
+        oobeOptions: toWindowsOobePayload(oobeState),
       });
       setLastReport(report);
       setStatus(report.driveStatus);
@@ -1392,6 +1402,15 @@ export function MultibootView() {
         {/* Queued Images */}
         {queue.length > 0 && (
           <div className="mt-3 pt-3 border-top">
+            <div className="mb-2">
+              <WindowsOobeOptionsCard
+                idPrefix="mb"
+                value={oobeState}
+                onChange={setOobeState}
+                disabled={busy}
+                mode="multiboot"
+              />
+            </div>
             <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
               <span className="small fw-bold xv-text-primary">
                 Queued Images ({queue.length})

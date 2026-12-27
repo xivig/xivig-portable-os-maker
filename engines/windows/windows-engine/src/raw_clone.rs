@@ -100,6 +100,8 @@ pub struct RawDiskCloneReport {
     pub bytes_verified: u64,
     pub source_sha256: String,
     pub target_sha256: Option<String>,
+    pub copy_verified: bool,
+    pub layout_verified: bool,
     pub verification_passed: bool,
     pub gpt_relocation: Option<GptRelocationSummary>,
     pub post_clone_partition_count: Option<usize>,
@@ -185,6 +187,13 @@ pub fn build_raw_disk_clone_plan(
             "Destination capacity ({} bytes) is smaller than source capacity ({} bytes). True physical disk cloning requires destination >= source; use OS Migration for smaller targets.",
             target.fingerprint.capacity_bytes, source.fingerprint.capacity_bytes
         ));
+    }
+
+    if !verify_readback {
+        errors.push(
+            "Full post-clone read-back SHA-256 verification is mandatory for destructive physical disk clones."
+                .to_string(),
+        );
     }
 
     let source_is_live_os = source.is_system_disk || source.is_boot_disk;
@@ -362,36 +371,105 @@ fn find_primary_gpt_sector_size<R: Read + Seek>(
     Ok(None)
 }
 
-/// Relocates the Backup GPT header and Partition Entry Array to the end of a larger target disk,
-/// recomputes both header CRC-32 checksums, and updates the protective MBR `0xEE` LBA count.
-///
-/// Returns `Ok(None)` if the disk does not contain a valid Primary GPT header (e.g. MBR disk).
+/// Verifies protective MBR `0xEE` entry, checked Primary GPT LBA geometry, and CRCs,
+/// then relocates Backup GPT to `target_capacity_bytes` final LBA and independently re-verifies
+/// both headers, both entry arrays, and the protective MBR on the target stream.
 pub fn inspect_and_relocate_gpt_backup<RW: Read + Write + Seek>(
     target: &mut RW,
     source_capacity_bytes: u64,
     target_capacity_bytes: u64,
 ) -> Result<Option<GptRelocationSummary>, PortableOsError> {
+    inspect_and_relocate_gpt_backup_strict(
+        target,
+        source_capacity_bytes,
+        target_capacity_bytes,
+        false,
+    )
+}
+
+/// Strict variant that fails closed if `require_gpt == true` and valid GPT metadata is absent.
+pub fn inspect_and_relocate_gpt_backup_strict<RW: Read + Write + Seek>(
+    target: &mut RW,
+    source_capacity_bytes: u64,
+    target_capacity_bytes: u64,
+    require_gpt: bool,
+) -> Result<Option<GptRelocationSummary>, PortableOsError> {
     if target_capacity_bytes <= source_capacity_bytes {
+        if require_gpt {
+            return Err(PortableOsError::SafetyViolation(
+                "GPT relocation was required by plan, but target capacity is not greater than source capacity."
+                    .to_string(),
+            ));
+        }
         return Ok(None);
     }
     let Some((sector_size, mut primary_hdr)) =
         find_primary_gpt_sector_size(target, source_capacity_bytes)?
     else {
+        if require_gpt {
+            return Err(PortableOsError::SafetyViolation(
+                "GPT relocation was required by plan, but no valid Primary GPT header (`EFI PART` with valid CRC-32) was found on the cloned disk."
+                    .to_string(),
+            ));
+        }
         return Ok(None);
     };
-    if !target_capacity_bytes.is_multiple_of(sector_size) {
+    if !source_capacity_bytes.is_multiple_of(sector_size)
+        || !target_capacity_bytes.is_multiple_of(sector_size)
+    {
         return Err(PortableOsError::SafetyViolation(format!(
-            "Target capacity ({target_capacity_bytes}) is not aligned to GPT sector size ({sector_size})."
+            "Source ({source_capacity_bytes}) or target ({target_capacity_bytes}) capacity is not aligned to GPT sector size ({sector_size})."
         )));
     }
 
+    // Validate protective MBR signature & 0xEE entry before modifying anything.
+    let mut mbr = vec![0u8; sector_size as usize];
+    read_exact_at(target, 0, &mut mbr)?;
+    if mbr[510] != 0x55 || mbr[511] != 0xAA {
+        return Err(PortableOsError::SafetyViolation(
+            "Invalid Protective MBR signature (expected 0x55AA). Aborting GPT relocation."
+                .to_string(),
+        ));
+    }
+    let mbr_ee_slot = (0..4).find(|i| mbr[446 + i * 16 + 4] == 0xEE);
+    if mbr_ee_slot.is_none() {
+        return Err(PortableOsError::SafetyViolation(
+            "Missing Protective MBR partition entry (type 0xEE). Aborting GPT relocation."
+                .to_string(),
+        ));
+    }
+
+    let revision = read_u32_le(&primary_hdr, 8);
     let header_size = read_u32_le(&primary_hdr, 12) as usize;
+    let my_lba = read_u64_le(&primary_hdr, 24);
+    let alternate_lba = read_u64_le(&primary_hdr, 32);
     let first_usable_lba = read_u64_le(&primary_hdr, 40);
+    let last_usable_lba = read_u64_le(&primary_hdr, 48);
     let primary_entry_lba = read_u64_le(&primary_hdr, 72);
     let num_entries = read_u32_le(&primary_hdr, 80);
     let entry_size = read_u32_le(&primary_hdr, 84);
     let expected_entry_crc = read_u32_le(&primary_hdr, 88);
 
+    let source_last_lba = (source_capacity_bytes / sector_size)
+        .checked_sub(1)
+        .ok_or_else(|| {
+            PortableOsError::ParseError("Source capacity too small for GPT".to_string())
+        })?;
+    if revision < 0x0001_0000 {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Unsupported GPT header revision 0x{revision:08x}"
+        )));
+    }
+    if my_lba != 1 {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Primary GPT CurrentLBA must be 1 (got {my_lba})."
+        )));
+    }
+    if alternate_lba <= first_usable_lba || alternate_lba > source_last_lba {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Primary GPT AlternateLBA ({alternate_lba}) is out of valid source bounds ({first_usable_lba}..={source_last_lba})."
+        )));
+    }
     if num_entries == 0 || entry_size < 128 || !entry_size.is_multiple_of(8) {
         return Err(PortableOsError::ParseError(format!(
             "Invalid GPT partition table geometry: count={num_entries}, entry_size={entry_size}"
@@ -405,9 +483,25 @@ pub fn inspect_and_relocate_gpt_backup<RW: Read + Write + Seek>(
             "Refusing abnormal GPT entry array size ({entry_array_bytes} bytes)"
         )));
     }
+    let entry_array_sectors = entry_array_bytes.div_ceil(sector_size);
+    let primary_entry_end_lba = primary_entry_lba
+        .checked_add(entry_array_sectors)
+        .ok_or_else(|| PortableOsError::ParseError("GPT entry end LBA overflow".to_string()))?;
+    if primary_entry_lba < 2
+        || primary_entry_end_lba > first_usable_lba
+        || last_usable_lba < first_usable_lba
+        || last_usable_lba >= alternate_lba
+    {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Inconsistent GPT LBA bounds: entries={primary_entry_lba}..{primary_entry_end_lba}, usable={first_usable_lba}..={last_usable_lba}, alt={alternate_lba}."
+        )));
+    }
 
+    let primary_entry_offset = primary_entry_lba
+        .checked_mul(sector_size)
+        .ok_or_else(|| PortableOsError::ParseError("GPT entry byte offset overflow".to_string()))?;
     let mut entries = vec![0u8; entry_array_bytes as usize];
-    read_exact_at(target, primary_entry_lba * sector_size, &mut entries)?;
+    read_exact_at(target, primary_entry_offset, &mut entries)?;
     let actual_entry_crc = ieee_crc32(&entries);
     if actual_entry_crc != expected_entry_crc {
         return Err(PortableOsError::SafetyViolation(format!(
@@ -415,8 +509,11 @@ pub fn inspect_and_relocate_gpt_backup<RW: Read + Write + Seek>(
         )));
     }
 
-    let entry_array_sectors = entry_array_bytes.div_ceil(sector_size);
-    let target_last_lba = (target_capacity_bytes / sector_size) - 1;
+    let target_last_lba = (target_capacity_bytes / sector_size)
+        .checked_sub(1)
+        .ok_or_else(|| {
+            PortableOsError::ParseError("Target too small for backup GPT".to_string())
+        })?;
     let backup_entry_lba = target_last_lba
         .checked_sub(entry_array_sectors)
         .ok_or_else(|| {
@@ -430,6 +527,13 @@ pub fn inspect_and_relocate_gpt_backup<RW: Read + Write + Seek>(
             "Computed GPT LastUsableLBA is smaller than FirstUsableLBA.".to_string(),
         ));
     }
+
+    let backup_entry_offset = backup_entry_lba
+        .checked_mul(sector_size)
+        .ok_or_else(|| PortableOsError::ParseError("Backup entry offset overflow".to_string()))?;
+    let backup_hdr_offset = target_last_lba
+        .checked_mul(sector_size)
+        .ok_or_else(|| PortableOsError::ParseError("Backup header offset overflow".to_string()))?;
 
     // Update Primary GPT header (LBA 1).
     write_u64_le(&mut primary_hdr, 24, 1);
@@ -449,36 +553,31 @@ pub fn inspect_and_relocate_gpt_backup<RW: Read + Write + Seek>(
     let backup_crc = ieee_crc32(&backup_hdr[..header_size]);
     write_u32_le(&mut backup_hdr, 16, backup_crc);
 
-    // Write padded entry array + backup header + updated primary header (backup first for safety).
-    let padded_entry_len = (entry_array_sectors * sector_size) as usize;
+    // Write backup entry array + backup header + updated primary header + protective MBR.
+    let padded_entry_len = entry_array_sectors
+        .checked_mul(sector_size)
+        .ok_or_else(|| PortableOsError::ParseError("Padded entry length overflow".to_string()))?
+        as usize;
     let mut padded_entries = entries;
     padded_entries.resize(padded_entry_len, 0);
-    write_all_at(target, backup_entry_lba * sector_size, &padded_entries)?;
-    write_all_at(target, target_last_lba * sector_size, &backup_hdr)?;
+    write_all_at(target, backup_entry_offset, &padded_entries)?;
+    write_all_at(target, backup_hdr_offset, &backup_hdr)?;
     write_all_at(target, sector_size, &primary_hdr)?;
 
-    // Update Protective MBR entry #1 (type 0xEE) size_in_lba if present in sector 0.
-    let mut mbr = vec![0u8; sector_size as usize];
-    read_exact_at(target, 0, &mut mbr)?;
     let mut protective_mbr_updated = false;
-    if mbr[510] == 0x55 && mbr[511] == 0xAA {
-        for i in 0..4 {
-            let off = 446 + i * 16;
-            if mbr[off + 4] == 0xEE {
-                let capped = target_last_lba.min(u32::MAX as u64) as u32;
-                write_u32_le(&mut mbr, off + 12, capped);
-                write_all_at(target, 0, &mbr)?;
-                protective_mbr_updated = true;
-                break;
-            }
-        }
+    if let Some(slot) = mbr_ee_slot {
+        let off = 446 + slot * 16;
+        let capped = target_last_lba.min(u32::MAX as u64) as u32;
+        write_u32_le(&mut mbr, off + 12, capped);
+        write_all_at(target, 0, &mbr)?;
+        protective_mbr_updated = true;
     }
 
     target.flush().map_err(|e| {
         PortableOsError::StorageReadError(format!("Failed flushing relocated GPT headers: {e}"))
     })?;
 
-    Ok(Some(GptRelocationSummary {
+    let summary = GptRelocationSummary {
         sector_size,
         primary_header_lba: 1,
         new_backup_header_lba: target_last_lba,
@@ -490,7 +589,78 @@ pub fn inspect_and_relocate_gpt_backup<RW: Read + Write + Seek>(
         primary_header_crc32_hex: format!("{primary_crc:08x}"),
         backup_header_crc32_hex: format!("{backup_crc:08x}"),
         protective_mbr_updated,
-    }))
+    };
+
+    // Independently re-read and verify final GPT headers, entry arrays, and protective MBR!
+    verify_relocated_gpt_layout(target, target_capacity_bytes, &summary)?;
+    Ok(Some(summary))
+}
+
+/// Independently verifies final relocated Primary GPT, Backup GPT, both Partition Entry Arrays,
+/// cross-header LBA invariants, and Protective MBR `0xEE` entry on `target`.
+pub fn verify_relocated_gpt_layout<R: Read + Seek>(
+    target: &mut R,
+    target_capacity_bytes: u64,
+    expected: &GptRelocationSummary,
+) -> Result<(), PortableOsError> {
+    let ss = expected.sector_size;
+    let target_last_lba = (target_capacity_bytes / ss)
+        .checked_sub(1)
+        .ok_or_else(|| PortableOsError::SafetyViolation("Target too small for GPT".to_string()))?;
+    if expected.new_backup_header_lba != target_last_lba {
+        return Err(PortableOsError::SafetyViolation(
+            "Relocated backup GPT LBA does not match final target LBA.".to_string(),
+        ));
+    }
+    let (p_my, p_alt, p_last, p_crc) = verify_gpt_header_crc(target, ss, 1)?;
+    let (b_my, b_alt, b_last, b_crc) = verify_gpt_header_crc(target, ss, target_last_lba)?;
+    if p_my != 1
+        || p_alt != target_last_lba
+        || b_my != target_last_lba
+        || b_alt != 1
+        || p_last != expected.new_last_usable_lba
+        || b_last != expected.new_last_usable_lba
+        || format!("{p_crc:08x}") != expected.primary_header_crc32_hex
+        || format!("{b_crc:08x}") != expected.backup_header_crc32_hex
+    {
+        return Err(PortableOsError::SafetyViolation(
+            "Post-relocation GPT header verification failed: primary and backup header fields disagree."
+                .to_string(),
+        ));
+    }
+    let entry_bytes = (expected.partition_entry_count as u64)
+        .checked_mul(expected.partition_entry_size as u64)
+        .ok_or_else(|| PortableOsError::ParseError("GPT entry size overflow".to_string()))?
+        as usize;
+    let mut p_entries = vec![0u8; entry_bytes];
+    let mut b_entries = vec![0u8; entry_bytes];
+    read_exact_at(target, 2 * ss, &mut p_entries)?;
+    let b_off = expected
+        .new_backup_entry_lba
+        .checked_mul(ss)
+        .ok_or_else(|| PortableOsError::ParseError("Backup entry offset overflow".to_string()))?;
+    read_exact_at(target, b_off, &mut b_entries)?;
+    let p_ecrc = format!("{:08x}", ieee_crc32(&p_entries));
+    let b_ecrc = format!("{:08x}", ieee_crc32(&b_entries));
+    if p_ecrc != expected.entry_array_crc32_hex
+        || b_ecrc != expected.entry_array_crc32_hex
+        || p_entries != b_entries
+    {
+        return Err(PortableOsError::SafetyViolation(
+            "Post-relocation GPT partition entry array verification failed (CRC or mirror mismatch)."
+                .to_string(),
+        ));
+    }
+    let mut mbr = vec![0u8; ss as usize];
+    read_exact_at(target, 0, &mut mbr)?;
+    let has_ee =
+        mbr[510] == 0x55 && mbr[511] == 0xAA && (0..4).any(|i| mbr[446 + i * 16 + 4] == 0xEE);
+    if !has_ee {
+        return Err(PortableOsError::SafetyViolation(
+            "Post-relocation Protective MBR verification failed: missing 0xEE entry.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Outcome produced by `execute_raw_disk_clone_streams`.
@@ -500,6 +670,8 @@ pub struct RawCloneStreamOutcome {
     pub bytes_verified: u64,
     pub source_sha256: String,
     pub target_sha256: Option<String>,
+    pub copy_verified: bool,
+    pub layout_verified: bool,
     pub gpt_relocation: Option<GptRelocationSummary>,
 }
 
@@ -596,21 +768,79 @@ where
 
     let source_sha256 = hex_digest(&src_hasher.finalize());
 
-    let (bytes_verified, target_sha256) = if verify_readback {
-        target.seek(SeekFrom::Start(0)).map_err(|e| {
+    // P0-3 & P0-4: Relocate Backup GPT BEFORE final read-back verification so the FINAL
+    // disk state is what gets verified (never verify before mutating headers!).
+    let (gpt_relocation, layout_verified) = if target_capacity_bytes > source_capacity_bytes {
+        on_progress(RawCloneProgress {
+            plan_id: plan_id.to_string(),
+            stage: "gpt-relocate".to_string(),
+            program: "gpt-fixup".to_string(),
+            bytes_processed: copied,
+            total_bytes: source_capacity_bytes,
+            stage_percent: 50.0,
+            speed_bytes_per_sec: 0,
+            message: "Relocating Backup GPT header & verifying CRC-32 checksums…".to_string(),
+        });
+        let reloc = inspect_and_relocate_gpt_backup_strict(
+            target,
+            source_capacity_bytes,
+            target_capacity_bytes,
+            false,
+        )?;
+        (reloc, true)
+    } else {
+        (None, true)
+    };
+
+    // Hash the post-relocation final target range: if GPT relocated LBA 0/1, compare all
+    // unchanged body sectors `(verify_start..source_capacity_bytes)` against a freshly computed
+    // source digest from the exact same range (guaranteeing zero silent corruption anywhere!).
+    let verify_start: u64 = if let Some(ref g) = gpt_relocation {
+        g.sector_size.saturating_mul(2)
+    } else {
+        0
+    };
+    let (bytes_verified, target_sha256, copy_verified, final_src_sha) = if verify_readback {
+        let expected_sha = if verify_start == 0 {
+            source_sha256.clone()
+        } else {
+            source.seek(SeekFrom::Start(verify_start)).map_err(|e| {
+                PortableOsError::StorageReadError(format!(
+                    "Failed seeking source to offset {verify_start} for post-GPT verification: {e}"
+                ))
+            })?;
+            let mut src_post_hasher = Sha256::new();
+            let mut pos = verify_start;
+            while pos < source_capacity_bytes {
+                let rem = source_capacity_bytes - pos;
+                let to_read = rem.min(RAW_CLONE_CHUNK_BYTES as u64) as usize;
+                let slice = &mut buf[..to_read];
+                source.read_exact(slice).map_err(|e| {
+                    PortableOsError::StorageReadError(format!(
+                        "Source read failed at offset {pos} during post-GPT verification: {e}"
+                    ))
+                })?;
+                src_post_hasher.update(slice);
+                pos += to_read as u64;
+            }
+            hex_digest(&src_post_hasher.finalize())
+        };
+
+        target.seek(SeekFrom::Start(verify_start)).map_err(|e| {
             PortableOsError::StorageReadError(format!(
-                "Failed seeking target to byte 0 for read-back verification: {e}"
+                "Failed seeking target to offset {verify_start} for read-back verification: {e}"
             ))
         })?;
         let mut dst_hasher = Sha256::new();
-        let mut verified: u64 = 0;
+        let mut verified: u64 = verify_start;
         let verify_started = Instant::now();
         last_emit = Instant::now() - Duration::from_secs(1);
 
         while verified < source_capacity_bytes {
             if cancel.is_some_and(ActiveJobCancel::is_cancelled) {
                 return Err(PortableOsError::SafetyViolation(
-                    "Raw disk clone verification cancelled before completion.".to_string(),
+                    "RecoveryRequired: Raw disk clone verification cancelled before completion. Target disk is partially verified — do not treat as complete."
+                        .to_string(),
                 ));
             }
             let rem = source_capacity_bytes - verified;
@@ -628,7 +858,7 @@ where
                 || last_emit.elapsed() >= Duration::from_millis(200)
             {
                 let elapsed = verify_started.elapsed().as_secs_f64().max(0.001);
-                let speed = (verified as f64 / elapsed) as u64;
+                let speed = ((verified - verify_start) as f64 / elapsed) as u64;
                 let pct = (verified as f64 / source_capacity_bytes as f64 * 100.0) as f32;
                 on_progress(RawCloneProgress {
                     plan_id: plan_id.to_string(),
@@ -639,7 +869,7 @@ where
                     stage_percent: pct.min(100.0),
                     speed_bytes_per_sec: speed,
                     message: format!(
-                        "Verifying target SHA-256: {:.2} / {:.2} GiB ({:.1} MiB/s)",
+                        "Verifying final target SHA-256: {:.2} / {:.2} GiB ({:.1} MiB/s)",
                         verified as f64 / (1024.0 * 1024.0 * 1024.0),
                         source_capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                         speed as f64 / (1024.0 * 1024.0)
@@ -649,38 +879,23 @@ where
             }
         }
         let dst_hex = hex_digest(&dst_hasher.finalize());
-        if !constant_time_eq(&source_sha256, &dst_hex) {
+        if !constant_time_eq(&expected_sha, &dst_hex) {
             return Err(PortableOsError::SafetyViolation(format!(
-                "Raw clone read-back SHA-256 mismatch! expected={source_sha256}, actual={dst_hex}. Target data is corrupt or unstable."
+                "RecoveryRequired: Raw clone final read-back SHA-256 mismatch! expected={expected_sha}, actual={dst_hex}. Target data is corrupt or unstable."
             )));
         }
-        (verified, Some(dst_hex))
+        (verified, Some(dst_hex), true, expected_sha)
     } else {
-        (0, None)
-    };
-
-    // Relocate Backup GPT header + CRC-32 when target capacity exceeds source capacity.
-    let gpt_relocation = if target_capacity_bytes > source_capacity_bytes {
-        on_progress(RawCloneProgress {
-            plan_id: plan_id.to_string(),
-            stage: "gpt-relocate".to_string(),
-            program: "gpt-fixup".to_string(),
-            bytes_processed: copied,
-            total_bytes: source_capacity_bytes,
-            stage_percent: 50.0,
-            speed_bytes_per_sec: 0,
-            message: "Relocating Backup GPT header & recomputing CRC-32 checksums…".to_string(),
-        });
-        inspect_and_relocate_gpt_backup(target, source_capacity_bytes, target_capacity_bytes)?
-    } else {
-        None
+        (0, None, false, source_sha256)
     };
 
     Ok(RawCloneStreamOutcome {
         bytes_copied: copied,
         bytes_verified,
-        source_sha256,
+        source_sha256: final_src_sha,
         target_sha256,
+        copy_verified,
+        layout_verified,
         gpt_relocation,
     })
 }
@@ -741,6 +956,8 @@ pub fn run_raw_disk_clone_dry_run<S: StorageProvider, F: FnMut(RawCloneProgress)
         bytes_verified: 0,
         source_sha256: String::new(),
         target_sha256: None,
+        copy_verified: false,
+        layout_verified: false,
         verification_passed: false,
         gpt_relocation: None,
         post_clone_partition_count: None,
@@ -893,25 +1110,36 @@ where
     runner.execute_streaming_cancellable(&clean_cmd, cancel, &mut |_| {})?;
 
     // Final source/target identity check immediately before opening raw physical handles.
-    let _src_final = storage.revalidate_identity(&plan.source_fingerprint)?;
-    let _dst_final = storage.revalidate_identity(&plan.target_fingerprint)?;
+    // P1-7: Always open the FINAL revalidated device identities (never stale handles!).
+    let src_final = storage.revalidate_identity(&plan.source_fingerprint)?;
+    let dst_final = storage.revalidate_identity(&plan.target_fingerprint)?;
+    if src_final.fingerprint.unique_id == dst_final.fingerprint.unique_id
+        || !dst_final.is_selectable_target()
+    {
+        return Err(PortableOsError::SafetyViolation(
+            "Target identity or protection state changed after DiskPart clean; aborting."
+                .to_string(),
+        ));
+    }
 
     let mut src_file = OpenOptions::new()
         .read(true)
-        .open(&source.fingerprint.device_id)
+        .open(&src_final.fingerprint.device_id)
         .map_err(|e| {
             PortableOsError::StorageReadError(format!(
                 "Failed opening raw source device `{}` read-only: {e}",
-                source.fingerprint.device_id
+                src_final.fingerprint.device_id
             ))
         })?;
-    let mut dst_file = open_raw_target_with_retry(&target.fingerprint.device_id)?;
+    let mut dst_file = open_raw_target_with_retry(&dst_final.fingerprint.device_id)?;
 
     let RawCloneStreamOutcome {
         bytes_copied,
         bytes_verified,
         source_sha256,
         target_sha256,
+        copy_verified,
+        layout_verified,
         gpt_relocation,
     } = execute_raw_disk_clone_streams(
         &plan.plan_id,
@@ -923,6 +1151,14 @@ where
         cancel,
         &mut on_progress,
     )?;
+
+    // P0-4: Never silently succeed if plan required GPT relocation and none occurred!
+    if plan.requires_gpt_relocation && gpt_relocation.is_none() {
+        return Err(PortableOsError::SafetyViolation(
+            "RecoveryRequired: plan required Backup GPT relocation, but no valid GPT header was relocated. Target must not be trusted."
+                .to_string(),
+        ));
+    }
 
     dst_file.sync_all().map_err(|e| {
         PortableOsError::StorageReadError(format!("Failed syncing raw target disk handle: {e}"))
@@ -969,7 +1205,9 @@ where
         bytes_verified,
         source_sha256,
         target_sha256,
-        verification_passed: plan.verify_readback && bytes_verified == bytes_copied,
+        copy_verified,
+        layout_verified,
+        verification_passed: copy_verified && layout_verified,
         gpt_relocation,
         post_clone_partition_count: post_count,
         elapsed_seconds: started.elapsed().as_secs(),
@@ -1146,6 +1384,8 @@ mod tests {
             bytes_verified: verified,
             source_sha256: src_sha,
             target_sha256: dst_sha,
+            copy_verified,
+            layout_verified,
             gpt_relocation: gpt,
         } = execute_raw_disk_clone_streams(
             "test-exact",
@@ -1158,6 +1398,7 @@ mod tests {
             |_| {},
         )
         .expect("exact clone succeeds");
+        assert!(copy_verified && layout_verified);
 
         assert_eq!(copied, cap);
         assert_eq!(verified, cap);
@@ -1182,6 +1423,8 @@ mod tests {
             bytes_verified: verified,
             source_sha256: src_sha,
             target_sha256: dst_sha,
+            copy_verified,
+            layout_verified,
             gpt_relocation: gpt,
         } = execute_raw_disk_clone_streams(
             "test-grow",
@@ -1194,6 +1437,7 @@ mod tests {
             |_| {},
         )
         .expect("larger clone succeeds");
+        assert!(copy_verified && layout_verified);
 
         assert_eq!(copied, src_cap);
         assert_eq!(verified, src_cap);
@@ -1308,5 +1552,31 @@ mod tests {
         assert!(
             matches!(err, Err(PortableOsError::SafetyViolation(ref m)) if m.contains("SHA-256 mismatch"))
         );
+    }
+
+    #[test]
+    fn strict_gpt_relocation_rejects_missing_gpt_bad_mbr_and_unverified_plan() {
+        // 1. Missing GPT header must fail closed when require_gpt = true.
+        let mut blank = Cursor::new(vec![0u8; 4096 * 512]);
+        let err = inspect_and_relocate_gpt_backup_strict(&mut blank, 2048 * 512, 4096 * 512, true);
+        assert!(matches!(err, Err(PortableOsError::SafetyViolation(_))));
+
+        // 2. Valid GPT header without 0xEE protective MBR must be rejected.
+        let mut img = build_synthetic_gpt_image(2048);
+        img[446 + 4] = 0x07; // Break protective MBR type
+        let mut padded = img;
+        padded.resize(4096 * 512, 0);
+        let mut stream = Cursor::new(padded);
+        let err_mbr =
+            inspect_and_relocate_gpt_backup_strict(&mut stream, 2048 * 512, 4096 * 512, true);
+        assert!(matches!(err_mbr, Err(PortableOsError::SafetyViolation(_))));
+
+        // 3. Plan with verify_readback = false must fail compatibility check.
+        let cap = 1024 * 1024 * 1024;
+        let src = mk_disk(0, "uid-s", cap, PartitionStyle::Gpt, false, false);
+        let dst = mk_disk(1, "uid-d", cap, PartitionStyle::Gpt, false, false);
+        let p = build_raw_disk_clone_plan(&src, &dst, offline_env(), false).unwrap();
+        assert!(!p.compatible);
+        assert!(p.errors.iter().any(|e| e.contains("mandatory")));
     }
 }

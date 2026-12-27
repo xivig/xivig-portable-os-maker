@@ -53,7 +53,7 @@ export function CloneMigrateView() {
   const [report, setReport] = useState<MultiCloneExecutionReport | null>(null);
   const [rawPlan, setRawPlan] = useState<RawDiskClonePlan | null>(null);
   const [rawReport, setRawReport] = useState<RawDiskCloneReport | null>(null);
-  const [verifyReadback, setVerifyReadback] = useState(true);
+  const [verifyReadback] = useState(true);
   const [liveOsAck, setLiveOsAck] = useState(false);
   const [rawProgress, setRawProgress] = useState<DeploymentProgressEvent | null>(null);
   const [externalAck, setExternalAck] = useState(false);
@@ -532,18 +532,20 @@ export function CloneMigrateView() {
           </div>
 
           {mode === "disk-clone" ? (
-            <div className="d-flex align-items-center" style={{ flex: "0 1 250px", minWidth: 210, paddingBottom: 6 }}>
-              <label className="form-check small d-flex align-items-center gap-2 mb-0" style={{ cursor: "pointer" }}>
+            <div className="d-flex align-items-center" style={{ flex: "0 1 285px", minWidth: 230, paddingBottom: 6 }}>
+              <label className="form-check small d-flex align-items-center gap-2 mb-0">
                 <input
                   type="checkbox"
                   className="form-check-input mt-0"
-                  checked={verifyReadback}
-                  onChange={(e) => {
-                    setVerifyReadback(e.target.checked);
-                    setRawPlan(null);
-                  }}
+                  checked={true}
+                  disabled
                 />
-                <span>Full SHA-256 read-back verify</span>
+                <span>
+                  Full SHA-256 read-back verify{" "}
+                  <span className="xv-badge xv-badge--safe" style={{ fontSize: "0.64rem" }}>
+                    Mandatory
+                  </span>
+                </span>
               </label>
             </div>
           ) : (
@@ -879,15 +881,20 @@ export function CloneMigrateView() {
             <div className="xv-section-label mb-0">
               Raw Clone Result — {rawReport.planId}
             </div>
-            <div className="d-flex gap-2">
+            <div className="d-flex flex-wrap gap-2">
               <span className="xv-badge xv-badge--safe">{rawReport.status}</span>
-              <span className={`xv-badge ${rawReport.verificationPassed ? "xv-badge--safe" : "xv-badge--info"}`}>
+              <span className={`xv-badge ${rawReport.copyVerified ? "xv-badge--safe" : "xv-badge--info"}`}>
                 {rawReport.dryRun
                   ? "Dry-Run"
-                  : rawReport.verificationPassed
-                    ? "SHA-256 Verified"
-                    : "Unverified"}
+                  : rawReport.copyVerified
+                    ? "Copy Verified"
+                    : "Copy Unverified"}
               </span>
+              {!rawReport.dryRun && (
+                <span className={`xv-badge ${rawReport.layoutVerified ? "xv-badge--safe" : "xv-badge--danger"}`}>
+                  {rawReport.layoutVerified ? "Layout Verified" : "Layout Failed"}
+                </span>
+              )}
             </div>
           </div>
           <div className="small font-monospace xv-text-secondary" style={{ overflowWrap: "anywhere" }}>

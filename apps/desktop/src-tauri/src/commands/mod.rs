@@ -39,15 +39,15 @@ use windows_engine::execute_partition_operation_streaming;
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::PartitionOperationResult;
 use windows_engine::{
-    add_multiboot_images_root, build_clone_migration_plan, build_multi_clone_migration_plan,
-    build_os_migration_descriptor, build_partition_operation_plan, build_raw_disk_clone_plan,
-    clone_drive_files_root, collect_used_drive_letters, create_drive_backup_root,
-    detect_ventoy_exe_in, detect_winpe_environment, has_vtoy_efi_partition,
-    init_multiboot_layout_root, inspect_restore_transaction, inspect_zip_backup,
-    multiboot_categories, preview_restore_conflicts, read_restore_tx_metadata,
-    recover_restore_transaction, remove_multiboot_image_root,
-    restore_drive_backup_root_with_binding, run_multi_clone_migration_dry_run,
-    run_raw_disk_clone_dry_run, run_windows_deployment_dry_run,
+    add_multiboot_images_root_with_oobe, build_clone_migration_plan,
+    build_multi_clone_migration_plan, build_os_migration_descriptor,
+    build_partition_operation_plan, build_raw_disk_clone_plan, clone_drive_files_root,
+    collect_used_drive_letters, create_drive_backup_root, detect_ventoy_exe_in,
+    detect_winpe_environment, has_vtoy_efi_partition, init_multiboot_layout_root,
+    inspect_restore_transaction, inspect_zip_backup, multiboot_categories,
+    preview_restore_conflicts, read_restore_tx_metadata, recover_restore_transaction,
+    remove_multiboot_image_root, restore_drive_backup_root_with_binding_and_anchor,
+    run_multi_clone_migration_dry_run, run_raw_disk_clone_dry_run, run_windows_deployment_dry_run,
     scan_incomplete_restore_transactions, scan_multiboot_root,
     validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
     verify_restore_tx_disk_binding, verify_ventoy_exe_pin, ActiveJobCancel, BackupArchiveSummary,
@@ -55,7 +55,7 @@ use windows_engine::{
     MultiCloneExecutionReport, MultiCloneMigrationPlan, MultibootAddReport, MultibootAddRequest,
     MultibootCategoryInfo, MultibootDriveStatus, PartitionAction, PartitionOperationPlan,
     PrepareMultibootReport, RawDiskClonePlan, RawDiskCloneReport, RestoreConflictReport,
-    RestoreTxMetadata, VentoyBootloaderStatus, VentoyInstallRequest,
+    RestoreTxMetadata, VentoyBootloaderStatus, VentoyInstallRequest, WindowsOobeOptions,
 };
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{run_clone_migration_dry_run, CloneExecutionReport};
@@ -616,12 +616,16 @@ pub async fn run_windows_real(
     typed_confirmation: String,
     approval_id: String,
     compact_os: Option<bool>,
+    oobe_options: Option<WindowsOobeOptions>,
 ) -> Result<DryRunExecutionReport, PortableOsError> {
     let cancel = cancel_state.inner().clone();
     let store = approvals.inner().clone();
     cancel.reset();
     tauri::async_runtime::spawn_blocking(move || {
         ensure_not_simulated_image(&local_image)?;
+        if let Some(ref opts) = oobe_options {
+            let _ = opts.validated_username()?;
+        }
         let started = Instant::now();
         let storage = WindowsReadOnlyStorageBackend;
 
@@ -677,6 +681,7 @@ pub async fn run_windows_real(
                 install_method,
                 compact_os: use_compact,
                 scratch_dir: scratch,
+                oobe_options,
                 typed_confirmation,
             },
             Some(&cancel),
@@ -1032,15 +1037,20 @@ pub async fn run_raw_disk_clone(
                     format!("Raw Disk Clone ({:?} 1:1)", plan.source_partition_style)
                 },
                 dry_run,
-                status: if report.verification_passed || dry_run {
+                status: if report.copy_verified && report.layout_verified {
                     "completed".to_string()
+                } else if dry_run {
+                    "dry-run-ok".to_string()
                 } else {
-                    "completed-unverified".to_string()
+                    "recovery-required".to_string()
                 },
                 timestamp_utc: sample_timestamp_utc(),
                 summary: format!(
-                    "Copied {} bytes, verified {} bytes (SHA-256 verified: {}).",
-                    report.bytes_copied, report.bytes_verified, report.verification_passed
+                    "Copied {} bytes, verified {} bytes (copy_verified={}, layout_verified={}).",
+                    report.bytes_copied,
+                    report.bytes_verified,
+                    report.copy_verified,
+                    report.layout_verified
                 ),
                 prev_hash: String::new(),
                 record_hash: String::new(),
@@ -2257,27 +2267,34 @@ pub async fn add_multiboot_images(
     drive_root: String,
     requests: Vec<MultibootAddRequest>,
     dry_run: bool,
+    oobe_options: Option<WindowsOobeOptions>,
 ) -> Result<MultibootAddReport, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = validate_live_non_system_root(&drive_root)?;
-        let result = add_multiboot_images_root(&root, &requests, dry_run, |p| {
-            let _ = app.emit(
-                MULTIBOOT_PROGRESS_EVENT,
-                MultibootProgressEvent {
-                    file_name: p.file_name,
-                    file_index: p.file_index,
-                    total_files: p.total_files,
-                    percent: p.percent,
-                    bytes_done: p.bytes_done,
-                    total_bytes: p.total_bytes,
-                    speed_mbps: p.speed_mbps,
-                    eta_seconds: p.eta_seconds,
-                    message: p.message,
-                    done: false,
-                    error: None,
-                },
-            );
-        });
+        let result = add_multiboot_images_root_with_oobe(
+            &root,
+            &requests,
+            dry_run,
+            oobe_options.as_ref(),
+            |p| {
+                let _ = app.emit(
+                    MULTIBOOT_PROGRESS_EVENT,
+                    MultibootProgressEvent {
+                        file_name: p.file_name,
+                        file_index: p.file_index,
+                        total_files: p.total_files,
+                        percent: p.percent,
+                        bytes_done: p.bytes_done,
+                        total_bytes: p.total_bytes,
+                        speed_mbps: p.speed_mbps,
+                        eta_seconds: p.eta_seconds,
+                        message: p.message,
+                        done: false,
+                        error: None,
+                    },
+                );
+            },
+        );
         match &result {
             Ok(report) => {
                 let msg = format!(
@@ -2684,9 +2701,66 @@ fn restore_tx_anchor_key_path() -> PathBuf {
     restore_tx_anchors_dir().join("restore-tx-anchor.key")
 }
 
+#[cfg(windows)]
+fn restrict_anchor_acl(target: &std::path::Path) -> Result<(), PortableOsError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    if user.trim().is_empty() {
+        return Ok(());
+    }
+    let grant_user = format!("{user}:F");
+    let status = std::process::Command::new(r"C:\Windows\System32\icacls.exe")
+        .args([
+            target.to_string_lossy().as_ref(),
+            "/inheritance:r",
+            "/grant:r",
+            &grant_user,
+            "SYSTEM:F",
+            "Administrators:F",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| {
+            PortableOsError::SafetyViolation(format!(
+                "Failed invoking icacls to restrict anchor ACL on `{}`: {e}",
+                target.display()
+            ))
+        })?;
+    if !status.status.success() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "icacls failed restricting anchor ACL on `{}` (exit {:?}).",
+            target.display(),
+            status.status.code()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn restrict_anchor_acl(_target: &std::path::Path) -> Result<(), PortableOsError> {
+    Ok(())
+}
+
+fn reject_reparse_path(path: &std::path::Path, label: &str) -> Result<(), PortableOsError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if portableos_security::is_reparse_or_symlink(&meta) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: refusing symlink/junction/reparse {label} `{}`.",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn load_or_create_anchor_key() -> Result<[u8; 32], PortableOsError> {
     use std::io::Write as _;
     let path = restore_tx_anchor_key_path();
+    reject_reparse_path(&path, "anchor key")?;
+    if let Some(parent) = path.parent() {
+        reject_reparse_path(parent, "anchor directory")?;
+    }
     if path.is_file() {
         let hex = std::fs::read_to_string(&path).map_err(|e| {
             PortableOsError::SafetyViolation(format!(
@@ -2714,6 +2788,7 @@ fn load_or_create_anchor_key() -> Result<[u8; 32], PortableOsError> {
         std::fs::create_dir_all(parent).map_err(|e| {
             PortableOsError::StorageReadError(format!("anchor key dir create failed: {e}"))
         })?;
+        let _ = restrict_anchor_acl(parent);
     }
     let mut f = std::fs::OpenOptions::new()
         .create_new(true)
@@ -2723,6 +2798,8 @@ fn load_or_create_anchor_key() -> Result<[u8; 32], PortableOsError> {
     f.write_all(key_hex.as_bytes())
         .and_then(|_| f.sync_all())
         .map_err(|e| PortableOsError::StorageReadError(format!("anchor key flush failed: {e}")))?;
+    drop(f);
+    restrict_anchor_acl(&path)?;
     let mut out = [0u8; 32];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
@@ -2732,8 +2809,11 @@ fn load_or_create_anchor_key() -> Result<[u8; 32], PortableOsError> {
 
 fn compute_anchor_mac(key: &[u8; 32], anchor: &RestoreTxAnchor) -> String {
     let payload = format!(
-        "xv-rst-anchor-v1|{}|{}|{}|{}|{}|{}",
+        "xv-rst-anchor-v2|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         anchor.operation_id,
+        anchor.tx_dir_name,
+        anchor.seq,
+        anchor.state,
         anchor.target_root,
         anchor.disk_unique_id,
         anchor.meta_sha256.to_ascii_lowercase(),
@@ -2743,12 +2823,22 @@ fn compute_anchor_mac(key: &[u8; 32], anchor: &RestoreTxAnchor) -> String {
     portableos_core::hmac_sha256_hex(key, payload.as_bytes())
 }
 
-/// HMAC-authenticated off-volume anchor binding BOTH `tx-meta.json` AND `journal.jsonl`
-/// SHA-256 digests outside the removable destination volume (Rev 7 P0-1 & P0-3).
+/// HMAC-authenticated off-volume anchor binding `tx-meta.json`, `journal.jsonl`, `tx_dir_name`,
+/// and monotonic lifecycle `seq`/`state` outside the destination volume (P0-1, P0-2, P1-11).
+///
+/// NOTE: Pure safe Rust (`unsafe_code = "forbid"`) enforces explicit Windows ACLs via `icacls`
+/// and rejects symlinks/reparse points. Full machine/worker-isolated DPAPI key sealing requires
+/// elevating anchor custody into the privileged worker service boundary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RestoreTxAnchor {
     operation_id: String,
+    #[serde(default)]
+    tx_dir_name: String,
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    state: String,
     target_root: String,
     disk_unique_id: String,
     meta_sha256: String,
@@ -2757,11 +2847,93 @@ struct RestoreTxAnchor {
     mac_hex: String,
 }
 
+fn validate_anchor_lifecycle_append(
+    existing: &[RestoreTxAnchor],
+    next: &RestoreTxAnchor,
+) -> Result<(), PortableOsError> {
+    if !matches!(next.state.as_str(), "active" | "completed" | "retired") {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Invalid restore anchor lifecycle state `{}`.",
+            next.state
+        )));
+    }
+    let mut last: Option<&RestoreTxAnchor> = None;
+    for prev in existing
+        .iter()
+        .filter(|a| a.operation_id == next.operation_id)
+    {
+        if prev.tx_dir_name != next.tx_dir_name
+            || !prev.target_root.eq_ignore_ascii_case(&next.target_root)
+            || prev.disk_unique_id != next.disk_unique_id
+            || !prev.meta_sha256.eq_ignore_ascii_case(&next.meta_sha256)
+        {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Conflicting anchor identity detected for operation `{}` (refusing duplicate/rebound record).",
+                next.operation_id
+            )));
+        }
+        last = Some(prev);
+    }
+    if let Some(prev) = last {
+        if prev.state == "retired" {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Cannot append anchor for already-retired operation `{}`.",
+                next.operation_id
+            )));
+        }
+        if next.seq <= prev.seq {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Non-monotonic anchor seq for `{}` ({} <= {}).",
+                next.operation_id, next.seq, prev.seq
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn load_anchor_records(path: &std::path::Path) -> Result<Vec<RestoreTxAnchor>, PortableOsError> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    reject_reparse_path(path, "anchor log")?;
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: off-volume restore anchor log unreadable ({e})."
+        ))
+    })?;
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let anchor: RestoreTxAnchor = serde_json::from_str(trimmed).map_err(|e| {
+            PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: malformed off-volume anchor line ({e})."
+            ))
+        })?;
+        out.push(anchor);
+    }
+    Ok(out)
+}
+
 fn persist_restore_tx_anchor(mut anchor: RestoreTxAnchor) -> Result<(), PortableOsError> {
     use std::io::Write as _;
     let key = load_or_create_anchor_key()?;
-    anchor.mac_hex = compute_anchor_mac(&key, &anchor);
     let path = restore_tx_anchors_path();
+    let existing = load_anchor_records(&path)?;
+    if anchor.seq == 0 {
+        let next_seq = existing
+            .iter()
+            .filter(|a| a.operation_id == anchor.operation_id)
+            .map(|a| a.seq)
+            .max()
+            .map(|s| s + 1)
+            .unwrap_or(1);
+        anchor.seq = next_seq;
+    }
+    validate_anchor_lifecycle_append(&existing, &anchor)?;
+    anchor.mac_hex = compute_anchor_mac(&key, &anchor);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             PortableOsError::StorageReadError(format!("anchor dir create failed: {e}"))
@@ -2777,15 +2949,20 @@ fn persist_restore_tx_anchor(mut anchor: RestoreTxAnchor) -> Result<(), Portable
         .map_err(|e| PortableOsError::StorageReadError(format!("anchor open failed: {e}")))?;
     f.write_all(line.as_bytes())
         .and_then(|_| f.sync_all())
-        .map_err(|e| PortableOsError::StorageReadError(format!("anchor flush failed: {e}")))
+        .map_err(|e| PortableOsError::StorageReadError(format!("anchor flush failed: {e}")))?;
+    drop(f);
+    let _ = restrict_anchor_acl(&path);
+    Ok(())
 }
 
 fn verify_restore_tx_anchor(
     operation_id: &str,
+    tx_dir_name: &str,
     live_meta_sha256: &str,
     live_journal_sha256: &str,
 ) -> Result<(), PortableOsError> {
     let key_path = restore_tx_anchor_key_path();
+    reject_reparse_path(&key_path, "anchor key")?;
     if !key_path.is_file() {
         return Err(PortableOsError::SafetyViolation(
             "RecoveryRequired: off-volume anchor key missing — refusing unauthenticated recovery."
@@ -2794,53 +2971,78 @@ fn verify_restore_tx_anchor(
     }
     let key = load_or_create_anchor_key()?;
     let path = restore_tx_anchors_path();
-    let content = std::fs::read_to_string(&path).map_err(|e| {
-        PortableOsError::SafetyViolation(format!(
-            "RecoveryRequired: off-volume restore anchor log missing/unreadable ({e}). Refusing unauthenticated recovery."
-        ))
-    })?;
-    for line in content.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let anchor: RestoreTxAnchor = serde_json::from_str(trimmed).map_err(|e| {
-            PortableOsError::SafetyViolation(format!(
-                "RecoveryRequired: malformed off-volume anchor line ({e})."
-            ))
-        })?;
-        if anchor.operation_id == operation_id {
-            let expected_mac = compute_anchor_mac(&key, &anchor);
-            if !portableos_core::constant_time_eq(
-                &expected_mac.to_ascii_lowercase(),
-                &anchor.mac_hex.trim().to_ascii_lowercase(),
-            ) {
-                return Err(PortableOsError::SafetyViolation(format!(
-                    "RecoveryRequired: off-volume anchor HMAC verification FAILED for `{operation_id}` (tampered anchor)."
-                )));
-            }
-            if !portableos_core::constant_time_eq(
-                &anchor.meta_sha256.to_ascii_lowercase(),
-                &live_meta_sha256.to_ascii_lowercase(),
-            ) {
-                return Err(PortableOsError::SafetyViolation(format!(
-                    "RecoveryRequired: `tx-meta.json` SHA-256 does not match authenticated anchor for `{operation_id}`."
-                )));
-            }
-            if !portableos_core::constant_time_eq(
-                &anchor.journal_sha256.to_ascii_lowercase(),
-                &live_journal_sha256.to_ascii_lowercase(),
-            ) {
-                return Err(PortableOsError::SafetyViolation(format!(
-                    "RecoveryRequired: `journal.jsonl` SHA-256 does not match authenticated anchor for `{operation_id}` (journal tampering detected)."
-                )));
-            }
-            return Ok(());
-        }
+    let records = load_anchor_records(&path)?;
+    if records.is_empty() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: off-volume restore anchor log missing/empty for `{operation_id}`."
+        )));
     }
-    Err(PortableOsError::SafetyViolation(format!(
-        "RecoveryRequired: no authenticated off-volume anchor record found for restore operation `{operation_id}`."
-    )))
+    let matching: Vec<&RestoreTxAnchor> = records
+        .iter()
+        .filter(|a| a.operation_id == operation_id)
+        .collect();
+    if matching.is_empty() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: no authenticated off-volume anchor record found for restore operation `{operation_id}`."
+        )));
+    }
+    let first = matching[0];
+    let mut prev_seq = 0u64;
+    for anchor in &matching {
+        let expected_mac = compute_anchor_mac(&key, anchor);
+        if !portableos_core::constant_time_eq(
+            &expected_mac.to_ascii_lowercase(),
+            &anchor.mac_hex.trim().to_ascii_lowercase(),
+        ) {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: off-volume anchor HMAC verification FAILED for `{operation_id}` (tampered anchor)."
+            )));
+        }
+        if anchor.tx_dir_name != tx_dir_name {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: anchor for `{operation_id}` belongs to `{}` (not `{tx_dir_name}`).",
+                anchor.tx_dir_name
+            )));
+        }
+        if anchor.tx_dir_name != first.tx_dir_name
+            || !anchor.target_root.eq_ignore_ascii_case(&first.target_root)
+            || anchor.disk_unique_id != first.disk_unique_id
+            || !anchor.meta_sha256.eq_ignore_ascii_case(&first.meta_sha256)
+        {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: conflicting anchor records detected for `{operation_id}`."
+            )));
+        }
+        if anchor.seq <= prev_seq {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: non-monotonic anchor sequence detected for `{operation_id}`."
+            )));
+        }
+        prev_seq = anchor.seq;
+    }
+    let latest = matching[matching.len() - 1];
+    if latest.state == "retired" {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: restore transaction `{operation_id}` is already RETIRED — refusing resurrection of a stale/replayed transaction directory."
+        )));
+    }
+    if !portableos_core::constant_time_eq(
+        &latest.meta_sha256.to_ascii_lowercase(),
+        &live_meta_sha256.to_ascii_lowercase(),
+    ) {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: `tx-meta.json` SHA-256 does not match authenticated anchor for `{operation_id}`."
+        )));
+    }
+    if !portableos_core::constant_time_eq(
+        &latest.journal_sha256.to_ascii_lowercase(),
+        &live_journal_sha256.to_ascii_lowercase(),
+    ) {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: `journal.jsonl` SHA-256 does not match authenticated anchor for `{operation_id}` (journal tampering detected)."
+        )));
+    }
+    Ok(())
 }
 
 /// Discovered incomplete restore transaction surfaced to the UI on startup.
@@ -3052,7 +3254,12 @@ pub async fn recover_restore_tx(
             Some(&root.to_string_lossy()),
         )?;
         // Rev 7 P0-1 & P0-3: Off-volume HMAC-authenticated anchor is ALWAYS mandatory (fail closed)!
-        verify_restore_tx_anchor(&meta.operation_id, &live_meta_sha, &live_journal_sha)?;
+        verify_restore_tx_anchor(
+            &meta.operation_id,
+            &tx_dir_name,
+            &live_meta_sha,
+            &live_journal_sha,
+        )?;
         let op_id = format!("rst-rec-{}", sample_timestamp_utc().replace(':', "-"));
         persist_operation_checkpoint_required(
             &op_id,
@@ -3188,12 +3395,40 @@ pub async fn restore_drive_backup(
                 created_utc: sample_timestamp_utc(),
             }
         });
-        let result = restore_drive_backup_root_with_binding(
+        let mut last_anchor: Option<(RestoreTxMetadata, String, String, String)> = None;
+        let mut anchor_hook = |meta: &RestoreTxMetadata,
+                               tx_dir_name: &str,
+                               meta_sha: &str,
+                               journal_sha: &str,
+                               state: &str|
+         -> Result<(), PortableOsError> {
+            persist_restore_tx_anchor(RestoreTxAnchor {
+                operation_id: meta.operation_id.clone(),
+                tx_dir_name: tx_dir_name.to_string(),
+                seq: 0,
+                state: state.to_string(),
+                target_root: meta.target_root.clone(),
+                disk_unique_id: meta.disk_unique_id.clone(),
+                meta_sha256: meta_sha.to_string(),
+                journal_sha256: journal_sha.to_string(),
+                created_utc: sample_timestamp_utc(),
+                mac_hex: String::new(),
+            })?;
+            last_anchor = Some((
+                meta.clone(),
+                tx_dir_name.to_string(),
+                meta_sha.to_string(),
+                journal_sha.to_string(),
+            ));
+            Ok(())
+        };
+        let result = restore_drive_backup_root_with_binding_and_anchor(
             std::path::Path::new(zip_path.trim()),
             &root,
             verify,
             dry_run,
             tx_binding.as_ref(),
+            &mut anchor_hook,
             |p| {
                 let _ = app.emit(
                     BACKUP_PROGRESS_EVENT,
@@ -3213,27 +3448,20 @@ pub async fn restore_drive_backup(
         );
         match &result {
             Ok(report) => {
-                if let Some(ref binding) = tx_binding {
-                    // Record off-volume anchor for any retained tx-meta.json (e.g. cleanup-required).
-                    if let Ok(tx_dirs) = scan_incomplete_restore_transactions(&root) {
-                        for td in tx_dirs {
-                            if let (Ok(m_sha), Ok(j_sha)) = (
-                                portableos_core::sha256_file_hex(&td.join("tx-meta.json")),
-                                portableos_core::sha256_file_hex(&td.join("journal.jsonl")),
-                            ) {
-                                if let Err(ae) = persist_restore_tx_anchor(RestoreTxAnchor {
-                                    operation_id: binding.operation_id.clone(),
-                                    target_root: binding.target_root.clone(),
-                                    disk_unique_id: binding.disk_unique_id.clone(),
-                                    meta_sha256: m_sha,
-                                    journal_sha256: j_sha,
-                                    created_utc: sample_timestamp_utc(),
-                                    mac_hex: String::new(),
-                                }) {
-                                    tracing::error!(error = %ae, "Failed persisting off-volume restore anchor");
-                                }
-                            }
-                        }
+                if let Some((meta, tx_dir_name, meta_sha, journal_sha)) = last_anchor.take() {
+                    if !dry_run && !root.join(&tx_dir_name).exists() {
+                        persist_restore_tx_anchor(RestoreTxAnchor {
+                            operation_id: meta.operation_id,
+                            tx_dir_name,
+                            seq: 0,
+                            state: "retired".to_string(),
+                            target_root: meta.target_root,
+                            disk_unique_id: meta.disk_unique_id,
+                            meta_sha256: meta_sha,
+                            journal_sha256: journal_sha,
+                            created_utc: sample_timestamp_utc(),
+                            mac_hex: String::new(),
+                        })?;
                     }
                 }
                 if let Some(ref fp) = target_fp {
@@ -3276,32 +3504,6 @@ pub async fn restore_drive_backup(
             }
             Err(err) => {
                 let msg = err.to_string();
-                if let Some(ref binding) = tx_binding {
-                    if let Ok(tx_dirs) = scan_incomplete_restore_transactions(&root) {
-                        for td in tx_dirs {
-                            if let Ok(Some(m)) = read_restore_tx_metadata(&td) {
-                                if m.operation_id == binding.operation_id {
-                                    if let (Ok(m_sha), Ok(j_sha)) = (
-                                        portableos_core::sha256_file_hex(&td.join("tx-meta.json")),
-                                        portableos_core::sha256_file_hex(&td.join("journal.jsonl")),
-                                    ) {
-                                        if let Err(ae) = persist_restore_tx_anchor(RestoreTxAnchor {
-                                            operation_id: m.operation_id,
-                                            target_root: m.target_root,
-                                            disk_unique_id: m.disk_unique_id,
-                                            meta_sha256: m_sha,
-                                            journal_sha256: j_sha,
-                                            created_utc: sample_timestamp_utc(),
-                                            mac_hex: String::new(),
-                                        }) {
-                                            tracing::error!(error = %ae, "Failed persisting off-volume restore anchor after failure");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 if let Some(ref fp) = target_fp {
                     let _ = persist_operation_checkpoint_required(
                         &op_id,
@@ -3356,6 +3558,9 @@ mod tests {
         let key_b = [0x22u8; 32];
         let mut anchor = RestoreTxAnchor {
             operation_id: "rst-1".to_string(),
+            tx_dir_name: ".xivig-restore-tx-1".to_string(),
+            seq: 1,
+            state: "active".to_string(),
             target_root: r"E:\".to_string(),
             disk_unique_id: "UID-1".to_string(),
             meta_sha256: "a".repeat(64),
@@ -3374,5 +3579,25 @@ mod tests {
         let mut tampered_m = anchor.clone();
         tampered_m.meta_sha256 = "d".repeat(64);
         assert_ne!(anchor.mac_hex, compute_anchor_mac(&key_a, &tampered_m));
+
+        let mut advance = anchor.clone();
+        advance.seq = 2;
+        advance.journal_sha256 = "e".repeat(64);
+        assert!(validate_anchor_lifecycle_append(&[anchor.clone()], &advance).is_ok());
+
+        let mut wrong_dir = advance.clone();
+        wrong_dir.tx_dir_name = ".xivig-restore-tx-2".to_string();
+        assert!(validate_anchor_lifecycle_append(&[anchor.clone()], &wrong_dir).is_err());
+
+        let mut non_mono = advance.clone();
+        non_mono.seq = 1;
+        assert!(validate_anchor_lifecycle_append(&[anchor.clone()], &non_mono).is_err());
+
+        let mut retired = advance.clone();
+        retired.state = "retired".to_string();
+        let mut resurrect = retired.clone();
+        resurrect.seq = 3;
+        resurrect.state = "active".to_string();
+        assert!(validate_anchor_lifecycle_append(&[anchor, retired], &resurrect).is_err());
     }
 }

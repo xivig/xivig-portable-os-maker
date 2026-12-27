@@ -64,6 +64,7 @@ pub enum WorkerOperationPayload {
         install_method: InstallMethod,
         compact_os: bool,
         scratch_dir: Option<String>,
+        oobe_options: Option<windows_engine::WindowsOobeOptions>,
         typed_confirmation: String,
     },
     VentoyInstall {
