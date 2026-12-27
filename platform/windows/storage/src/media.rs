@@ -357,10 +357,26 @@ pub fn inspect_local_image(raw_path: &str) -> Result<(ImageMetadata, String), Po
         r#"
 $ErrorActionPreference = 'Stop'
 $img = Get-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue
-if (-not $img -or -not $img.Attached) {{
-  $img = Mount-DiskImage -ImagePath '{escaped}' -Access ReadOnly -PassThru
+if ($img -and $img.Attached) {{
+  $existingVol = $img | Get-Volume -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $existingVol -or -not $existingVol.DriveLetter) {{
+    Dismount-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue | Out-Null
+    Start-Sleep -Milliseconds 300
+    $img = $null
+  }}
 }}
-$vol = $img | Get-Volume | Select-Object -First 1
+if (-not $img -or -not $img.Attached) {{
+  $img = Mount-DiskImage -ImagePath '{escaped}' -StorageType ISO -Access ReadOnly -PassThru
+}}
+$vol = $null
+for ($i = 0; $i -lt 20; $i++) {{
+  $cur = Get-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue
+  if ($cur -and $cur.Attached) {{
+    $vol = $cur | Get-Volume -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($vol -and $vol.DriveLetter) {{ break }}
+  }}
+  Start-Sleep -Milliseconds 300
+}}
 $dl = if ($vol -and $vol.DriveLetter) {{ "$($vol.DriveLetter):" }} else {{ $null }}
 $res = [ordered]@{{
   driveLetter = $dl
@@ -407,6 +423,14 @@ $res | ConvertTo-Json -Compress
             )));
         }
     };
+
+    if probe.drive_letter.is_none() {
+        let _ = dismount_local_image(clean_path);
+        return Err(PortableOsError::StorageReadError(
+            "ISO mounted but Windows did not assign a drive letter (check Disk Management, free drive letters, or Mark-of-the-Web Unblock in file Properties)."
+                .to_string(),
+        ));
+    }
 
     if probe.os_family == "unknown" {
         let _ = dismount_local_image(clean_path);
