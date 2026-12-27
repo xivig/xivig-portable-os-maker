@@ -4,7 +4,7 @@ A Windows and Linux operating system deployment, multi-disk cloning/migration, a
 
 > **Important Scope Distinction:** Installing a conventional Windows OS onto verified internal or external HDD/SSD disks is supported (subject to hardware and UEFI boot compatibility). Operating that Windows installation as a portable Windows To Go environment across different computers is **not** supported or promised. Native Linux deployment currently runs in **dry-run/simulation mode** only.
 
-## Key Features (`1.2.0`)
+## Key Features (`1.3.0`)
 
 - **OS Deployment Studio:** Guided GPT/UEFI Windows deployment (`16 MiB` auto-MSR, `100 MiB` FAT32 `EFI`, NTFS `Windows`, `1024 MiB` NTFS `Recovery`) with pure-Rust WIM/ESD/SWM XML inspection, ISO reuse, live write-speed sparkline telemetry, collapsible summary output cards, and automatic cleanup of temporary `EFI`/`Recovery` drive letters.
 - **Concurrent Multi-Disk Clone & OS Migration:** Plan and dry-run 1-to-many cloning/migration across internal (SATA/NVMe) and external (USB HDD/SSD) disks with strictly disjoint drive-letter allocation, serialized `diskpart.exe` partitioning, and bounded concurrent `robocopy.exe` + `bcdboot.exe /p` execution (`1..=4`, default `2`). *(Real execution stays gated behind `--features experimental-destructive-tools`.)*
@@ -40,7 +40,7 @@ pnpm tauri dev        # Run Tauri 2 desktop app (requires MSVC C++ Build Tools)
 cargo fmt --all -- --check
 ```
 
-## Windows Release Build & Artifacts (`1.2.0`)
+## Windows Release Build & Artifacts (`1.3.0`)
 
 Single-sign release pipeline (builds & signs worker and desktop binaries **once**, bundles with `--no-binary-patching --no-sign`, verifies MSI via `msiexec /a` and NSIS via `7z.exe`, signs installers, and writes `SHA256SUMS.txt` + `release-manifest.json`):
 
@@ -54,12 +54,18 @@ For local unsigned development builds only:
 .\scripts\build-release.ps1 -AllowUnsignedDevBuild
 ```
 
+For automated one-command versioned releases (tag + push + build + verify + GitHub Release upload):
+
+```powershell
+.\scripts\publish-release.ps1 -Version 1.3.0 -UseCertStore -CertThumbprint <40-hex-thumbprint>
+```
+
 | Artifact | Path | Notes |
 | --- | --- | --- |
-| Portable Executable | `target/release/Xivig-OS-Studio-1.2.0.exe` | Signed copy of `xivig-os-studio-desktop.exe` |
+| Portable Executable | `target/release/Xivig-OS-Studio-1.3.0.exe` | Signed copy of `xivig-os-studio-desktop.exe` |
 | Privileged Worker | `target/release/xivig-os-worker.exe` | Bundled resource, embedded `icon.ico` |
-| NSIS Installer | `target/release/bundle/nsis/Xivig OS Studio_1.2.0_x64-setup.exe` | Custom `installerIcon` / `uninstallerIcon` |
-| MSI Installer | `target/release/bundle/msi/Xivig OS Studio_1.2.0_x64_en-US.msi` | Shortcut & ARP icon embedded (Windows shows standard `.msi` icon in Explorer) |
+| NSIS Installer | `target/release/bundle/nsis/Xivig OS Studio_1.3.0_x64-setup.exe` | Custom `installerIcon` / `uninstallerIcon` |
+| MSI Installer | `target/release/bundle/msi/Xivig OS Studio_1.3.0_x64_en-US.msi` | Shortcut & ARP icon embedded (Windows shows standard `.msi` icon in Explorer) |
 | Checksums & Manifest | `target/release/bundle/SHA256SUMS.txt`, `release-manifest.json` | Verified by `scripts/verify-release-checksums.ps1` |
 
 ## Feature Flags

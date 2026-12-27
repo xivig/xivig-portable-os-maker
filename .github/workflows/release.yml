@@ -143,7 +143,7 @@ jobs:
         shell: pwsh
         run: |
           if ("${{ steps.mode.outputs.signed }}" -eq "true") {
-            .\scripts\test-installed-worker-startup.ps1 -InstallDir "target\release"
+            .\scripts\test-installed-worker-startup.ps1 -InstallDir "target\release" -ExpectedThumbprint $env:XIVIG_CERT_THUMBPRINT
           } else {
             .\scripts\test-installed-worker-startup.ps1 -InstallDir "target\release" -AllowUnsignedDevBuild
           }
@@ -155,7 +155,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
           path: |
-            target/release/Xivig-OS-Studio-1.1.0.exe
+            target/release/Xivig-OS-Studio-*.exe
             target/release/xivig-os-worker.exe
             target/release/bundle/portable/*.zip
             target/release/bundle/portable/*.sha256
@@ -178,7 +178,7 @@ jobs:
 
             **Scope:** Conventional Windows deployment to verified internal/external HDDs and SSDs, plus real-mode Partition Utility (`partition-utility-real`, default-enabled via signed privileged worker). No Windows To Go or cross-computer portable Windows guarantee. Multi-disk Clone & Migrate dry-run planning/simulation is included; real clone/migration execution remains gated behind `--features experimental-destructive-tools`. Native Linux deployment remains dry-run/experimental.
           files: |
-            target/release/Xivig-OS-Studio-1.1.0.exe
+            target/release/Xivig-OS-Studio-*.exe
             target/release/xivig-os-worker.exe
             target/release/bundle/portable/*.zip
             target/release/bundle/portable/*.sha256

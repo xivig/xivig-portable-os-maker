@@ -3,6 +3,22 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-27
+### Added
+- **Windows 11 OOBE Answer File (`unattend.xml`):** Optional online Microsoft Account bypass + local account creation during both Windows OS Deployment (`Panther\unattend.xml`) and Multiboot USB creation (Ventoy `auto_install`).
+- **True Physical Disk Clone Engine (`experimental-destructive-tools`):** Sector-by-sector safe-Rust raw clone with streaming SHA-256 verification, strict GPT validation/backup relocation *before* final read-back verification, and separate copy/layout verification statuses.
+- **Full XIVIG Multiboot Theme & Secure Boot Controls:** Embedded 129-file 1920×1080 lossless GRUB2 theme (auto-migrating YUMI `ventoy.json`), `Enable Secure Boot (MOK)` and `Remove Secure Boot (/NOSB)` controls, and collapsible accordion sidebar submenus.
+- **Stale Drive Letter & Dangling DOS Symlink Cleanup:** Automatic temp-letter cleanup on deploy finish/failure/cancel (including `mountvol /R` and exact-match `QueryDosDevice`/`DefineDosDevice(7, ...)` purge with empty-CIM guard), plus **Recovery → Clean Stale Letters** with locked-symlink warnings.
+- **Automated Release Pipeline:** Added `scripts/publish-release.ps1` for one-command signed build, checksum/signature verification, worker smoke test, git tagging, and GitHub Release upload (installer `.exe`, `.msi`, portable `.exe`, portable `.zip`, checksums, and manifest).
+
+### Fixed
+- **BCDBoot `exit 193` (`0xc1`) on Windows 10 Images:** Passes official `/offline` flag (without `/bootex`) on Windows 11 24H2/26H2 hosts when target lacks `EFI_EX\bootmgfw_EX.efi`, plus automatic `/v` diagnostic retry surfacing exact `BFSVC` errors.
+- **ISO Mounting & Layout Detection:** Added multi-source drive-letter polling (`Get-Volume`, `Win32_LogicalDisk`, `Win32_CDROMDrive`), mount fallback retry, `:Zone.Identifier` hints, and detection for dual-arch Windows (`x64\sources\install.esd`), Ubuntu 24.04/26.04 layered squashfs, Pop!_OS `casper_*`, Slax, Arch, and WinPE ISOs.
+- **External USB SSD/HDD Media Policy & Plan Digest:** Allowed verified `USBSTOR` external HDD/SSD enclosures (`>= 100 GiB`, valid serial, positive fixed-disk signals) and normalized unlettered `before_partitions` volume metadata in canonical plan digests.
+- **Safety & Recovery Hardening:** Pre-write & per-WAL HMAC restore transaction anchor lifecycle, `icacls` + reparse-point checks, mandatory scan digests, strict WAL transition validation, free-extent partition planning, and surfaced worker checkpoint errors.
+- **UI & Performance:** Balanced responsive grids across Deploy, Multiboot, Clone/Migrate, Settings, and Recovery; polished Execution Log Summary note cards (`oobe-unattend`, `cleanup-temp-letters`, `/offline` mode); upgraded `DeploymentProgressCard`; stripped leading zeros from serial displays; fixed Diagnostics hang during active ops; added Vite `manualChunks` splitting; skipped unchanged theme asset rewrites and streamed SHA-256 progress in Multiboot.
+- **Release Workflow:** Replaced hardcoded `Xivig-OS-Studio-1.1.0.exe` paths in `.github/workflows/release.yml` with `Xivig-OS-Studio-*.exe` and passed `-ExpectedThumbprint` to `test-installed-worker-startup.ps1`.
+
 ## [1.2.0] - 2026-12-27
 ### Added
 - **Multiboot USB Studio (`YUMI` / `Ventoy` Compatible):**
