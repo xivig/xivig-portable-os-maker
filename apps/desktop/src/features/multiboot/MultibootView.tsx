@@ -438,20 +438,29 @@ export function MultibootView() {
     await Swal.fire({
       icon: "info",
       iconColor: "#3b82f6",
-      title: "Fix Secure Boot (0x1A) Security Violation",
+      title: "Fix UEFI Secure Boot Errors",
       html: `
         <div class="xv-swal-subtitle text-start">
-          <strong>Option 1 — Enroll Ventoy MOK Key (Keep Secure Boot ON):</strong>
-          <ol class="mt-1 mb-2 ps-3">
-            <li>Press <strong>OK</strong> on the blue <code>(0x1A) Security Violation</code> screen to open <strong>MokManager</strong> (if it reboots, press any key at the blue screen).</li>
-            <li>Select <strong>Enroll key from disk</strong> → <strong>VTOYEFI</strong>.</li>
-            <li>Select <code>ENROLL_THIS_KEY_IN_MOKMANAGER.cer</code> → <strong>Continue</strong> → <strong>Yes</strong>.</li>
-            <li>Select <strong>Reboot</strong> — this is a one-time step per PC.</li>
-          </ol>
-          <strong>Option 2 — Disable Secure Boot in BIOS/UEFI:</strong>
-          <div class="mt-1 mb-2">Enter BIOS (<code>F2</code>/<code>F10</code>/<code>Del</code>/<code>Esc</code>) → <em>Security / Boot</em> → set <strong>Secure Boot</strong> to <strong>Disabled</strong>, save &amp; reboot.</div>
-          <strong>Still failing?</strong>
-          <div class="mt-1">Microsoft's 2024+ UEFI/SBAT updates block older <code>shim</code>/<code>grub</code> binaries. Update Ventoy on the USB to the latest release (and check that the USB boots with Secure Boot enabled).</div>
+          <div class="mb-2 p-2 rounded border" style="background:rgba(239,68,68,0.1);border-color:rgba(239,68,68,0.35)!important;">
+            <strong>Red Screen — "Secure Boot Violation / unauthorized changes"</strong>
+            <div class="mt-1 small">This happens when the USB uses <code>/NOSB</code> (Secure Boot OFF) while your PC's UEFI BIOS still has Secure Boot <strong>ON</strong>.</div>
+            <ul class="mt-1 mb-0 ps-3 small">
+              <li><strong>Keep BIOS Secure Boot ON:</strong> Click <strong>Enable Secure Boot (MOK)</strong> in Xivig, then follow the blue-screen enrollment steps below.</li>
+              <li><strong>Or keep /NOSB USB:</strong> Enter BIOS (<code>Del</code>/<code>F2</code>/<code>F10</code>) → <em>Boot → Secure Boot</em> → set <strong>OS Type</strong> to <code>Other OS</code> (ASUS) or <code>Disabled</code> (Dell/HP/Lenovo).</li>
+            </ul>
+          </div>
+          <div class="mb-2 p-2 rounded border" style="background:rgba(59,130,246,0.1);border-color:rgba(59,130,246,0.35)!important;">
+            <strong>Blue Screen — "(0x1A) Security Violation"</strong>
+            <ol class="mt-1 mb-0 ps-3 small">
+              <li>Press <strong>OK</strong> to open <strong>MokManager</strong>.</li>
+              <li>Select <strong>Enroll key from disk</strong> → <strong>VTOYEFI</strong>.</li>
+              <li>Select <code>ENROLL_THIS_KEY_IN_MOKMANAGER.cer</code> → <strong>Continue</strong> → <strong>Yes</strong>.</li>
+              <li>Select <strong>Reboot</strong> — one-time step per PC.</li>
+            </ol>
+          </div>
+          <div class="small xv-text-secondary">
+            Software on a USB cannot bypass motherboard Secure Boot. Always match the USB mode (<code>/SB</code> vs <code>/NOSB</code>) to your PC's BIOS setting.
+          </div>
         </div>
       `,
       confirmButtonText: "Got it",
@@ -637,13 +646,13 @@ export function MultibootView() {
     }
   };
 
-  const handleDisableSecureBoot = async () => {
+  const handleSetSecureBoot = async (enable: boolean) => {
     const drive = selectedDriveInfo;
     if (!drive) return;
     if (!isTauriRuntime()) {
       await showErrorAlert(
         "Desktop Runtime Required",
-        "Removing Secure Boot support requires the Xivig OS Studio desktop app."
+        "Updating Secure Boot support requires the Xivig OS Studio desktop app."
       );
       return;
     }
@@ -685,20 +694,30 @@ export function MultibootView() {
     playWarningSound();
     const confirm = await Swal.fire({
       icon: "question",
-      title: `Remove Secure Boot on ${label}?`,
+      title: enable
+        ? `Enable Secure Boot (MOK) on ${label}?`
+        : `Remove Secure Boot (/NOSB) on ${label}?`,
       html: `
         <div class="xv-swal-subtitle text-start">
-          Runs a non-destructive <strong>Ventoy Update (<code>/U /NOSB</code>)</strong> through the verified privileged worker:
+          Runs a non-destructive <strong>Ventoy Update (<code>/U${enable ? "" : " /NOSB"}</code>)</strong> through the verified privileged worker:
           <ul class="mt-2 mb-2 ps-3 small">
-            <li>Replaces the Secure Boot shim on the 32 MB <code>VTOYEFI</code> partition with the non-Secure-Boot bootloader.</li>
+            <li>${
+              enable
+                ? "Installs Ventoy's Microsoft-signed UEFI Shim on the 32 MB <code>VTOYEFI</code> partition (fixes the <strong>red</strong> ASUS Secure Boot Violation screen)."
+                : "Replaces the Secure Boot shim on the 32 MB <code>VTOYEFI</code> partition with the non-Secure-Boot bootloader."
+            }</li>
             <li><strong>Keeps all ISOs, <code>XIVIG/</code> folders, and <code>ventoy.json</code> intact.</strong></li>
-            <li>Requires disabling Secure Boot in the target PC's UEFI/BIOS when booting this USB.</li>
+            <li>${
+              enable
+                ? "On first boot with BIOS Secure Boot ON, press OK → <strong>Enroll key from disk</strong> → <code>VTOYEFI</code> → <code>ENROLL_THIS_KEY_IN_MOKMANAGER.cer</code> → Reboot."
+                : "<strong>Important:</strong> You MUST turn Secure Boot OFF (<code>Other OS</code> / <code>Disabled</code>) in your PC's UEFI BIOS, or you will get a <strong>red Secure Boot Violation</strong> screen."
+            }</li>
           </ul>
         </div>
       `,
       showCancelButton: true,
       reverseButtons: true,
-      confirmButtonText: "Remove Secure Boot (UAC)",
+      confirmButtonText: enable ? "Enable Secure Boot (UAC)" : "Remove Secure Boot (UAC)",
       cancelButtonText: "Cancel",
       buttonsStyling: false,
       customClass: {
@@ -716,35 +735,43 @@ export function MultibootView() {
     setErrorMsg(null);
     setActivityState("RUNNING");
     setActivityPercent(6);
-    setActivityText(`Removing Secure Boot (/U /NOSB) on Disk ${drive.diskNumber}…`);
-    pushLog(`[QUEUED] disable_secure_boot Disk ${drive.diskNumber} (${drive.root}) mode=update /NOSB`);
+    setActivityText(
+      `${enable ? "Enabling" : "Removing"} Secure Boot (/U${enable ? "" : " /NOSB"}) on Disk ${drive.diskNumber}…`
+    );
+    pushLog(
+      `[QUEUED] set_secure_boot=${enable} Disk ${drive.diskNumber} (${drive.root}) mode=update${enable ? "" : " /NOSB"}`
+    );
     try {
       const report = await prepareMultibootDrive({
         deviceId: drive.deviceId,
         driveRoot: drive.root,
         fsName: "EXFAT",
-        supportSecureBoot: false,
+        supportSecureBoot: enable,
         updateOnly: true,
       });
       setStatus(report.driveStatus);
       setVentoyStatus(await checkVentoyStatus(drive.deviceId).catch(() => null));
       setActivityState("DONE");
       setActivityPercent(100);
-      setActivityText(`Secure Boot removed (/NOSB) on Disk ${drive.diskNumber} — ISOs preserved.`);
+      setActivityText(
+        `Secure Boot ${enable ? "enabled (MOK)" : "removed (/NOSB)"} on Disk ${drive.diskNumber} — ISOs preserved.`
+      );
       pushLog(`[VERIFIED] ${report.summary}`);
       void refreshDisks();
       void refreshAuditData();
       await showDeploySuccessAlert(
-        "Secure Boot Support Removed",
-        `Updated \`VTOYEFI\` on Disk ${drive.diskNumber} with \`/NOSB\` (Secure Boot OFF). All ISOs and XIVIG folders were preserved.`
+        enable ? "Secure Boot Support Enabled" : "Secure Boot Support Removed",
+        enable
+          ? `Updated \`VTOYEFI\` on Disk ${drive.diskNumber} with the signed UEFI Shim. All ISOs preserved. Enroll \`ENROLL_THIS_KEY_IN_MOKMANAGER.cer\` once on first boot if prompted.`
+          : `Updated \`VTOYEFI\` on Disk ${drive.diskNumber} with \`/NOSB\` (Secure Boot OFF). All ISOs preserved. Disable Secure Boot (\`Other OS\` / \`Disabled\`) in your PC BIOS before booting.`
       );
     } catch (err) {
       const msg = formatIpcError(err);
       setErrorMsg(msg);
       setActivityState("ERROR");
       setActivityText(msg);
-      pushLog(`[FAILED] disable_secure_boot: ${msg}`);
-      await showErrorAlert("Failed to Remove Secure Boot", msg);
+      pushLog(`[FAILED] set_secure_boot: ${msg}`);
+      await showErrorAlert("Failed to Update Secure Boot", msg);
     } finally {
       setBusy(false);
     }
@@ -1326,15 +1353,26 @@ export function MultibootView() {
               Init XIVIG Folders Only
             </button>
             {ventoyStatus?.hasVtoyEfiPartition && (
-              <button
-                type="button"
-                className="xv-dt-btn-outline"
-                onClick={() => void handleDisableSecureBoot()}
-                disabled={busy || !selectedDriveInfo || !isTauriRuntime()}
-                title="Non-destructively updates VTOYEFI with /NOSB (keeps all ISOs intact)"
-              >
-                Remove Secure Boot (/NOSB)
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="xv-dt-btn-outline"
+                  onClick={() => void handleSetSecureBoot(true)}
+                  disabled={busy || !selectedDriveInfo || !isTauriRuntime()}
+                  title="Re-enables Ventoy's signed UEFI Shim (fixes red Secure Boot Violation when BIOS Secure Boot is ON)"
+                >
+                  Enable Secure Boot (MOK)
+                </button>
+                <button
+                  type="button"
+                  className="xv-dt-btn-outline"
+                  onClick={() => void handleSetSecureBoot(false)}
+                  disabled={busy || !selectedDriveInfo || !isTauriRuntime()}
+                  title="Updates VTOYEFI with /NOSB (requires disabling Secure Boot in PC BIOS)"
+                >
+                  Remove Secure Boot (/NOSB)
+                </button>
+              </>
             )}
             <button
               type="button"
