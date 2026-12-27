@@ -869,7 +869,7 @@ export function DeployView() {
           })}
         </div>
 
-        <div className="row g-3 align-items-start">
+        <div className="row g-3 align-items-stretch">
           <div className="col-lg-7 d-flex flex-column gap-3">
             {selectedPartition ? (
               <div className="xv-card p-2 px-3">
@@ -946,10 +946,16 @@ export function DeployView() {
               </div>
               <ol
                 className="small xv-text-secondary mb-0 ps-3"
-                style={{ lineHeight: 1.45 }}
+                style={{
+                  lineHeight: 1.42,
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))",
+                  columnGap: "1.5rem",
+                  rowGap: "0.28rem",
+                }}
               >
                 {plan.steps.map((step) => (
-                  <li key={step.order} className="mb-1">
+                  <li key={step.order} style={{ minWidth: 0 }}>
                     {step.description}{" "}
                     {step.destructive && (
                       <span className="xv-badge xv-badge--warn ms-1">Destructive</span>
@@ -971,7 +977,7 @@ export function DeployView() {
           </div>
 
           <div className="col-lg-5">
-            <div className="xv-card p-2 px-3">
+            <div className="xv-card p-2 px-3 h-100 d-flex flex-column">
               <div className="small fw-semibold text-warning mb-2">
                 Destructive Changes ({plan.destructiveSummary.length})
               </div>
@@ -1136,15 +1142,17 @@ export function DeployView() {
       />
 
       {dryRunReport && (
-        <div className="xv-panel" aria-label="Windows engine dry-run output">
-          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <div className="xv-panel d-flex flex-column gap-3" aria-label="Windows engine execution output">
+          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
             <div className="xv-section-label mb-0">
               {selectedImage.osFamily === "linux"
                 ? "Linux Engine Dry-Run Output"
-                : "Windows Engine Dry-Run Output"}{" "}
+                : dryRunMode
+                  ? "Windows Engine Dry-Run Output"
+                  : "Windows Engine Execution Report"}{" "}
               — {dryRunReport.planId}
             </div>
-            <div className="d-flex gap-2">
+            <div className="d-flex flex-wrap gap-2">
               <span className="xv-badge xv-badge--safe">
                 Identity Revalidated: {dryRunReport.identityRevalidated ? "Yes" : "No"}
               </span>
@@ -1154,9 +1162,9 @@ export function DeployView() {
             </div>
           </div>
 
-          <div className="row g-3 align-items-start">
+          <div className="row g-3 align-items-stretch">
             <div className="col-lg-6" style={{ minWidth: 0 }}>
-              <div className="xv-card" style={{ minWidth: 0, overflow: "hidden" }}>
+              <div className="xv-card h-100" style={{ minWidth: 0, overflow: "hidden" }}>
                 <div className="small fw-semibold mb-2">
                   Allowlisted Command Queue ({dryRunReport.commands.length})
                 </div>
@@ -1192,84 +1200,97 @@ export function DeployView() {
             </div>
 
             <div className="col-lg-6" style={{ minWidth: 0 }}>
-              <div className="xv-card d-flex flex-column gap-3" style={{ minWidth: 0, overflow: "hidden" }}>
-                <div>
-                  <div className="d-flex justify-content-between align-items-center gap-2 mb-2">
-                    <div className="small fw-semibold mb-0">
-                      {selectedImage.osFamily === "linux"
-                        ? "Generated UUID-Based /etc/fstab"
-                        : "Generated GPT DiskPart Script"}
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-sm xv-btn-ghost py-0 px-2"
-                      style={{ fontSize: "0.72rem" }}
-                      onClick={() => {
-                        void navigator.clipboard
-                          ?.writeText(dryRunReport.diskpartScript)
-                          .then(() => {
-                            setScriptCopied(true);
-                            window.setTimeout(() => setScriptCopied(false), 1600);
-                          });
-                      }}
-                    >
-                      {scriptCopied ? "Copied" : "Copy Script"}
-                    </button>
+              <div className="xv-card h-100 d-flex flex-column" style={{ minWidth: 0, overflow: "hidden" }}>
+                <div className="d-flex justify-content-between align-items-center gap-2 mb-2">
+                  <div className="small fw-semibold mb-0">
+                    {selectedImage.osFamily === "linux"
+                      ? "Generated UUID-Based /etc/fstab"
+                      : "Generated GPT DiskPart Script"}
                   </div>
-                  <pre className="font-monospace xv-code-surface mb-0">
-                    {dryRunReport.diskpartScript}
-                  </pre>
+                  <button
+                    type="button"
+                    className="btn btn-sm xv-btn-ghost py-0 px-2"
+                    style={{ fontSize: "0.72rem" }}
+                    onClick={() => {
+                      void navigator.clipboard
+                        ?.writeText(dryRunReport.diskpartScript)
+                        .then(() => {
+                          setScriptCopied(true);
+                          window.setTimeout(() => setScriptCopied(false), 1600);
+                        });
+                    }}
+                  >
+                    {scriptCopied ? "Copied" : "Copy Script"}
+                  </button>
                 </div>
-
-                {dryRunReport.notes.length > 0 && (
-                  <div className="d-flex flex-column gap-2">
-                    <div className="xv-section-label mb-0">
-                      Execution Log Summary ({dryRunReport.notes.length})
-                    </div>
-                    {dryRunReport.notes.map((rawNote, idx) => {
-                      const entry = formatExecutionNote(rawNote);
-                      return (
-                        <div key={`${entry.stage}-${idx}`} className="xv-note-card">
-                          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
-                            <span className="small fw-semibold">{entry.title}</span>
-                            <span
-                              className={`xv-badge ${
-                                entry.severity === "pass"
-                                  ? "xv-badge--safe"
-                                  : entry.severity === "warn"
-                                    ? "xv-badge--warn"
-                                    : "xv-badge--info"
-                              }`}
-                            >
-                              {entry.severity.toUpperCase()}
-                            </span>
-                          </div>
-                          <div className="small xv-text-secondary" style={{ overflowWrap: "anywhere" }}>
-                            {entry.summary}
-                          </div>
-                          {entry.bullets.length > 0 && (
-                            <ul className="xv-note-bullets small xv-text-secondary mt-2 mb-0">
-                              {entry.bullets.map((b) => (
-                                <li key={b}>{b}</li>
-                              ))}
-                            </ul>
-                          )}
-                          {entry.raw.length > 0 && (
-                            <details className="xv-note-details mt-2">
-                              <summary className="small">View raw output</summary>
-                              <pre className="xv-note-raw font-monospace mb-0 mt-2">
-                                {entry.raw}
-                              </pre>
-                            </details>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+                <pre className="font-monospace xv-code-surface flex-grow-1 mb-0">
+                  {dryRunReport.diskpartScript}
+                </pre>
               </div>
             </div>
           </div>
+
+          {dryRunReport.notes.length > 0 && (
+            <div className="d-flex flex-column gap-2 pt-1">
+              <div className="xv-section-label mb-0">
+                Execution Log Summary ({dryRunReport.notes.length})
+              </div>
+              <div className="row g-2 row-cols-1 row-cols-md-2 row-cols-xl-3">
+                {dryRunReport.notes.map((rawNote, idx) => {
+                  const entry = formatExecutionNote(rawNote);
+                  const toneClass =
+                    entry.severity === "pass"
+                      ? "xv-note-card--pass"
+                      : entry.severity === "warn"
+                        ? "xv-note-card--warn"
+                        : "xv-note-card--info";
+                  return (
+                    <div key={`${entry.stage}-${idx}`} className="col" style={{ minWidth: 0 }}>
+                      <div className={`xv-note-card ${toneClass} h-100 d-flex flex-column`}>
+                        <div className="d-flex flex-nowrap justify-content-between align-items-center gap-2 mb-1">
+                          <span className="small fw-semibold text-truncate" title={entry.title}>
+                            {entry.title}
+                          </span>
+                          <span
+                            className={`xv-badge flex-shrink-0 ${
+                              entry.severity === "pass"
+                                ? "xv-badge--safe"
+                                : entry.severity === "warn"
+                                  ? "xv-badge--warn"
+                                  : "xv-badge--info"
+                            }`}
+                          >
+                            {entry.severity.toUpperCase()}
+                          </span>
+                        </div>
+                        <div
+                          className="small xv-text-secondary"
+                          style={{ overflowWrap: "anywhere", lineHeight: 1.38 }}
+                        >
+                          {entry.summary}
+                        </div>
+                        {entry.bullets.length > 0 && (
+                          <ul className="xv-note-bullets small xv-text-secondary mt-2 mb-0">
+                            {entry.bullets.map((b) => (
+                              <li key={b}>{b}</li>
+                            ))}
+                          </ul>
+                        )}
+                        {entry.raw.length > 0 && (
+                          <details className="xv-note-details mt-auto pt-2">
+                            <summary className="small">View raw output</summary>
+                            <pre className="xv-note-raw font-monospace mb-0 mt-2">
+                              {entry.raw}
+                            </pre>
+                          </details>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

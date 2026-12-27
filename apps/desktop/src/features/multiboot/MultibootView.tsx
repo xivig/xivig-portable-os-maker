@@ -856,7 +856,7 @@ export function MultibootView() {
                   : { label: "Not prepared", tone: "var(--xv-text-primary)" };
             return (
               <div className={needsSetup ? "col-12 col-lg-5" : "col-12"}>
-                <div className="xv-drive-spec-card">
+                <div className="xv-drive-spec-card h-100 d-flex flex-column">
                   <div className="d-flex align-items-center justify-content-between gap-2 pb-2 mb-1" style={{ borderBottom: "1px solid var(--xv-border-subtle)" }}>
                     <span className="xv-section-label mb-0">Drive Summary</span>
                     <div className="d-flex flex-wrap align-items-center gap-1">
@@ -945,7 +945,7 @@ export function MultibootView() {
 
           {needsSetup && (
             <div className={selectedDriveInfo ? "col-12 col-lg-7" : "col-12"}>
-              <div className="xv-mb-onboard">
+              <div className="xv-mb-onboard h-100 d-flex flex-column">
                 <div className="d-flex flex-wrap align-items-center gap-2 mb-2">
                   <span className="xv-dt-pill xv-dt-pill--info">GET STARTED</span>
                   <h2 className="h6 fw-bold xv-text-primary mb-0">

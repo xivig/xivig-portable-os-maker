@@ -122,31 +122,35 @@ export function RecoveryView() {
             </div>
           </div>
         ) : (
-          recoveryItems.map((s) => (
-            <div key={s.jobId} className="xv-card p-2 px-3">
-              <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
-                <div className="min-w-0">
-                  <span className="fw-semibold small">{s.targetModel}</span>{" "}
-                  <span className="font-monospace xv-text-secondary" style={{ fontSize: "0.74rem" }}>
-                    ({s.jobId})
-                  </span>
+          <div className="row g-2 row-cols-1 row-cols-lg-2">
+            {recoveryItems.map((s) => (
+              <div key={s.jobId} className="col" style={{ minWidth: 0 }}>
+                <div className="xv-card p-2 px-3 h-100 d-flex flex-column gap-1">
+                  <div className="d-flex flex-nowrap justify-content-between align-items-center gap-2">
+                    <div className="min-w-0 text-truncate">
+                      <span className="fw-semibold small">{s.targetModel}</span>{" "}
+                      <span className="font-monospace xv-text-secondary" style={{ fontSize: "0.74rem" }}>
+                        ({s.jobId})
+                      </span>
+                    </div>
+                    <span
+                      className={`xv-badge flex-shrink-0 ${
+                        s.diskMayBeModified ? "xv-badge--warn" : "xv-badge--safe"
+                      }`}
+                    >
+                      {s.diskMayBeModified ? "Disk May Be Modified" : "Disk Unmodified"}
+                    </span>
+                  </div>
+                  <div className="small fw-semibold xv-accent-text">
+                    Recommended: {s.recommendedAction}
+                  </div>
+                  <p className="xv-text-secondary mb-0" style={{ fontSize: "0.76rem", lineHeight: 1.35 }}>
+                    {s.explanation}
+                  </p>
                 </div>
-                <span
-                  className={`xv-badge ${
-                    s.diskMayBeModified ? "xv-badge--warn" : "xv-badge--safe"
-                  }`}
-                >
-                  {s.diskMayBeModified ? "Disk May Be Modified" : "Disk Unmodified"}
-                </span>
               </div>
-              <div className="small fw-semibold xv-accent-text">
-                Recommended: {s.recommendedAction}
-              </div>
-              <p className="xv-text-secondary mb-0" style={{ fontSize: "0.76rem", lineHeight: 1.35 }}>
-                {s.explanation}
-              </p>
-            </div>
-          ))
+            ))}
+          </div>
         )}
       </div>
     </div>

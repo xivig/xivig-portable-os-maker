@@ -1051,26 +1051,28 @@ export function CloneMigrateView() {
                     >
                       {tp.diskpartScript}
                     </pre>
-                    <div className="d-flex flex-column gap-1">
+                    <div className="row g-2 row-cols-1 row-cols-md-2">
                       {tp.commands.map((c, idx) => (
-                        <div key={`${c.stage}-${idx}`} className="xv-cmd-item">
-                          <div className="d-flex justify-content-between font-monospace fw-semibold">
-                            <span>
-                              {idx + 1}. {c.program}
-                            </span>
-                            <span
-                              className={`xv-badge ${
-                                c.destructive ? "xv-badge--warn" : "xv-badge--safe"
-                              }`}
+                        <div key={`${c.stage}-${idx}`} className="col" style={{ minWidth: 0 }}>
+                          <div className="xv-cmd-item h-100">
+                            <div className="d-flex justify-content-between align-items-center gap-2 font-monospace fw-semibold">
+                              <span className="text-truncate">
+                                {idx + 1}. {c.program}
+                              </span>
+                              <span
+                                className={`xv-badge flex-shrink-0 ${
+                                  c.destructive ? "xv-badge--warn" : "xv-badge--safe"
+                                }`}
+                              >
+                                {c.stage}
+                              </span>
+                            </div>
+                            <div
+                              className="font-monospace xv-text-secondary"
+                              style={{ fontSize: "0.72rem", overflowWrap: "anywhere" }}
                             >
-                              {c.stage}
-                            </span>
-                          </div>
-                          <div
-                            className="font-monospace xv-text-secondary"
-                            style={{ fontSize: "0.72rem", overflowWrap: "anywhere" }}
-                          >
-                            {c.args.join(" ")}
+                              {c.args.join(" ")}
+                            </div>
                           </div>
                         </div>
                       ))}
@@ -1199,38 +1201,40 @@ export function CloneMigrateView() {
             </div>
           </div>
 
-          <div className="d-flex flex-column gap-2">
+          <div className="row g-2 row-cols-1 row-cols-md-2">
             {report.outcomes.map((o) => (
-              <div key={o.planId} className="xv-card d-flex flex-column gap-1">
-                <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
-                  <span className="fw-semibold small">
-                    Disk {o.targetFingerprint.diskNumber}:{" "}
-                    {o.targetFingerprint.model}
-                  </span>
-                  <div className="d-flex gap-2 align-items-center">
-                    <span className="xv-badge xv-badge--info font-monospace">
-                      {o.allocatedLetters[0]}:/{o.allocatedLetters[1]}:/
-                      {o.allocatedLetters[2]}:
+              <div key={o.planId} className="col" style={{ minWidth: 0 }}>
+                <div className="xv-card h-100 d-flex flex-column gap-1">
+                  <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                    <span className="fw-semibold small">
+                      Disk {o.targetFingerprint.diskNumber}:{" "}
+                      {o.targetFingerprint.model}
                     </span>
-                    <span
-                      className={`xv-badge ${
-                        o.status === "completed"
-                          ? "xv-badge--safe"
-                          : "xv-badge--danger"
-                      }`}
-                    >
-                      {o.status}
-                    </span>
+                    <div className="d-flex gap-2 align-items-center">
+                      <span className="xv-badge xv-badge--info font-monospace">
+                        {o.allocatedLetters[0]}:/{o.allocatedLetters[1]}:/
+                        {o.allocatedLetters[2]}:
+                      </span>
+                      <span
+                        className={`xv-badge ${
+                          o.status === "completed"
+                            ? "xv-badge--safe"
+                            : "xv-badge--danger"
+                        }`}
+                      >
+                        {o.status}
+                      </span>
+                    </div>
                   </div>
+                  {o.error && (
+                    <div className="small text-danger font-monospace">{o.error}</div>
+                  )}
+                  {!o.error && o.outputs.length > 0 && (
+                    <div className="small xv-text-secondary font-monospace">
+                      {o.commandsRun.length} step(s) executed in {o.elapsedSeconds}s
+                    </div>
+                  )}
                 </div>
-                {o.error && (
-                  <div className="small text-danger font-monospace">{o.error}</div>
-                )}
-                {!o.error && o.outputs.length > 0 && (
-                  <div className="small xv-text-secondary font-monospace">
-                    {o.commandsRun.length} step(s) executed in {o.elapsedSeconds}s
-                  </div>
-                )}
               </div>
             ))}
           </div>

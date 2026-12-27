@@ -30,4 +30,26 @@ describe("formatExecutionNote", () => {
     expect(formatted.severity).toBe("warn");
     expect(formatted.title).toBe("WinRE Recovery (ReAgentC)");
   });
+
+  it("formats oobe-unattend, bootloader /offline mode, and cleanup-temp-letters cleanly", () => {
+    const oobe = formatExecutionNote(
+      "oobe-unattend: wrote Windows User Experience answer file to W:\\Windows\\Panther\\unattend.xml"
+    );
+    expect(oobe.title).toBe("Windows OOBE Answer File");
+    expect(oobe.severity).toBe("pass");
+    expect(oobe.summary).toContain("W:\\Windows\\Panther\\unattend.xml");
+
+    const mode = formatExecutionNote(
+      "configure-bootloader: target lacks EFI_EX\\bootmgfw_EX.efi; using /offline classic EFI mode"
+    );
+    expect(mode.title).toBe("UEFI Bootloader Mode (BCDBoot)");
+    expect(mode.severity).toBe("info");
+
+    const cleanup = formatExecutionNote(
+      "cleanup-temp-letters (hidden EFI S: & Recovery R:): Microsoft DiskPart version 10.0.26100.1150 DiskPart successfully removed the drive letter."
+    );
+    expect(cleanup.title).toBe("Temp Drive Letter Cleanup");
+    expect(cleanup.severity).toBe("pass");
+    expect(cleanup.summary).toBe("Unassigned temporary EFI S: & Recovery R:.");
+  });
 });

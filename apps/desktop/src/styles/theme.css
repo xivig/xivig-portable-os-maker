@@ -1675,11 +1675,29 @@ pre,
 
 .xv-note-card {
   padding: 0.7rem 0.85rem;
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--xv-surface-subtle);
   border: 1px solid var(--xv-border-subtle);
+  border-left: 3px solid var(--xv-border-subtle);
   min-width: 0;
   overflow: hidden;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.xv-note-card:hover {
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+}
+
+.xv-note-card--pass {
+  border-left-color: #16a34a;
+}
+
+.xv-note-card--warn {
+  border-left-color: #d97706;
+}
+
+.xv-note-card--info {
+  border-left-color: var(--xv-accent);
 }
 
 .xv-note-bullets {

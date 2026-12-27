@@ -119,33 +119,41 @@ export function SettingsView() {
 
       <div className="xv-panel p-2 px-3 d-flex flex-column gap-2">
         <div className="xv-section-label mb-0">Safety Policies</div>
-        <div className="xv-cmd-item py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
-          <div>
-            <div className="fw-semibold small">Dry-Run Default &amp; Explicit Approval</div>
-            <div className="xv-text-secondary" style={{ fontSize: "0.75rem" }}>
-              Typed confirmation (<code>ERASE DISK N</code>) + identity revalidation.
+        <div className="row g-2 row-cols-1 row-cols-md-3">
+          <div className="col" style={{ minWidth: 0 }}>
+            <div className="xv-cmd-item py-2 px-3 h-100 d-flex flex-column gap-2">
+              <div className="d-flex justify-content-between align-items-center gap-2">
+                <div className="fw-semibold small">Dry-Run Default &amp; Approval</div>
+                <span className="xv-badge xv-badge--safe flex-shrink-0">Enforced On</span>
+              </div>
+              <div className="xv-text-secondary" style={{ fontSize: "0.75rem" }}>
+                Typed confirmation (<code>ERASE DISK N</code>) + identity revalidation.
+              </div>
             </div>
           </div>
-          <span className="xv-badge xv-badge--safe">Enforced On</span>
-        </div>
-        <div className="xv-cmd-item py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
-          <div>
-            <div className="fw-semibold small">Host System Disk Hard-Block</div>
-            <div className="xv-text-secondary" style={{ fontSize: "0.75rem" }}>
-              Blocks OS / boot / protected volumes from destructive writes.
+          <div className="col" style={{ minWidth: 0 }}>
+            <div className="xv-cmd-item py-2 px-3 h-100 d-flex flex-column gap-2">
+              <div className="d-flex justify-content-between align-items-center gap-2">
+                <div className="fw-semibold small">Host System Disk Hard-Block</div>
+                <span className="xv-badge xv-badge--safe flex-shrink-0">Locked On</span>
+              </div>
+              <div className="xv-text-secondary" style={{ fontSize: "0.75rem" }}>
+                Blocks OS / boot / protected volumes from destructive writes.
+              </div>
             </div>
           </div>
-          <span className="xv-badge xv-badge--safe">Locked On</span>
-        </div>
-        <div className="xv-cmd-item py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
-          <div>
-            <div className="fw-semibold small">Allowlisted Privileged Binaries</div>
-            <div className="xv-text-secondary" style={{ fontSize: "0.75rem" }}>
-              Scoped to <code>diskpart</code>, <code>dism</code>, <code>bcdboot</code>,{" "}
-              <code>reagentc</code>, <code>robocopy</code> &amp; pinned <code>Ventoy2Disk</code>.
+          <div className="col" style={{ minWidth: 0 }}>
+            <div className="xv-cmd-item py-2 px-3 h-100 d-flex flex-column gap-2">
+              <div className="d-flex justify-content-between align-items-center gap-2">
+                <div className="fw-semibold small">Allowlisted Privileged Binaries</div>
+                <span className="xv-badge xv-badge--info flex-shrink-0">Verified</span>
+              </div>
+              <div className="xv-text-secondary" style={{ fontSize: "0.75rem" }}>
+                Scoped to <code>diskpart</code>, <code>dism</code>, <code>bcdboot</code>,{" "}
+                <code>reagentc</code>, <code>robocopy</code> &amp; pinned <code>Ventoy2Disk</code>.
+              </div>
             </div>
           </div>
-          <span className="xv-badge xv-badge--info">Verified</span>
         </div>
       </div>
     </div>
