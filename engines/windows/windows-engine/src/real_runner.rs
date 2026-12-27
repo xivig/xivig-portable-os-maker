@@ -1127,7 +1127,7 @@ impl RealWindowsCommandRunner {
         let stdout = child.stdout.take();
 
         let stop_flag = AtomicBool::new(false);
-        let last_lines = std::thread::scope(|scope| {
+        let (last_lines, robo_errors, robo_error_overflow) = std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<(ProgressUpdate, Option<String>)>();
 
             let stdout_tx = tx.clone();
@@ -1275,9 +1275,18 @@ impl RealWindowsCommandRunner {
             drop(tx);
 
             let mut collected: Vec<String> = Vec::new();
+            let mut err_lines: Vec<String> = Vec::new();
+            let mut err_overflow = false;
             while let Ok((update, line_opt)) = rx.recv() {
                 on_progress(update);
                 if let Some(line) = line_opt {
+                    if allowed == AllowedBinary::Robocopy && line.contains("ERROR ") {
+                        if err_lines.len() < 512 {
+                            err_lines.push(line.clone());
+                        } else {
+                            err_overflow = true;
+                        }
+                    }
                     collected.push(line);
                     if collected.len() > 24 {
                         collected.remove(0);
@@ -1289,7 +1298,7 @@ impl RealWindowsCommandRunner {
             if let Some(h) = monitor_handle {
                 let _ = h.join();
             }
-            collected
+            (collected, err_lines, err_overflow)
         });
 
         let status = child.wait().map_err(|e| {
@@ -1317,13 +1326,31 @@ impl RealWindowsCommandRunner {
         }
 
         let code = status.code().unwrap_or(-1);
+        let tail = last_lines.join("\n");
+        let benign_appexec_skipped =
+            if allowed == AllowedBinary::Robocopy && matches!(code, 8..=11) && !robo_error_overflow
+            {
+                only_benign_appexeclink_failures(&robo_errors, &last_lines)
+            } else {
+                None
+            };
         let ok = match allowed {
-            AllowedBinary::Robocopy => (0..=7).contains(&code),
+            AllowedBinary::Robocopy => (0..=7).contains(&code) || benign_appexec_skipped.is_some(),
             _ => status.success(),
         };
 
-        let tail = last_lines.join("\n");
         if !ok {
+            let first_errs = if allowed == AllowedBinary::Robocopy && !robo_errors.is_empty() {
+                let preview = robo_errors
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                format!(" [First errors: {preview}]")
+            } else {
+                String::new()
+            };
             let hint = if allowed == AllowedBinary::Robocopy
                 && (code >= 8
                     || tail.contains("being used by another process")
@@ -1334,18 +1361,26 @@ impl RealWindowsCommandRunner {
                 ""
             };
             return Err(PortableOsError::StorageReadError(format!(
-                "`{}` failed (exit {code}): {} {}{hint}",
+                "`{}` failed (exit {code}): {} {}{first_errs}{hint}",
                 cmd.program,
                 stderr.trim(),
                 tail
             )));
         }
 
+        let complete_msg = if let Some(skipped) = benign_appexec_skipped {
+            format!(
+                "Completed {} (exit {code}; skipped {skipped} AppX execution alias reparse stub(s) in AppData\\Local\\Microsoft\\WindowsApps)",
+                cmd.program
+            )
+        } else {
+            format!("Completed {} (exit {code})", cmd.program)
+        };
         on_progress(ProgressUpdate {
             stage: cmd.stage.clone(),
             program: cmd.program.clone(),
             stage_percent: Some(100.0),
-            message: format!("Completed {} (exit {code})", cmd.program),
+            message: complete_msg,
         });
 
         Ok(if tail.is_empty() {
@@ -1353,6 +1388,56 @@ impl RealWindowsCommandRunner {
         } else {
             tail
         })
+    }
+}
+
+/// Parses the `FAILED` file count (column 5 of 6) from Robocopy's `Files :` summary line.
+fn parse_robocopy_failed_count(lines: &[String]) -> Option<usize> {
+    for line in lines.iter().rev() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("Files :")
+            .or_else(|| trimmed.strip_prefix("files :"))
+        else {
+            continue;
+        };
+        let cols: Vec<usize> = rest
+            .split_whitespace()
+            .filter_map(|tok| tok.replace(',', "").parse::<usize>().ok())
+            .collect();
+        if cols.len() >= 5 {
+            return Some(cols[4]);
+        }
+    }
+    None
+}
+
+/// Returns `true` ONLY for Windows AppX execution alias reparse-point stub failures
+/// (`ERROR 1920` / `0x00000780`) inside `\AppData\Local\Microsoft\WindowsApps\`.
+fn is_benign_appexeclink_error_line(line: &str) -> bool {
+    let has_1920 = line.contains("ERROR 1920") || line.contains("0x00000780");
+    let lower = line.to_ascii_lowercase();
+    let in_user_windows_apps = lower.contains(r"\appdata\local\microsoft\windowsapps\");
+    has_1920 && in_user_windows_apps
+}
+
+/// If EVERY single Robocopy failure is a benign AppX execution alias stub (`ERROR 1920` inside
+/// `\AppData\Local\Microsoft\WindowsApps\`) and zero failures were truncated, returns `Some(count)`.
+fn only_benign_appexeclink_failures(
+    error_lines: &[String],
+    summary_lines: &[String],
+) -> Option<usize> {
+    let failed = parse_robocopy_failed_count(summary_lines)?;
+    if failed == 0 || error_lines.len() != failed {
+        return None;
+    }
+    if error_lines
+        .iter()
+        .all(|l| is_benign_appexeclink_error_line(l))
+    {
+        Some(failed)
+    } else {
+        None
     }
 }
 
@@ -1619,5 +1704,40 @@ mod tests {
         cancel.cancel();
         assert!(cancel.is_cancelled());
         assert!(cancel.was_destructive_interrupted());
+    }
+
+    #[test]
+    fn allows_only_exact_appexeclink_error_1920_failures() {
+        let summary = vec![
+            "   Files :    157116    157074         4         0         2         0".to_string(),
+            "   Bytes :   30.879 g  25.942 g   4.937 g         0         0         0".to_string(),
+        ];
+        let benign = vec![
+            r"2026/12/28 08:10:24 ERROR 1920 (0x00000780) Copying File C:\Users\ABCD\AppData\Local\Temp\xivig-vss-1\Users\defaultuser0\AppData\Local\Microsoft\WindowsApps\MicrosoftWindows.Client.Core_cw5n1h2txyewy\ShellMcpServers.Packaging.exe The file cannot be accessed by the system.".to_string(),
+            r"2026/12/28 08:15:16 ERROR 1920 (0x00000780) Copying File C:\Users\ABCD\AppData\Local\Temp\xivig-vss-1\Windows\System32\config\systemprofile\AppData\Local\Microsoft\WindowsApps\ActionsMcpHost.exe The file cannot be accessed by the system.".to_string(),
+        ];
+        assert_eq!(only_benign_appexeclink_failures(&benign, &summary), Some(2));
+
+        // Truncated/mismatched error count MUST fail closed.
+        assert_eq!(
+            only_benign_appexeclink_failures(&benign[..1], &summary),
+            None
+        );
+
+        // Any ERROR 32 or file outside AppData\Local\Microsoft\WindowsApps MUST fail closed.
+        let mixed = vec![
+            benign[0].clone(),
+            r"2026/12/28 08:16:00 ERROR 32 (0x00000020) Copying File C:\Windows\System32\config\SYSTEM".to_string(),
+        ];
+        assert_eq!(only_benign_appexeclink_failures(&mixed, &summary), None);
+
+        let prog_files = vec![
+            benign[0].clone(),
+            r"2026/12/28 08:16:00 ERROR 1920 (0x00000780) Copying File C:\Program Files\WindowsApps\Pkg\App.exe".to_string(),
+        ];
+        assert_eq!(
+            only_benign_appexeclink_failures(&prog_files, &summary),
+            None
+        );
     }
 }

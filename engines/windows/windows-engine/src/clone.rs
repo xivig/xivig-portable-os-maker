@@ -1115,23 +1115,116 @@ fn is_valid_vss_mount_path(path: &std::path::Path) -> bool {
         .is_some_and(|name| name.starts_with("xivig-vss-"))
 }
 
+/// Parses `robocopy.exe /L /B /BYTES /NJH /NJS /NP /NDL` output into `UPPER_NAME -> size_bytes`.
+fn parse_robocopy_list_hive_sizes(stdout: &str) -> std::collections::BTreeMap<String, u64> {
+    let mut out = std::collections::BTreeMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        // Format: "New File\t<bytes>\t<full_path>" or "*EXTRA File..." (ignore extras).
+        let Some(rest) = trimmed.strip_prefix("New File") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() >= 2 {
+            if let Ok(size) = parts[0].replace(',', "").parse::<u64>() {
+                let name = parts[1..].join(" ");
+                let base = name
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&name)
+                    .trim()
+                    .to_ascii_uppercase();
+                if !base.is_empty() {
+                    out.insert(base, size);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn probe_hives_via_robocopy_backup_list(
+    config_dir: &std::path::Path,
+    hives: &[&str],
+) -> std::collections::BTreeMap<String, u64> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let dummy_dst = std::env::temp_dir().join(format!(
+        "xivig-hive-probe-nonexistent-{}",
+        std::process::id()
+    ));
+    let mut args = vec![
+        config_dir.to_string_lossy().to_string(),
+        dummy_dst.to_string_lossy().to_string(),
+    ];
+    for h in hives {
+        args.push((*h).to_string());
+    }
+    args.extend(
+        [
+            "/L", "/B", "/BYTES", "/NJH", "/NJS", "/NP", "/NDL", "/R:0", "/W:0",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let exe = std::path::PathBuf::from(system_root)
+        .join("System32")
+        .join("robocopy.exe");
+    match std::process::Command::new(exe)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) => parse_robocopy_list_hive_sizes(&String::from_utf8_lossy(&out.stdout)),
+        Err(_) => std::collections::BTreeMap::new(),
+    }
+}
+
 fn verify_critical_windows_hives(os_letter: char) -> Result<(), PortableOsError> {
     let config_dir = std::path::PathBuf::from(format!(r"{os_letter}:\Windows\System32\config"));
     let required = ["SYSTEM", "SOFTWARE", "SAM", "SECURITY", "DEFAULT"];
-    let mut missing = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    let mut access_denied: Vec<&str> = Vec::new();
     for hive in required {
         let p = config_dir.join(hive);
-        let ok = std::fs::metadata(&p)
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false);
-        if !ok {
-            missing.push(hive);
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_file() && m.len() > 0 => {}
+            Ok(m) if m.len() == 0 => problems.push(format!("{hive} (empty 0 bytes)")),
+            Ok(_) => problems.push(format!("{hive} (not a regular file)")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                problems.push(format!("{hive} (missing)"))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                access_denied.push(hive);
+            }
+            Err(e) => problems.push(format!("{hive} ({e})")),
         }
     }
-    if !missing.is_empty() {
+    #[cfg(windows)]
+    if !access_denied.is_empty() {
+        let backup_sizes = probe_hives_via_robocopy_backup_list(&config_dir, &access_denied);
+        for hive in access_denied {
+            match backup_sizes.get(&hive.to_ascii_uppercase()).copied() {
+                Some(0) => problems.push(format!("{hive} (empty 0 bytes)")),
+                Some(_) => {}
+                None => problems.push(format!(
+                    "{hive} (access denied; backup probe did not confirm presence)"
+                )),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    for hive in access_denied {
+        problems.push(format!("{hive} (access denied)"));
+    }
+    if !problems.is_empty() {
         return Err(PortableOsError::SafetyViolation(format!(
-            "OS Migration verification failed on {os_letter}:\\: missing or empty critical Windows Registry hive(s): {}. Target volume is not bootable.",
-            missing.join(", ")
+            "OS Migration verification failed on {os_letter}:\\: critical Windows Registry hive check failed: {}.",
+            problems.join(", ")
         )));
     }
     Ok(())
@@ -2338,5 +2431,15 @@ mod tests {
         let mut forged_dev = rec;
         forged_dev.device_object = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy99".to_string();
         assert!(!verify_vss_record_authentic(&key_a, &forged_dev));
+
+        // Backup-mode robocopy /L /B hive listing parser.
+        let sample = "\t    New File  \t\t12345678\tW:\\Windows\\System32\\config\\SYSTEM\r\n\
+                      \t    New File  \t\t87654321\tW:\\Windows\\System32\\config\\SOFTWARE\r\n\
+                      \t    New File  \t\t0\tW:\\Windows\\System32\\config\\DEFAULT\r\n";
+        let sizes = parse_robocopy_list_hive_sizes(sample);
+        assert_eq!(sizes.get("SYSTEM"), Some(&12_345_678));
+        assert_eq!(sizes.get("SOFTWARE"), Some(&87_654_321));
+        assert_eq!(sizes.get("DEFAULT"), Some(&0));
+        assert_eq!(sizes.get("SAM"), None);
     }
 }
