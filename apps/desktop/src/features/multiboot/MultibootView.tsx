@@ -822,7 +822,7 @@ export function MultibootView() {
 
       {/* Drive Details Spec Card (left) + GET STARTED Onboarding Card (right) */}
       {multibootSubTab === "bootloader" && (selectedDriveInfo || needsSetup) && (
-        <div className="row g-3 align-items-stretch">
+        <div className="row g-3 align-items-start">
           {selectedDriveInfo && (() => {
             const usedGb = selectedDriveInfo.usedBytes / 1024 ** 3;
             const totalGb = selectedDriveInfo.sizeBytes / 1024 ** 3;
@@ -838,7 +838,7 @@ export function MultibootView() {
                   : { label: "Not prepared", tone: "var(--xv-text-primary)" };
             return (
               <div className={needsSetup ? "col-12 col-lg-5" : "col-12 col-lg-6"}>
-                <div className="xv-drive-spec-card h-100 justify-content-between">
+                <div className="xv-drive-spec-card">
                   <div className="d-flex flex-column gap-2">
                     <div className="d-flex align-items-center justify-content-between gap-2 pb-2 mb-1" style={{ borderBottom: "1px solid var(--xv-border-subtle)" }}>
                       <span className="xv-section-label mb-0">Drive Summary</span>

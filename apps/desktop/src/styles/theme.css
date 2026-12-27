@@ -1868,7 +1868,7 @@ pre,
 
 .xv-drive-spec-row {
   display: grid;
-  grid-template-columns: 78px minmax(0, 1fr);
+  grid-template-columns: 82px minmax(0, 1fr);
   gap: 0.65rem;
   align-items: start;
   font-size: 0.84rem;
@@ -1881,7 +1881,8 @@ pre,
 
 .xv-drive-spec-val {
   color: var(--xv-text-primary);
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 [data-bs-theme="dark"] .xv-mb-warn-bar {
