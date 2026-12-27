@@ -138,9 +138,15 @@ export function Sidebar() {
   const toggleParentMenu = (id: "multiboot" | "backup") => {
     if (activeSection !== id) {
       setActiveSection(id);
-      setExpandedMenus((prev) => ({ ...prev, [id]: true }));
+      setExpandedMenus({
+        multiboot: id === "multiboot",
+        backup: id === "backup",
+      });
     } else {
-      setExpandedMenus((prev) => ({ ...prev, [id]: !prev[id] }));
+      setExpandedMenus((prev) => ({
+        multiboot: id === "multiboot" ? !prev.multiboot : false,
+        backup: id === "backup" ? !prev.backup : false,
+      }));
     }
   };
 
