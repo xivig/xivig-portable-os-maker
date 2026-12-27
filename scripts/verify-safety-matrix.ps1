@@ -42,8 +42,8 @@ if ($vsDev) {
 }
 
 $rustCmd = "${cmdPrefix}cargo fmt --all -- --check && " +
-    "cargo test ${offlineFlag}-p portableos-core -p portableos-models -p portableos-security -p portableos-recovery -p portableos-verification -p portableos-database -p windows-engine -p xivig-os-worker && " +
-    "cargo clippy ${offlineFlag}-p portableos-core -p portableos-models -p portableos-security -p portableos-recovery -p windows-engine -p xivig-os-worker -p xivig-os-studio-desktop --all-targets -- -D warnings && " +
+    "cargo test ${offlineFlag}-p portableos-core -p portableos-models -p portableos-security -p portableos-recovery -p portableos-verification -p portableos-database -p portableos-win-raw-handle-id -p windows-engine -p xivig-os-worker && " +
+    "cargo clippy ${offlineFlag}-p portableos-core -p portableos-models -p portableos-security -p portableos-recovery -p portableos-win-raw-handle-id -p windows-engine -p xivig-os-worker -p xivig-os-studio-desktop --all-targets -- -D warnings && " +
     "cargo check ${offlineFlag}-p xivig-os-worker -p xivig-os-studio-desktop --no-default-features && " +
     "cargo check ${offlineFlag}-p xivig-os-worker -p xivig-os-studio-desktop --features experimental-destructive-tools"
 

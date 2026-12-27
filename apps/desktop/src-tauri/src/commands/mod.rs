@@ -48,7 +48,7 @@ use windows_engine::{
     init_multiboot_layout_root, inspect_restore_transaction, inspect_zip_backup,
     multiboot_categories, normalize_clone_plan_for_digest, preview_restore_conflicts,
     read_restore_tx_metadata, recover_restore_transaction, remove_multiboot_image_root,
-    restore_drive_backup_root_with_binding_and_anchor, run_multi_clone_migration_dry_run,
+    restore_drive_backup_root_with_two_phase_anchor, run_multi_clone_migration_dry_run,
     run_raw_disk_clone_dry_run, run_windows_deployment_dry_run,
     scan_incomplete_restore_transactions, scan_multiboot_root,
     validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
@@ -2995,27 +2995,53 @@ fn load_or_create_anchor_key() -> Result<[u8; 32], PortableOsError> {
 }
 
 fn compute_anchor_mac(key: &[u8; 32], anchor: &RestoreTxAnchor) -> String {
-    let payload = format!(
-        "xv-rst-anchor-v2|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        anchor.operation_id,
-        anchor.tx_dir_name,
-        anchor.seq,
-        anchor.state,
-        anchor.target_root,
-        anchor.disk_unique_id,
-        anchor.meta_sha256.to_ascii_lowercase(),
-        anchor.journal_sha256.to_ascii_lowercase(),
-        anchor.created_utc
-    );
+    let payload = match anchor.pending_journal_sha256.as_deref() {
+        Some(pending) => format!(
+            "xv-rst-anchor-v3|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            anchor.operation_id,
+            anchor.tx_dir_name,
+            anchor.seq,
+            anchor.state,
+            anchor.target_root,
+            anchor.disk_unique_id,
+            anchor.meta_sha256.to_ascii_lowercase(),
+            anchor.journal_sha256.to_ascii_lowercase(),
+            pending.to_ascii_lowercase(),
+            anchor.created_utc
+        ),
+        None => format!(
+            "xv-rst-anchor-v2|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            anchor.operation_id,
+            anchor.tx_dir_name,
+            anchor.seq,
+            anchor.state,
+            anchor.target_root,
+            anchor.disk_unique_id,
+            anchor.meta_sha256.to_ascii_lowercase(),
+            anchor.journal_sha256.to_ascii_lowercase(),
+            anchor.created_utc
+        ),
+    };
     portableos_core::hmac_sha256_hex(key, payload.as_bytes())
 }
 
-/// HMAC-authenticated off-volume anchor binding `tx-meta.json`, `journal.jsonl`, `tx_dir_name`,
-/// and monotonic lifecycle `seq`/`state` outside the destination volume (P0-1, P0-2, P1-11).
+/// Outcome of verifying a restore transaction against its HMAC-authenticated off-volume anchors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnchorVerifyOutcome {
+    /// Live `journal.jsonl` matched the anchor's committed `journal_sha256`.
+    Committed,
+    /// Crash occurred between WAL flush (Phase B) and anchor commit (Phase C): live
+    /// `journal.jsonl` matched the anchor's HMAC-authenticated `pending_journal_sha256`.
+    PendingReconciled,
+}
+
+/// HMAC-authenticated off-volume anchor binding `tx-meta.json`, `journal.jsonl`, optional
+/// two-phase `pending_journal_sha256`, `tx_dir_name`, and monotonic lifecycle `seq`/`state`
+/// outside the destination volume (P0-1, P0-2, P1-11, Rev 12 two-phase protocol).
 ///
 /// NOTE: Pure safe Rust (`unsafe_code = "forbid"`) enforces explicit Windows ACLs via `icacls`
 /// and rejects symlinks/reparse points. Full machine/worker-isolated DPAPI key sealing requires
-/// elevating anchor custody into the privileged worker service boundary.
+/// elevating anchor custody into a `SYSTEM`-only privileged Windows Service boundary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RestoreTxAnchor {
@@ -3030,6 +3056,8 @@ struct RestoreTxAnchor {
     disk_unique_id: String,
     meta_sha256: String,
     journal_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_journal_sha256: Option<String>,
     created_utc: String,
     mac_hex: String,
 }
@@ -3169,23 +3197,14 @@ fn persist_restore_tx_anchor(mut anchor: RestoreTxAnchor) -> Result<(), Portable
     Ok(())
 }
 
-fn verify_restore_tx_anchor(
+fn verify_anchor_records(
+    key: &[u8; 32],
+    records: &[RestoreTxAnchor],
     operation_id: &str,
     tx_dir_name: &str,
     live_meta_sha256: &str,
     live_journal_sha256: &str,
-) -> Result<(), PortableOsError> {
-    let key_path = restore_tx_anchor_key_path();
-    reject_reparse_path(&key_path, "anchor key")?;
-    if !key_path.is_file() {
-        return Err(PortableOsError::SafetyViolation(
-            "RecoveryRequired: off-volume anchor key missing — refusing unauthenticated recovery."
-                .to_string(),
-        ));
-    }
-    let key = load_or_create_anchor_key()?;
-    let path = restore_tx_anchors_path();
-    let records = load_anchor_records(&path)?;
+) -> Result<AnchorVerifyOutcome, PortableOsError> {
     if records.is_empty() {
         return Err(PortableOsError::SafetyViolation(format!(
             "RecoveryRequired: off-volume restore anchor log missing/empty for `{operation_id}`."
@@ -3204,7 +3223,7 @@ fn verify_restore_tx_anchor(
     let mut prev_seq = 0u64;
     let mut prev_state: Option<&str> = None;
     for anchor in &matching {
-        let expected_mac = compute_anchor_mac(&key, anchor);
+        let expected_mac = compute_anchor_mac(key, anchor);
         if !portableos_core::constant_time_eq(
             &expected_mac.to_ascii_lowercase(),
             &anchor.mac_hex.trim().to_ascii_lowercase(),
@@ -3258,15 +3277,45 @@ fn verify_restore_tx_anchor(
             "RecoveryRequired: `tx-meta.json` SHA-256 does not match authenticated anchor for `{operation_id}`."
         )));
     }
-    if !portableos_core::constant_time_eq(
-        &latest.journal_sha256.to_ascii_lowercase(),
-        &live_journal_sha256.to_ascii_lowercase(),
-    ) {
-        return Err(PortableOsError::SafetyViolation(format!(
-            "RecoveryRequired: `journal.jsonl` SHA-256 does not match authenticated anchor for `{operation_id}` (journal tampering detected)."
-        )));
+    let live_j = live_journal_sha256.to_ascii_lowercase();
+    if portableos_core::constant_time_eq(&latest.journal_sha256.to_ascii_lowercase(), &live_j) {
+        return Ok(AnchorVerifyOutcome::Committed);
     }
-    Ok(())
+    if let Some(pending) = latest.pending_journal_sha256.as_deref() {
+        if portableos_core::constant_time_eq(&pending.to_ascii_lowercase(), &live_j) {
+            return Ok(AnchorVerifyOutcome::PendingReconciled);
+        }
+    }
+    Err(PortableOsError::SafetyViolation(format!(
+        "RecoveryRequired: `journal.jsonl` SHA-256 does not match authenticated anchor (or pre-authorized two-phase pending digest) for `{operation_id}` (journal tampering detected)."
+    )))
+}
+
+fn verify_restore_tx_anchor(
+    operation_id: &str,
+    tx_dir_name: &str,
+    live_meta_sha256: &str,
+    live_journal_sha256: &str,
+) -> Result<AnchorVerifyOutcome, PortableOsError> {
+    let key_path = restore_tx_anchor_key_path();
+    reject_reparse_path(&key_path, "anchor key")?;
+    if !key_path.is_file() {
+        return Err(PortableOsError::SafetyViolation(
+            "RecoveryRequired: off-volume anchor key missing — refusing unauthenticated recovery."
+                .to_string(),
+        ));
+    }
+    let key = load_or_create_anchor_key()?;
+    let path = restore_tx_anchors_path();
+    let records = load_anchor_records(&path)?;
+    verify_anchor_records(
+        &key,
+        &records,
+        operation_id,
+        tx_dir_name,
+        live_meta_sha256,
+        live_journal_sha256,
+    )
 }
 
 /// Discovered incomplete restore transaction surfaced to the UI on startup.
@@ -3640,6 +3689,7 @@ pub async fn restore_drive_backup(
                                tx_dir_name: &str,
                                meta_sha: &str,
                                journal_sha: &str,
+                               pending_journal_sha: Option<&str>,
                                state: &str|
          -> Result<(), PortableOsError> {
             persist_restore_tx_anchor(RestoreTxAnchor {
@@ -3651,6 +3701,7 @@ pub async fn restore_drive_backup(
                 disk_unique_id: meta.disk_unique_id.clone(),
                 meta_sha256: meta_sha.to_string(),
                 journal_sha256: journal_sha.to_string(),
+                pending_journal_sha256: pending_journal_sha.map(str::to_string),
                 created_utc: sample_timestamp_utc(),
                 mac_hex: String::new(),
             })?;
@@ -3662,7 +3713,7 @@ pub async fn restore_drive_backup(
             ));
             Ok(())
         };
-        let result = restore_drive_backup_root_with_binding_and_anchor(
+        let result = restore_drive_backup_root_with_two_phase_anchor(
             std::path::Path::new(zip_path.trim()),
             &root,
             verify,
@@ -3699,6 +3750,7 @@ pub async fn restore_drive_backup(
                             disk_unique_id: meta.disk_unique_id,
                             meta_sha256: meta_sha,
                             journal_sha256: journal_sha,
+                            pending_journal_sha256: None,
                             created_utc: sample_timestamp_utc(),
                             mac_hex: String::new(),
                         })?;
@@ -3821,6 +3873,7 @@ mod tests {
             disk_unique_id: "UID-1".to_string(),
             meta_sha256: "a".repeat(64),
             journal_sha256: "b".repeat(64),
+            pending_journal_sha256: None,
             created_utc: "unix:1700000000".to_string(),
             mac_hex: String::new(),
         };
@@ -3897,6 +3950,112 @@ mod tests {
         rec_req.seq = 2;
         rec_req.state = "recovery-required".to_string();
         assert!(validate_anchor_lifecycle_append(&[anchor], &rec_req).is_ok());
+    }
+
+    #[test]
+    fn two_phase_anchor_reconciles_exact_wal_crash_window_and_blocks_tamper() {
+        let key = [0x42u8; 32];
+        let meta_sha = "a".repeat(64);
+        let j_prev = "1".repeat(64);
+        let j_next = "2".repeat(64);
+        let j_tampered = "f".repeat(64);
+
+        // Phase A (prepare): commits prev digest while HMAC-authorizing exact pending digest.
+        let mut prepared = RestoreTxAnchor {
+            operation_id: "rst-2p".to_string(),
+            tx_dir_name: ".xivig-restore-tx-2p".to_string(),
+            seq: 1,
+            state: "active".to_string(),
+            target_root: r"E:\".to_string(),
+            disk_unique_id: "UID-2P".to_string(),
+            meta_sha256: meta_sha.clone(),
+            journal_sha256: j_prev.clone(),
+            pending_journal_sha256: Some(j_next.clone()),
+            created_utc: "unix:1700000100".to_string(),
+            mac_hex: String::new(),
+        };
+        prepared.mac_hex = compute_anchor_mac(&key, &prepared);
+
+        // Crash before Phase B WAL flush -> matches committed `j_prev`.
+        assert_eq!(
+            verify_anchor_records(
+                &key,
+                &[prepared.clone()],
+                "rst-2p",
+                ".xivig-restore-tx-2p",
+                &meta_sha,
+                &j_prev
+            )
+            .unwrap(),
+            AnchorVerifyOutcome::Committed
+        );
+
+        // Crash AFTER Phase B WAL flush, BEFORE Phase C anchor commit -> matches pending `j_next`.
+        assert_eq!(
+            verify_anchor_records(
+                &key,
+                &[prepared.clone()],
+                "rst-2p",
+                ".xivig-restore-tx-2p",
+                &meta_sha,
+                &j_next
+            )
+            .unwrap(),
+            AnchorVerifyOutcome::PendingReconciled
+        );
+
+        // Any tampered / truncated / inserted WAL digest MUST fail closed.
+        assert!(verify_anchor_records(
+            &key,
+            &[prepared.clone()],
+            "rst-2p",
+            ".xivig-restore-tx-2p",
+            &meta_sha,
+            &j_tampered
+        )
+        .is_err());
+
+        // Tampering pending_journal_sha256 without key MUST break v3 HMAC.
+        let mut forged_pending = prepared.clone();
+        forged_pending.pending_journal_sha256 = Some(j_tampered.clone());
+        assert!(verify_anchor_records(
+            &key,
+            &[forged_pending],
+            "rst-2p",
+            ".xivig-restore-tx-2p",
+            &meta_sha,
+            &j_tampered
+        )
+        .is_err());
+
+        // Phase C (commit): advances journal_sha256 to j_next and clears pending.
+        let mut committed = prepared.clone();
+        committed.seq = 2;
+        committed.journal_sha256 = j_next.clone();
+        committed.pending_journal_sha256 = None;
+        committed.mac_hex = compute_anchor_mac(&key, &committed);
+        assert_eq!(
+            verify_anchor_records(
+                &key,
+                &[prepared.clone(), committed.clone()],
+                "rst-2p",
+                ".xivig-restore-tx-2p",
+                &meta_sha,
+                &j_next
+            )
+            .unwrap(),
+            AnchorVerifyOutcome::Committed
+        );
+        // Rolling journal back to `j_prev` after Phase C MUST fail closed!
+        assert!(verify_anchor_records(
+            &key,
+            &[prepared, committed],
+            "rst-2p",
+            ".xivig-restore-tx-2p",
+            &meta_sha,
+            &j_prev
+        )
+        .is_err());
     }
 
     #[cfg(windows)]

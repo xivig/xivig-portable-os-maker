@@ -55,6 +55,67 @@ pub struct DiskSectorGeometry {
     pub physical_sector_size: u64,
 }
 
+/// Verifies that hardware identity and geometry read **directly from an already-opened Win32
+/// handle** (`IOCTL_STORAGE_GET_DEVICE_NUMBER`, `IOCTL_DISK_GET_LENGTH_INFO`, alignment/geometry,
+/// serial, and GPT Disk ID) match the approved disk fingerprint and sector geometry.
+pub fn verify_opened_handle_identity(
+    role: &str,
+    opened: &portableos_win_raw_handle_id::OpenedDiskIdentity,
+    approved_fp: &DiskFingerprint,
+    approved_geom: DiskSectorGeometry,
+) -> Result<(), PortableOsError> {
+    if opened.device_number != approved_fp.disk_number {
+        return Err(PortableOsError::DiskIdentityMismatch(format!(
+            "Opened {role} handle resolved to physical Disk {}, but approved plan expected Disk {}. Possible device reassignment race — aborting before write.",
+            opened.device_number, approved_fp.disk_number
+        )));
+    }
+    if opened.capacity_bytes != approved_fp.capacity_bytes {
+        return Err(PortableOsError::DiskIdentityMismatch(format!(
+            "Opened {role} handle capacity ({} bytes) does not match approved capacity ({} bytes).",
+            opened.capacity_bytes, approved_fp.capacity_bytes
+        )));
+    }
+    if opened.logical_sector_size != approved_geom.logical_sector_size {
+        return Err(PortableOsError::DiskIdentityMismatch(format!(
+            "Opened {role} handle logical sector size ({} bytes) does not match approved geometry ({} bytes).",
+            opened.logical_sector_size, approved_geom.logical_sector_size
+        )));
+    }
+    if opened.physical_sector_size > 0
+        && approved_geom.physical_sector_size > 0
+        && opened.physical_sector_size != approved_geom.physical_sector_size
+    {
+        return Err(PortableOsError::DiskIdentityMismatch(format!(
+            "Opened {role} handle physical sector size ({} bytes) does not match approved geometry ({} bytes).",
+            opened.physical_sector_size, approved_geom.physical_sector_size
+        )));
+    }
+    if let (Some(live_sn), Some(approved_sn)) = (
+        opened.serial_number.as_deref(),
+        approved_fp.serial.as_deref(),
+    ) {
+        let a = live_sn.trim().to_ascii_uppercase();
+        let b = approved_sn.trim().to_ascii_uppercase();
+        let a_trim = a.trim_start_matches('0');
+        let b_trim = b.trim_start_matches('0');
+        if !a.is_empty() && !b.is_empty() && a != b && a_trim != b_trim {
+            return Err(PortableOsError::DiskIdentityMismatch(format!(
+                "Opened {role} handle serial number (`{live_sn}`) does not match approved serial (`{approved_sn}`)."
+            )));
+        }
+    }
+    if let Some(live_guid) = opened.gpt_disk_id.as_deref() {
+        let approved_uid = approved_fp.unique_id.trim();
+        if approved_uid.starts_with('{') && !live_guid.trim().eq_ignore_ascii_case(approved_uid) {
+            return Err(PortableOsError::DiskIdentityMismatch(format!(
+                "Opened {role} handle GPT Disk ID (`{live_guid}`) does not match approved unique ID (`{approved_uid}`)."
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validates that source and target disks share identical logical sector geometry
 /// (e.g. blocks raw byte-for-byte cloning between 512-byte and 4Kn devices).
 pub fn validate_sector_geometry_compatibility(
@@ -1337,10 +1398,11 @@ where
         })?;
     let mut dst_file = open_raw_target_with_retry(&dst_final.fingerprint.device_id)?;
 
-    // Post-open safe guard: query live logical/physical sector geometry and re-confirm both
-    // device fingerprints AFTER opening the handles and BEFORE writing sector 0.
-    // NOTE: Direct Win32 DeviceIoControl on raw handles requires `unsafe` FFI, which this
-    // workspace forbids (`unsafe_code = "forbid"`).
+    // Post-open hardware identity verification: query device number, exact capacity, logical &
+    // physical sector geometry, serial number, and GPT Disk ID DIRECTLY from the already-opened
+    // Win32 handles via our isolated `portableos-win-raw-handle-id` crate BEFORE writing sector 0.
+    // This eliminates the enumeration-to-open device reassignment race while keeping `windows-engine`
+    // 100% safe Rust (`unsafe_code = "forbid"`).
     #[cfg(windows)]
     {
         let approved_src = plan.source_sector_geometry.ok_or_else(|| {
@@ -1353,26 +1415,46 @@ where
                 "Approved plan is missing required target sector geometry.".to_string(),
             )
         })?;
-        let src_geom = query_disk_sector_geometry(src_final.fingerprint.disk_number)?;
-        let dst_geom = query_disk_sector_geometry(dst_final.fingerprint.disk_number)?;
-        let _ = validate_sector_geometry_compatibility(src_geom, dst_geom)?;
-        if src_geom != approved_src {
-            return Err(PortableOsError::DiskIdentityMismatch(format!(
-                "Source sector geometry drifted after approval (approved {}B/{}B, live {}B/{}B).",
-                approved_src.logical_sector_size,
-                approved_src.physical_sector_size,
-                src_geom.logical_sector_size,
-                src_geom.physical_sector_size
-            )));
+        let src_opened = portableos_win_raw_handle_id::query_opened_disk_identity(&src_file)
+            .map_err(|e| {
+                PortableOsError::DiskIdentityMismatch(format!(
+                    "Failed verifying opened raw source handle identity via DeviceIoControl: {e}"
+                ))
+            })?;
+        let dst_opened = portableos_win_raw_handle_id::query_opened_disk_identity(&dst_file)
+            .map_err(|e| {
+                PortableOsError::DiskIdentityMismatch(format!(
+                    "Failed verifying opened raw target handle identity via DeviceIoControl: {e}"
+                ))
+            })?;
+        let _ = validate_sector_geometry_compatibility(
+            DiskSectorGeometry {
+                logical_sector_size: src_opened.logical_sector_size,
+                physical_sector_size: src_opened.physical_sector_size,
+            },
+            DiskSectorGeometry {
+                logical_sector_size: dst_opened.logical_sector_size,
+                physical_sector_size: dst_opened.physical_sector_size,
+            },
+        )?;
+        verify_opened_handle_identity("source", &src_opened, &src_final.fingerprint, approved_src)?;
+        verify_opened_handle_identity("target", &dst_opened, &dst_final.fingerprint, approved_dst)?;
+        if src_opened.device_number == dst_opened.device_number {
+            return Err(PortableOsError::SafetyViolation(
+                "Opened source and target handles resolved to the SAME physical device number; aborting before write."
+                    .to_string(),
+            ));
         }
-        if dst_geom != approved_dst {
-            return Err(PortableOsError::DiskIdentityMismatch(format!(
-                "Target sector geometry drifted after approval (approved {}B/{}B, live {}B/{}B).",
-                approved_dst.logical_sector_size,
-                approved_dst.physical_sector_size,
-                dst_geom.logical_sector_size,
-                dst_geom.physical_sector_size
-            )));
+        if let (Some(sg), Some(dg)) = (
+            src_opened.gpt_disk_id.as_deref(),
+            dst_opened.gpt_disk_id.as_deref(),
+        ) {
+            if sg.eq_ignore_ascii_case(dg) {
+                return Err(PortableOsError::SafetyViolation(
+                    "Opened source and target handles share the same GPT Disk GUID; aborting before write."
+                        .to_string(),
+                ));
+            }
         }
     }
     let src_post_open = storage.revalidate_identity(&src_final.fingerprint)?;
@@ -1950,5 +2032,66 @@ mod tests {
             matches!(err, Err(PortableOsError::SafetyViolation(ref m)) if m.contains("sector geometry")),
             "expected missing sector geometry rejection, got {err:?}"
         );
+    }
+
+    #[test]
+    fn verifies_opened_handle_identity_and_rejects_any_reassignment_or_drift() {
+        let cap = 128 * 1024 * 1024 * 1024;
+        let geom = DiskSectorGeometry {
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+        };
+        let mut fp = mk_disk(
+            2,
+            "{12345678-1234-5678-9abc-def011223344}",
+            cap,
+            PartitionStyle::Gpt,
+            false,
+            false,
+        )
+        .fingerprint;
+        fp.serial = Some("SN-ABC123".to_string());
+
+        let valid = portableos_win_raw_handle_id::OpenedDiskIdentity {
+            device_number: 2,
+            capacity_bytes: cap,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            serial_number: Some("000SN-ABC123".to_string()),
+            gpt_disk_id: Some("{12345678-1234-5678-9abc-def011223344}".to_string()),
+            mbr_signature: None,
+        };
+        // Exact match (incl. leading-zero normalized serial) must pass.
+        assert!(verify_opened_handle_identity("target", &valid, &fp, geom).is_ok());
+
+        // Device number reassignment race.
+        let mut wrong_dev = valid.clone();
+        wrong_dev.device_number = 3;
+        assert!(verify_opened_handle_identity("target", &wrong_dev, &fp, geom).is_err());
+
+        // Capacity drift.
+        let mut wrong_cap = valid.clone();
+        wrong_cap.capacity_bytes = cap + 512;
+        assert!(verify_opened_handle_identity("target", &wrong_cap, &fp, geom).is_err());
+
+        // Logical sector size drift (512 -> 4096).
+        let mut wrong_log = valid.clone();
+        wrong_log.logical_sector_size = 4096;
+        assert!(verify_opened_handle_identity("target", &wrong_log, &fp, geom).is_err());
+
+        // Physical sector size drift (4096 -> 512).
+        let mut wrong_phys = valid.clone();
+        wrong_phys.physical_sector_size = 512;
+        assert!(verify_opened_handle_identity("target", &wrong_phys, &fp, geom).is_err());
+
+        // Serial mismatch.
+        let mut wrong_sn = valid.clone();
+        wrong_sn.serial_number = Some("DIFFERENT-SN".to_string());
+        assert!(verify_opened_handle_identity("target", &wrong_sn, &fp, geom).is_err());
+
+        // GPT Disk GUID mismatch.
+        let mut wrong_guid = valid;
+        wrong_guid.gpt_disk_id = Some("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".to_string());
+        assert!(verify_opened_handle_identity("target", &wrong_guid, &fp, geom).is_err());
     }
 }

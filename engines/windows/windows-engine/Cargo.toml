@@ -16,6 +16,7 @@ portableos-executor = { path = "../../../crates/portableos-executor" }
 portableos-verification = { path = "../../../crates/portableos-verification" }
 portableos-security = { path = "../../../crates/portableos-security" }
 portableos-win-privilege = { path = "../../../platform/windows/privilege" }
+portableos-win-raw-handle-id = { path = "../../../platform/windows/raw-handle-id" }
 dism-adapter = { path = "../dism-adapter" }
 bcdboot-adapter = { path = "../bcdboot-adapter" }
 windows-recovery = { path = "../windows-recovery" }

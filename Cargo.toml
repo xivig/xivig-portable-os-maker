@@ -41,6 +41,7 @@ members = [
     "platform/windows/privilege",
     "platform/windows/device-enumeration",
     "platform/windows/deployment-environment",
+    "platform/windows/raw-handle-id",
     "platform/windows/worker",
 ]
 

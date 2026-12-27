@@ -2341,6 +2341,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "portableos-win-raw-handle-id"
+version = "1.3.10"
+
+[[package]]
 name = "portableos-win-storage"
 version = "1.3.10"
 dependencies = [
@@ -3951,6 +3955,7 @@ dependencies = [
  "portableos-storage",
  "portableos-verification",
  "portableos-win-privilege",
+ "portableos-win-raw-handle-id",
  "serde",
  "serde_json",
  "tracing",

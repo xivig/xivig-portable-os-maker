@@ -18,13 +18,15 @@ mod xivig_theme_assets;
 pub use backup::{
     clone_drive_files_root, collect_backup_tree, create_drive_backup_root,
     inspect_restore_transaction, inspect_zip_backup, preview_restore_conflicts,
-    read_restore_tx_metadata, recover_restore_transaction, restore_drive_backup_root,
-    restore_drive_backup_root_with_binding, restore_drive_backup_root_with_binding_and_anchor,
-    scan_incomplete_restore_transactions, verify_restore_tx_disk_binding, BackupArchiveSummary,
-    BackupCreateReport, BackupFileEntry, BackupManifest, BackupProgress, BackupRestoreReport,
-    BackupVerification, FastCloneReport, RestoreConflictReport, RestoreJournalRecord,
-    RestoreTxMetadata, RestoreTxSummary, RestoreVerificationStatus, BACKUP_FORMAT_V1,
-    BACKUP_MANIFEST_NAME, MAX_REPORTED_MISMATCHES, RESTORE_TX_META_FILE,
+    preview_wal_append_sha256, read_restore_tx_metadata, recover_restore_transaction,
+    restore_drive_backup_root, restore_drive_backup_root_with_binding,
+    restore_drive_backup_root_with_binding_and_anchor,
+    restore_drive_backup_root_with_two_phase_anchor, scan_incomplete_restore_transactions,
+    verify_restore_tx_disk_binding, BackupArchiveSummary, BackupCreateReport, BackupFileEntry,
+    BackupManifest, BackupProgress, BackupRestoreReport, BackupVerification, FastCloneReport,
+    RestoreConflictReport, RestoreJournalRecord, RestoreTxMetadata, RestoreTxSummary,
+    RestoreVerificationStatus, BACKUP_FORMAT_V1, BACKUP_MANIFEST_NAME, MAX_REPORTED_MISMATCHES,
+    RESTORE_TX_META_FILE,
 };
 use bcdboot_adapter::{
     apply_offline_classic_efi, build_bcdboot_args, should_use_offline_classic_efi, BcdBootRequest,

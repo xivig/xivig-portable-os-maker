@@ -1908,14 +1908,34 @@ pub fn recover_restore_transaction(
     Ok(recovered_count)
 }
 
-fn append_wal_record(
+/// Computes the exact SHA-256 hex digest that `journal_path` will have AFTER `rec` is appended
+/// (without mutating the journal file), enabling two-phase off-volume anchor prepare/commit.
+pub fn preview_wal_append_sha256(
     journal_path: &Path,
     rec: &RestoreJournalRecord,
-) -> Result<(), PortableOsError> {
-    use std::io::Write as _;
+) -> Result<(String, String), PortableOsError> {
     let mut line = serde_json::to_string(rec)
         .map_err(|e| PortableOsError::ParseError(format!("serialize WAL record: {e}")))?;
     line.push('\n');
+    let existing = fs::read(journal_path).map_err(|e| {
+        PortableOsError::StorageReadError(format!(
+            "Failed reading restore WAL `{}` for two-phase hash: {e}",
+            journal_path.display()
+        ))
+    })?;
+    let mut hasher = portableos_core::Sha256::new();
+    hasher.update(&existing);
+    hasher.update(line.as_bytes());
+    let next_sha = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    Ok((line, next_sha))
+}
+
+fn append_wal_line(journal_path: &Path, line: &str) -> Result<(), PortableOsError> {
+    use std::io::Write as _;
     let mut jf = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1934,6 +1954,59 @@ fn append_wal_record(
                 journal_path.display()
             ))
         })
+}
+
+fn append_wal_record(
+    journal_path: &Path,
+    rec: &RestoreJournalRecord,
+) -> Result<(), PortableOsError> {
+    let mut line = serde_json::to_string(rec)
+        .map_err(|e| PortableOsError::ParseError(format!("serialize WAL record: {e}")))?;
+    line.push('\n');
+    append_wal_line(journal_path, &line)
+}
+
+/// Two-phase WAL append eliminating the crash window between flushing `journal.jsonl` and
+/// flushing the off-volume HMAC anchor:
+///   1. Phase A (`on_anchor` with `pending_journal_sha256 = Some(next_sha)`): authorizes the
+///      exact upcoming journal byte digest before modifying `journal.jsonl`.
+///   2. Phase B (`append_wal_line` + `sync_all`): durably writes the WAL record.
+///   3. Phase C (`on_anchor` with `journal_sha256 = next_sha, pending_journal_sha256 = None`):
+///      commits the anchor to the new journal digest.
+#[allow(clippy::too_many_arguments)]
+fn append_wal_record_two_phase<A>(
+    journal_path: &Path,
+    rec: &RestoreJournalRecord,
+    meta: &RestoreTxMetadata,
+    tx_dir_name: &str,
+    meta_sha: &str,
+    prepare_state: &str,
+    commit_state: &str,
+    on_anchor: &mut A,
+) -> Result<String, PortableOsError>
+where
+    A: FnMut(
+        &RestoreTxMetadata,
+        &str,
+        &str,
+        &str,
+        Option<&str>,
+        &str,
+    ) -> Result<(), PortableOsError>,
+{
+    let prev_sha = portableos_core::sha256_file_hex(journal_path)?;
+    let (line, next_sha) = preview_wal_append_sha256(journal_path, rec)?;
+    on_anchor(
+        meta,
+        tx_dir_name,
+        meta_sha,
+        &prev_sha,
+        Some(&next_sha),
+        prepare_state,
+    )?;
+    append_wal_line(journal_path, &line)?;
+    on_anchor(meta, tx_dir_name, meta_sha, &next_sha, None, commit_state)?;
+    Ok(next_sha)
 }
 
 /// Opens and `sync_all()`-flushes a file handle so data hits storage before journal commit
@@ -2066,11 +2139,57 @@ pub fn restore_drive_backup_root_with_binding_and_anchor<F, A>(
     dry_run: bool,
     tx_binding: Option<&RestoreTxMetadata>,
     on_anchor: &mut A,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<BackupRestoreReport, PortableOsError>
 where
     F: FnMut(BackupProgress),
     A: FnMut(&RestoreTxMetadata, &str, &str, &str, &str) -> Result<(), PortableOsError>,
+{
+    let mut adapter = |meta: &RestoreTxMetadata,
+                       tx_dir_name: &str,
+                       meta_sha: &str,
+                       journal_sha: &str,
+                       pending_journal_sha: Option<&str>,
+                       state: &str| {
+        if pending_journal_sha.is_none() {
+            on_anchor(meta, tx_dir_name, meta_sha, journal_sha, state)
+        } else {
+            Ok(())
+        }
+    };
+    restore_drive_backup_root_with_two_phase_anchor(
+        zip_path,
+        dst_root,
+        verify,
+        dry_run,
+        tx_binding,
+        &mut adapter,
+        on_progress,
+    )
+}
+
+/// Two-phase anchored variant where `on_anchor` receives `(meta, tx_dir_name, meta_sha256,
+/// journal_sha256, pending_journal_sha256, state)` before AND after every WAL append so crashes
+/// between WAL flush and anchor commit reconcile deterministically without weakening HMAC checks.
+pub fn restore_drive_backup_root_with_two_phase_anchor<F, A>(
+    zip_path: &Path,
+    dst_root: &Path,
+    verify: bool,
+    dry_run: bool,
+    tx_binding: Option<&RestoreTxMetadata>,
+    on_anchor: &mut A,
+    mut on_progress: F,
+) -> Result<BackupRestoreReport, PortableOsError>
+where
+    F: FnMut(BackupProgress),
+    A: FnMut(
+        &RestoreTxMetadata,
+        &str,
+        &str,
+        &str,
+        Option<&str>,
+        &str,
+    ) -> Result<(), PortableOsError>,
 {
     on_progress(BackupProgress::basic(
         "inspect",
@@ -2260,6 +2379,7 @@ where
     let mut journal_seq: u64 = 0;
     // (rel, had_existing, preserved, replacement_committed)
     let mut tx_entries: Vec<(String, bool, bool, bool)> = Vec::new();
+    let mut tx_meta_for_rollback: Option<(RestoreTxMetadata, String, String)> = None;
     let commit_res = (|| -> Result<(), PortableOsError> {
         fs::create_dir_all(&tx_backup_dir).map_err(|e| {
             PortableOsError::StorageReadError(format!(
@@ -2324,16 +2444,17 @@ where
         let meta_sha = portableos_core::sha256_file_hex(&tx_dir.join(RESTORE_TX_META_FILE))?;
         let init_j_sha = portableos_core::sha256_file_hex(&journal_path)?;
         // P0-1: Persist authenticated off-volume anchor BEFORE touching a single destination file!
-        on_anchor(&meta, &tx_dir_name, &meta_sha, &init_j_sha, "active")?;
+        on_anchor(&meta, &tx_dir_name, &meta_sha, &init_j_sha, None, "active")?;
+        tx_meta_for_rollback = Some((meta.clone(), tx_dir_name.clone(), meta_sha.clone()));
 
         for (rel, _) in staged_files {
             let src = validate_contained_destination(&stage_dir, &rel)?;
             let dst = validate_contained_destination(dst_root, &rel)?;
             let had_existing = dst.exists();
 
-            // 1. WAL intent BEFORE touching dst!
+            // 1. Two-phase WAL intent BEFORE touching dst!
             journal_seq += 1;
-            append_wal_record(
+            let _ = append_wal_record_two_phase(
                 &journal_path,
                 &RestoreJournalRecord {
                     seq: journal_seq,
@@ -2342,9 +2463,13 @@ where
                     state: "intent".to_string(),
                     detail: None,
                 },
+                &meta,
+                &tx_dir_name,
+                &meta_sha,
+                "active",
+                "active",
+                on_anchor,
             )?;
-            let j_sha = portableos_core::sha256_file_hex(&journal_path)?;
-            on_anchor(&meta, &tx_dir_name, &meta_sha, &j_sha, "active")?;
             tx_entries.push((rel.clone(), had_existing, false, false));
             let idx = tx_entries.len() - 1;
 
@@ -2365,9 +2490,9 @@ where
                     ))
                 })?;
                 tx_entries[idx].2 = true;
-                // 3. WAL preserved!
+                // 3. Two-phase WAL preserved!
                 journal_seq += 1;
-                append_wal_record(
+                let _ = append_wal_record_two_phase(
                     &journal_path,
                     &RestoreJournalRecord {
                         seq: journal_seq,
@@ -2376,9 +2501,13 @@ where
                         state: "preserved".to_string(),
                         detail: None,
                     },
+                    &meta,
+                    &tx_dir_name,
+                    &meta_sha,
+                    "active",
+                    "active",
+                    on_anchor,
                 )?;
-                let j_sha = portableos_core::sha256_file_hex(&journal_path)?;
-                on_anchor(&meta, &tx_dir_name, &meta_sha, &j_sha, "active")?;
             }
 
             // 4. Flush replacement data, move into place, flush again, then WAL commit!
@@ -2400,9 +2529,9 @@ where
             fsync_file_path(&dst)?;
             tx_entries[idx].3 = true;
 
-            // 5. WAL committed!
+            // 5. Two-phase WAL committed!
             journal_seq += 1;
-            append_wal_record(
+            let _ = append_wal_record_two_phase(
                 &journal_path,
                 &RestoreJournalRecord {
                     seq: journal_seq,
@@ -2411,13 +2540,17 @@ where
                     state: "committed".to_string(),
                     detail: None,
                 },
+                &meta,
+                &tx_dir_name,
+                &meta_sha,
+                "active",
+                "active",
+                on_anchor,
             )?;
-            let j_sha = portableos_core::sha256_file_hex(&journal_path)?;
-            on_anchor(&meta, &tx_dir_name, &meta_sha, &j_sha, "active")?;
         }
-        // Final durable tx-complete record BEFORE deleting tx_dir!
+        // Final two-phase durable tx-complete record BEFORE deleting tx_dir!
         journal_seq += 1;
-        append_wal_record(
+        let _ = append_wal_record_two_phase(
             &journal_path,
             &RestoreJournalRecord {
                 seq: journal_seq,
@@ -2426,26 +2559,44 @@ where
                 state: "tx-complete".to_string(),
                 detail: Some(format!("{} file(s) committed", tx_entries.len())),
             },
+            &meta,
+            &tx_dir_name,
+            &meta_sha,
+            "active",
+            "completed",
+            on_anchor,
         )?;
-        let final_j_sha = portableos_core::sha256_file_hex(&journal_path)?;
-        on_anchor(&meta, &tx_dir_name, &meta_sha, &final_j_sha, "completed")?;
         Ok(())
     })();
     if let Err(commit_err) = commit_res {
         // P0 Finding 2: Journaled rollback state machine — every WAL write MUST flush!
         let mut rollback_errors = Vec::new();
+        let mut write_rb_wal = |rec: &RestoreJournalRecord| -> Result<(), PortableOsError> {
+            if let Some((ref meta, ref tx_dir_name, ref meta_sha)) = tx_meta_for_rollback {
+                let _ = append_wal_record_two_phase(
+                    &journal_path,
+                    rec,
+                    meta,
+                    tx_dir_name,
+                    meta_sha,
+                    "recovery-required",
+                    "recovery-required",
+                    on_anchor,
+                )?;
+                Ok(())
+            } else {
+                append_wal_record(&journal_path, rec)
+            }
+        };
         for (rel, had_existing, preserved, replacement_committed) in tx_entries.iter().rev() {
             journal_seq += 1;
-            if let Err(e) = append_wal_record(
-                &journal_path,
-                &RestoreJournalRecord {
-                    seq: journal_seq,
-                    rel_path: rel.clone(),
-                    had_existing: *had_existing,
-                    state: "rollback-intent".to_string(),
-                    detail: None,
-                },
-            ) {
+            if let Err(e) = write_rb_wal(&RestoreJournalRecord {
+                seq: journal_seq,
+                rel_path: rel.clone(),
+                had_existing: *had_existing,
+                state: "rollback-intent".to_string(),
+                detail: None,
+            }) {
                 rollback_errors.push(format!("{rel} (wal rollback-intent): {e}"));
                 continue;
             }
@@ -2464,16 +2615,13 @@ where
                     }
                 }
                 journal_seq += 1;
-                if let Err(e) = append_wal_record(
-                    &journal_path,
-                    &RestoreJournalRecord {
-                        seq: journal_seq,
-                        rel_path: rel.clone(),
-                        had_existing: *had_existing,
-                        state: "replacement-removed".to_string(),
-                        detail: None,
-                    },
-                ) {
+                if let Err(e) = write_rb_wal(&RestoreJournalRecord {
+                    seq: journal_seq,
+                    rel_path: rel.clone(),
+                    had_existing: *had_existing,
+                    state: "replacement-removed".to_string(),
+                    detail: None,
+                }) {
                     rollback_errors.push(format!("{rel} (wal replacement-removed): {e}"));
                     continue;
                 }
@@ -2486,16 +2634,13 @@ where
                             continue;
                         }
                         journal_seq += 1;
-                        if let Err(e) = append_wal_record(
-                            &journal_path,
-                            &RestoreJournalRecord {
-                                seq: journal_seq,
-                                rel_path: rel.clone(),
-                                had_existing: true,
-                                state: "original-restored".to_string(),
-                                detail: None,
-                            },
-                        ) {
+                        if let Err(e) = write_rb_wal(&RestoreJournalRecord {
+                            seq: journal_seq,
+                            rel_path: rel.clone(),
+                            had_existing: true,
+                            state: "original-restored".to_string(),
+                            detail: None,
+                        }) {
                             rollback_errors.push(format!("{rel} (wal original-restored): {e}"));
                             continue;
                         }
@@ -2507,16 +2652,13 @@ where
                 }
             }
             journal_seq += 1;
-            if let Err(e) = append_wal_record(
-                &journal_path,
-                &RestoreJournalRecord {
-                    seq: journal_seq,
-                    rel_path: rel.clone(),
-                    had_existing: *had_existing,
-                    state: "rollback-complete".to_string(),
-                    detail: None,
-                },
-            ) {
+            if let Err(e) = write_rb_wal(&RestoreJournalRecord {
+                seq: journal_seq,
+                rel_path: rel.clone(),
+                had_existing: *had_existing,
+                state: "rollback-complete".to_string(),
+                detail: None,
+            }) {
                 rollback_errors.push(format!("{rel} (wal rollback-complete): {e}"));
             }
         }
@@ -3966,5 +4108,105 @@ mod tests {
         let _ = fs::remove_dir(&junction);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn two_phase_wal_emits_pending_before_write_and_fails_closed_on_prepare_error() {
+        let src = temp_dir("2p-src");
+        let dst = temp_dir("2p-dst");
+        let zip_dir = temp_dir("2p-zip");
+        let zip_path = zip_dir.join("backup.zip");
+        fs::write(src.join("hello.txt"), b"new-payload").unwrap();
+        fs::write(dst.join("hello.txt"), b"old-payload").unwrap();
+        create_drive_backup_root(&src, &zip_path, "TEST", "NTFS", true, false, |_| {}).unwrap();
+
+        // 1. Failing Phase A (prepare) MUST block the first WAL write and leave dst untouched!
+        let mut prepare_calls = 0usize;
+        let mut fail_prepare = |_meta: &RestoreTxMetadata,
+                                _tx_dir_name: &str,
+                                _meta_sha: &str,
+                                _j_sha: &str,
+                                pending: Option<&str>,
+                                _state: &str|
+         -> Result<(), PortableOsError> {
+            if pending.is_some() {
+                prepare_calls += 1;
+                return Err(PortableOsError::SafetyViolation(
+                    "simulated anchor prepare failure".to_string(),
+                ));
+            }
+            Ok(())
+        };
+        let err = restore_drive_backup_root_with_two_phase_anchor(
+            &zip_path,
+            &dst,
+            true,
+            false,
+            None,
+            &mut fail_prepare,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated anchor prepare failure"));
+        assert_eq!(prepare_calls, 1);
+        assert_eq!(fs::read(dst.join("hello.txt")).unwrap(), b"old-payload");
+
+        // 2. Full successful run must strictly pair every prepare(Some(next)) with commit(next, None),
+        //    ending in state = "completed" with zero dangling pending digest.
+        let mut events: Vec<(String, Option<String>, String)> = Vec::new();
+        let mut record_hook = |_meta: &RestoreTxMetadata,
+                               _tx_dir_name: &str,
+                               _meta_sha: &str,
+                               j_sha: &str,
+                               pending: Option<&str>,
+                               state: &str|
+         -> Result<(), PortableOsError> {
+            events.push((
+                j_sha.to_string(),
+                pending.map(str::to_string),
+                state.to_string(),
+            ));
+            Ok(())
+        };
+        let report = restore_drive_backup_root_with_two_phase_anchor(
+            &zip_path,
+            &dst,
+            true,
+            false,
+            None,
+            &mut record_hook,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            report.verification_status,
+            RestoreVerificationStatus::Verified
+        );
+        assert_eq!(fs::read(dst.join("hello.txt")).unwrap(), b"new-payload");
+        assert!(
+            events.len() >= 5,
+            "expected initial + paired 2PC WAL events"
+        );
+        assert_eq!(events[0].1, None);
+        assert_eq!(events[0].2, "active");
+        // Every remaining event must alternate (prev, Some(next)) -> (next, None).
+        let tail = &events[1..];
+        assert_eq!(tail.len() % 2, 0, "2PC WAL events must be strictly paired");
+        for pair in tail.chunks(2) {
+            let next_expected = pair[0]
+                .1
+                .as_deref()
+                .expect("prepare must carry pending hash");
+            assert_eq!(
+                pair[1].0, next_expected,
+                "commit hash must match prepared pending hash"
+            );
+            assert_eq!(pair[1].1, None, "commit must clear pending hash");
+        }
+        assert_eq!(tail.last().unwrap().2, "completed");
+
+        for p in [src, dst, zip_dir] {
+            let _ = fs::remove_dir_all(&p);
+        }
     }
 }

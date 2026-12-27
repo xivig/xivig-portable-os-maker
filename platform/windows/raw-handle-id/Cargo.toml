@@ -1,0 +1,14 @@
+[package]
+name = "portableos-win-raw-handle-id"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Deliberately does NOT inherit `[workspace.lints]` so that `unsafe` Win32
+# `DeviceIoControl` FFI is strictly isolated inside this single small audited
+# crate while every other crate in the workspace keeps `unsafe_code = "forbid"`.
+[dependencies]
+
+# Deliberately does NOT inherit `[workspace.lints]` so `unsafe` Win32 `DeviceIoControl`
+# calls stay strictly isolated inside this single small audited crate.
+[lints]
