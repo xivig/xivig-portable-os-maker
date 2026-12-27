@@ -1008,26 +1008,34 @@ export function PartitionsView() {
             </div>
           )}
 
-          <button
-            type="button"
-            className={`btn btn-sm fw-semibold ${
-              dryRun ? "xv-btn-primary-glow" : "btn-danger"
-            }`}
-            disabled={busy || !canExecute}
-            onClick={() => void handleExecute()}
-          >
-            {busy
-              ? "Running…"
-              : dryRun
-                ? "Run Safe Dry-Run"
-                : `EXECUTE: ${plan.summary}`}
-          </button>
+          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <span className="small xv-text-secondary">
+              {dryRun
+                ? "Dry-Run validates the DiskPart script without modifying the disk."
+                : `Destructive · executes ${plan.summary} on Disk ${plan.targetFingerprint.diskNumber}.`}
+            </span>
+            <button
+              type="button"
+              className={`btn btn-sm fw-semibold rounded-pill px-4 ${
+                dryRun ? "xv-btn-primary-glow" : "btn-danger"
+              }`}
+              disabled={busy || !canExecute}
+              onClick={() => void handleExecute()}
+            >
+              {busy
+                ? "Running…"
+                : dryRun
+                  ? "Run Safe Dry-Run"
+                  : `Execute: ${plan.summary}`}
+            </button>
+          </div>
         </div>
       )}
 
       <DeploymentProgressCard
         progress={progress}
         busy={busy && plan !== null}
+        variant="partition"
         onCancel={() => void cancelActiveJob()}
       />
 

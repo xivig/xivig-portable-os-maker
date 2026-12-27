@@ -9,17 +9,115 @@ import type { DeploymentProgressEvent } from "../types";
 
 const MAX_SPEED_SAMPLES = 40;
 
-const PIPELINE_STEPS = [
+type ProgressVariant = "deploy" | "partition" | "multiboot";
+
+interface PipelineStep {
+  readonly key: string;
+  readonly label: string;
+}
+
+const DEPLOY_STEPS: readonly PipelineStep[] = [
   { key: "verify", label: "Verify" },
   { key: "partition", label: "Partition" },
   { key: "apply", label: "Apply" },
   { key: "boot", label: "Boot" },
   { key: "recovery", label: "WinRE" },
   { key: "done", label: "Done" },
-] as const;
+];
 
-function resolvePipelineIndex(stage: string | undefined, done: boolean): number {
-  if (done) return PIPELINE_STEPS.length;
+const PARTITION_STEPS: readonly PipelineStep[] = [
+  { key: "verify", label: "Verify" },
+  { key: "diskpart", label: "DiskPart" },
+  { key: "validate", label: "Validate" },
+  { key: "done", label: "Done" },
+];
+
+const MULTIBOOT_STEPS: readonly PipelineStep[] = [
+  { key: "verify", label: "Verify" },
+  { key: "ventoy", label: "Ventoy" },
+  { key: "efi", label: "EFI Check" },
+  { key: "done", label: "Done" },
+];
+
+function getPipelineSteps(variant: ProgressVariant): readonly PipelineStep[] {
+  switch (variant) {
+    case "partition":
+      return PARTITION_STEPS;
+    case "multiboot":
+      return MULTIBOOT_STEPS;
+    default:
+      return DEPLOY_STEPS;
+  }
+}
+
+function getAriaLabel(variant: ProgressVariant): string {
+  switch (variant) {
+    case "partition":
+      return "Real-time partition operation progress";
+    case "multiboot":
+      return "Real-time multiboot progress";
+    default:
+      return "Real-time deployment progress";
+  }
+}
+
+function getStepperAriaLabel(variant: ProgressVariant): string {
+  switch (variant) {
+    case "partition":
+      return "Partition operation stages";
+    case "multiboot":
+      return "Multiboot pipeline stages";
+    default:
+      return "Deployment pipeline stages";
+  }
+}
+
+function resolvePipelineIndex(
+  stage: string | undefined,
+  done: boolean,
+  variant: ProgressVariant
+): number {
+  const steps = getPipelineSteps(variant);
+  if (done) return steps.length;
+  if (variant === "partition") {
+    switch (stage) {
+      case "revalidate-disk-identity":
+      case "revalidate":
+        return 0;
+      case "partition-utility":
+      case "partition-layout":
+      case "partition-target":
+      case "clean-target":
+      case "init-layout":
+        return 1;
+      case "verify-post-op":
+      case "verify-layout":
+      case "label-volume":
+        return 2;
+      case "complete":
+        return steps.length;
+      default:
+        return 1;
+    }
+  }
+  if (variant === "multiboot") {
+    switch (stage) {
+      case "revalidate-disk-identity":
+      case "revalidate":
+      case "verify-ventoy":
+        return 0;
+      case "ventoy-install":
+      case "init-layout":
+        return 1;
+      case "verify-vtoyefi":
+      case "label-volume":
+        return 2;
+      case "complete":
+        return steps.length;
+      default:
+        return 0;
+    }
+  }
   switch (stage) {
     case "revalidate-disk-identity":
     case "revalidate":
@@ -40,7 +138,7 @@ function resolvePipelineIndex(stage: string | undefined, done: boolean): number 
     case "cleanup-temp-letters":
       return 4;
     case "complete":
-      return PIPELINE_STEPS.length;
+      return steps.length;
     default:
       return 0;
   }
@@ -58,12 +156,14 @@ interface DeploymentProgressCardProps {
   progress: DeploymentProgressEvent | null;
   busy: boolean;
   onCancel?: () => void;
+  variant?: ProgressVariant;
 }
 
 export function DeploymentProgressCard({
   progress,
   busy,
   onCancel,
+  variant = "deploy",
 }: DeploymentProgressCardProps) {
   const [localElapsed, setLocalElapsed] = useState(0);
   const [speedHistory, setSpeedHistory] = useState<number[]>([]);
@@ -172,7 +272,8 @@ export function DeploymentProgressCard({
   if (!progress && !busy) return null;
 
   const pct = Math.max(0, Math.min(100, progress?.percent ?? 0));
-  const activeStepIdx = resolvePipelineIndex(progress?.stage, isDone);
+  const pipelineSteps = getPipelineSteps(variant);
+  const activeStepIdx = resolvePipelineIndex(progress?.stage, isDone, variant);
   const strokeColor = isError
     ? "#ef4444"
     : isDone
@@ -182,9 +283,10 @@ export function DeploymentProgressCard({
         : "var(--xv-accent)";
 
   const showTelemetryPanel =
-    speedHistory.length > 0 ||
-    progress?.stage === "apply-image" ||
-    progress?.stage === "mirror-os-files";
+    variant === "deploy" &&
+    (speedHistory.length > 0 ||
+      progress?.stage === "apply-image" ||
+      progress?.stage === "mirror-os-files");
 
   const stateClass = isError
     ? "xv-deploy-prog--error"
@@ -196,7 +298,7 @@ export function DeploymentProgressCard({
     <div
       className={`xv-panel xv-deploy-prog ${stateClass}`}
       aria-live="polite"
-      aria-label="Real-time deployment progress"
+      aria-label={getAriaLabel(variant)}
     >
       {/* Header row */}
       <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
@@ -274,8 +376,8 @@ export function DeploymentProgressCard({
       </div>
 
       {/* Compact pipeline stepper */}
-      <div className="xv-stage-rail mb-3" aria-label="Deployment pipeline stages">
-        {PIPELINE_STEPS.map((step, idx) => {
+      <div className="xv-stage-rail mb-3" aria-label={getStepperAriaLabel(variant)}>
+        {pipelineSteps.map((step, idx) => {
           const stepDone = isDone || idx < activeStepIdx;
           const stepActive = !isDone && !isError && idx === activeStepIdx;
           const stepError = isError && idx === activeStepIdx;
@@ -297,7 +399,7 @@ export function DeploymentProgressCard({
                 </span>
                 <span className="xv-stage-label">{step.label}</span>
               </div>
-              {idx < PIPELINE_STEPS.length - 1 && (
+              {idx < pipelineSteps.length - 1 && (
                 <div
                   className={`xv-stage-line ${stepDone ? "xv-stage-line--done" : ""}`}
                   aria-hidden="true"
