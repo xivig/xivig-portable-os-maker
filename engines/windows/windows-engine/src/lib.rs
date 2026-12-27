@@ -26,7 +26,10 @@ pub use backup::{
     RestoreTxMetadata, RestoreTxSummary, RestoreVerificationStatus, BACKUP_FORMAT_V1,
     BACKUP_MANIFEST_NAME, MAX_REPORTED_MISMATCHES, RESTORE_TX_META_FILE,
 };
-use bcdboot_adapter::{build_bcdboot_args, BcdBootRequest, BootFirmware};
+use bcdboot_adapter::{
+    apply_offline_classic_efi, build_bcdboot_args, should_use_offline_classic_efi, BcdBootRequest,
+    BootFirmware,
+};
 pub use clone::{
     build_clone_migration_plan, build_clone_migration_plan_with_letters,
     build_multi_clone_migration_plan, execute_clone_migration_real,
@@ -368,10 +371,30 @@ where
                 }
             }
         }
-        match runner.execute_streaming_cancellable(cmd, cancel, &mut on_progress) {
+        let mut cmd_to_run = cmd.clone();
+        if cmd_to_run.stage == "configure-bootloader" {
+            // Windows 11 24H2/26H2 host `bcdboot.exe` enables `EFI_EX\bootmgfw_EX.efi` automatically
+            // when Secure Boot + Windows UEFI CA 2023 are present, failing with exit 193 (0xc1) on
+            // Windows 10 images that lack `EFI_EX`. Pass `/offline` (without `/bootex`) to select
+            // classic `EFI\bootmgfw.efi` using the host's allowlisted `bcdboot.exe`.
+            let efi_ex_path = std::path::PathBuf::from(format!(
+                r"{os_letter}:\Windows\Boot\EFI_EX\bootmgfw_EX.efi"
+            ));
+            if should_use_offline_classic_efi(
+                efi_ex_path.is_file(),
+                host_bcdboot_supports_offline(),
+            ) {
+                apply_offline_classic_efi(&mut cmd_to_run.args);
+                notes.push(
+                    "configure-bootloader: target lacks EFI_EX\\bootmgfw_EX.efi; using /offline classic EFI mode"
+                        .to_string(),
+                );
+            }
+        }
+        match runner.execute_streaming_cancellable(&cmd_to_run, cancel, &mut on_progress) {
             Ok(out) => {
-                notes.push(format!("{}: {}", cmd.stage, out));
-                if cmd.stage == "apply-image" {
+                notes.push(format!("{}: {}", cmd_to_run.stage, out));
+                if cmd_to_run.stage == "apply-image" {
                     if let Some(opts) = oobe_options.filter(|o| o.is_active()) {
                         let os_root = std::path::PathBuf::from(format!(r"{os_letter}:\"));
                         if let Some(path) = write_panther_unattend(&os_root, opts)? {
@@ -382,10 +405,43 @@ where
                     }
                 }
             }
-            Err(err) if cmd.stage == "configure-recovery" => {
+            Err(err) if cmd_to_run.stage == "configure-recovery" => {
                 notes.push(format!(
                     "configure-recovery (skipped/warning — WinRE remains inside {os_letter}:\\Windows\\System32\\Recovery): {err}"
                 ));
+            }
+            Err(err) if cmd_to_run.stage == "configure-bootloader" => {
+                // Retry once with `/v` so the actual BFSVC diagnostic line is surfaced instead
+                // of hiding behind "Failure when attempting to copy boot files."
+                let mut verbose_cmd = cmd_to_run.clone();
+                if !verbose_cmd
+                    .args
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("/v"))
+                {
+                    verbose_cmd.args.push("/v".to_string());
+                }
+                let final_err = match runner.execute_streaming_cancellable(
+                    &verbose_cmd,
+                    cancel,
+                    &mut on_progress,
+                ) {
+                    Ok(out) => {
+                        notes.push(format!("configure-bootloader (/v retry succeeded): {out}"));
+                        continue;
+                    }
+                    Err(v_err) => PortableOsError::StorageReadError(format!("{err} | /v: {v_err}")),
+                };
+                // Best-effort cleanup on failure/cancel so temp letters (e.g. S:, R:) never linger.
+                let _ = run_best_effort_temp_letter_cleanup(
+                    storage,
+                    plan,
+                    esp_letter,
+                    winre_letter,
+                    cancel,
+                    &mut on_progress,
+                );
+                return Err(final_err);
             }
             Err(err) => {
                 // Best-effort cleanup on failure/cancel so temp letters (e.g. S:, R:) never linger.
@@ -422,6 +478,38 @@ where
         verification_passed: true,
         notes,
     })
+}
+
+/// Checks whether the host's `C:\Windows\System32\bcdboot.exe` supports the `/offline` switch
+/// (added in Windows 11 24H2+/26H2 to allow selecting classic `EFI` vs `EFI_EX` boot managers).
+fn host_bcdboot_supports_offline() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let exe = std::path::Path::new(&sys_root)
+            .join("System32")
+            .join("bcdboot.exe");
+        let Ok(out) = std::process::Command::new(exe)
+            .arg("/?")
+            .stdin(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return false;
+        };
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        combined.to_ascii_lowercase().contains("/offline")
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn run_best_effort_temp_letter_cleanup<S, F>(

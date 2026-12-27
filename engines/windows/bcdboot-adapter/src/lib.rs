@@ -88,9 +88,44 @@ pub fn build_bcdboot_args(req: &BcdBootRequest) -> Result<Vec<String>, PortableO
     Ok(args)
 }
 
+/// Returns `true` when `bcdboot.exe` should be forced into `/offline` classic EFI mode
+/// (without `/bootex`) so a Windows 11 24H2/26H2 host with Secure Boot + Windows UEFI CA 2023
+/// in DB does not fail with `0xc1` (`exit 193`) looking for `EFI_EX\bootmgfw_EX.efi` on
+/// Windows 10 or older Windows 11 images.
+pub fn should_use_offline_classic_efi(has_efi_ex: bool, host_supports_offline: bool) -> bool {
+    !has_efi_ex && host_supports_offline
+}
+
+/// Appends `/offline` (without `/bootex`) if not already present so `bcdboot.exe` uses
+/// classic `Windows\Boot\EFI\bootmgfw.efi`.
+pub fn apply_offline_classic_efi(args: &mut Vec<String>) {
+    if !args.iter().any(|a| a.eq_ignore_ascii_case("/offline")) {
+        args.push("/offline".to_string());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_classic_efi_only_when_efi_ex_missing_and_host_supports_it() {
+        assert!(should_use_offline_classic_efi(false, true));
+        assert!(!should_use_offline_classic_efi(true, true));
+        assert!(!should_use_offline_classic_efi(false, false));
+
+        let mut args = vec![
+            r"T:\Windows".to_string(),
+            "/s".to_string(),
+            "S:".to_string(),
+            "/f".to_string(),
+            "UEFI".to_string(),
+        ];
+        apply_offline_classic_efi(&mut args);
+        apply_offline_classic_efi(&mut args);
+        assert_eq!(args.last().map(String::as_str), Some("/offline"));
+        assert_eq!(args.iter().filter(|a| *a == "/offline").count(), 1);
+    }
 
     #[test]
     fn builds_isolated_uefi_bcdboot_args() {
