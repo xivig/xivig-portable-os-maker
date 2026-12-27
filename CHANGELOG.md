@@ -3,6 +3,10 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.3] - 2026-12-27
+### Fixed
+- **Single-Line Capsule Steppers:** Locked `.xv-segmented` steppers to a crisp single row (`flex-wrap: nowrap`, hidden horizontal scroll fallback) with tightened pill/badge sizing so all 4 Multiboot steps fit cleanly at `1060px` width without wrapping or stranding chevrons. Added `.xv-segmented--wrap` for multi-row action groups (`PartitionsView`).
+
 ## [1.3.2] - 2026-12-27
 ### Changed
 - **Directional Capsule Steppers & Completion Checkmarks:** Upgraded segmented tab bars in Multiboot, Backup & Restore, and Partitions (plus all mode toggles) to elevated glass capsules with gradient active pills, directional chevron arrows (`›`), tabular count pills, and automatic emerald completion checkmarks (`✓`).
