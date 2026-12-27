@@ -837,79 +837,13 @@ export function MultibootView() {
                   ? { label: "Bootloader ready (VTOYEFI)", tone: "var(--xv-accent-bright)" }
                   : { label: "Not prepared", tone: "var(--xv-text-primary)" };
             return (
-              <div className={needsSetup ? "col-12 col-lg-5" : "col-12 col-lg-6"}>
+              <div className={needsSetup ? "col-12 col-lg-5" : "col-12"}>
                 <div className="xv-drive-spec-card">
-                  <div className="d-flex flex-column gap-2">
-                    <div className="d-flex align-items-center justify-content-between gap-2 pb-2 mb-1" style={{ borderBottom: "1px solid var(--xv-border-subtle)" }}>
-                      <span className="xv-section-label mb-0">Drive Summary</span>
+                  <div className="d-flex align-items-center justify-content-between gap-2 pb-2 mb-1" style={{ borderBottom: "1px solid var(--xv-border-subtle)" }}>
+                    <span className="xv-section-label mb-0">Drive Summary</span>
+                    <div className="d-flex flex-wrap align-items-center gap-1">
                       <span className={`xv-dt-pill ${hasBootloader ? "xv-dt-pill--safe" : "xv-dt-pill--danger"}`}>
-                        {hasBootloader ? "VTOYEFI Ready" : "Unprepared"}
-                      </span>
-                    </div>
-                    <div className="xv-drive-spec-row">
-                      <span className="xv-drive-spec-key">Model</span>
-                      <span className="xv-drive-spec-val fw-semibold">{selectedDriveInfo.model}</span>
-                    </div>
-                    <div className="xv-drive-spec-row">
-                      <span className="xv-drive-spec-key">Bus</span>
-                      <span className="xv-drive-spec-val">{selectedDriveInfo.busLabel}</span>
-                    </div>
-                    <div className="xv-drive-spec-row">
-                      <span className="xv-drive-spec-key">Label</span>
-                      <span className="xv-drive-spec-val">
-                        {selectedDriveInfo.label} ({selectedDriveInfo.root.slice(0, 2)})
-                      </span>
-                    </div>
-                    <div className="xv-drive-spec-row">
-                      <span className="xv-drive-spec-key">Filesystem</span>
-                      <span className="xv-drive-spec-val fw-bold" style={{ color: "var(--xv-success-bright)" }}>
-                        {selectedDriveInfo.filesystem}
-                      </span>
-                    </div>
-                    <div className="xv-drive-spec-row">
-                      <span className="xv-drive-spec-key">Size</span>
-                      <span className="xv-drive-spec-val font-monospace">
-                        {usedGb.toFixed(1)} / {totalGb.toFixed(1)} GB
-                      </span>
-                    </div>
-                    <div className="xv-drive-spec-row">
-                      <span className="xv-drive-spec-key">Protection</span>
-                      <span
-                        className="xv-drive-spec-val fw-bold"
-                        style={{
-                          color: selectedDriveInfo.isReadOnly ? "var(--xv-danger)" : "var(--xv-success-bright)",
-                        }}
-                      >
-                        {selectedDriveInfo.isReadOnly ? "Read-Only" : "Writable (guarded)"}
-                      </span>
-                    </div>
-                    <div className="xv-drive-spec-row">
-                      <span className="xv-drive-spec-key">Status</span>
-                      <span className="xv-drive-spec-val fw-bold" style={{ color: preparedStatus.tone }}>
-                        {preparedStatus.label}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="mt-3 pt-2" style={{ borderTop: "1px solid var(--xv-border-subtle)" }}>
-                    <div className="d-flex justify-content-between align-items-center small mb-1">
-                      <span className="xv-text-secondary">Space used</span>
-                      <span className="font-monospace fw-semibold xv-text-primary">
-                        {usedPct.toFixed(1)}%
-                      </span>
-                    </div>
-                    <div className="xv-meter" style={{ height: 8 }}>
-                      <div
-                        className="xv-meter-fill"
-                        style={{
-                          width: `${usedPct}%`,
-                          background: "linear-gradient(90deg, var(--xv-accent), var(--xv-cyan))",
-                        }}
-                      />
-                    </div>
-                    <div className="d-flex flex-wrap gap-1 mt-3">
-                      <span className={`xv-dt-pill ${hasBootloader ? "xv-dt-pill--safe" : "xv-dt-pill--danger"}`}>
-                        Boot: {hasBootloader ? "OK" : "Missing"}
+                        Boot: {hasBootloader ? "VTOYEFI Ready" : "Missing"}
                       </span>
                       <span className={`xv-dt-pill ${status?.hasXivigDir ? "xv-dt-pill--safe" : "xv-dt-pill--idle"}`}>
                         XIVIG: {status?.hasXivigDir ? "Ready" : "None"}
@@ -917,6 +851,73 @@ export function MultibootView() {
                       <span className={`xv-dt-pill ${status?.hasVentoyJson ? "xv-dt-pill--safe" : "xv-dt-pill--idle"}`}>
                         Config: {status?.hasVentoyJson ? "OK" : "None"}
                       </span>
+                    </div>
+                  </div>
+                  <div className={needsSetup ? "d-flex flex-column gap-1" : "row g-2"}>
+                    <div className={needsSetup ? "d-flex flex-column gap-1" : "col-12 col-md-6 d-flex flex-column gap-1"}>
+                      <div className="xv-drive-spec-row">
+                        <span className="xv-drive-spec-key">Model</span>
+                        <span className="xv-drive-spec-val fw-semibold">{selectedDriveInfo.model}</span>
+                      </div>
+                      <div className="xv-drive-spec-row">
+                        <span className="xv-drive-spec-key">Bus</span>
+                        <span className="xv-drive-spec-val">{selectedDriveInfo.busLabel}</span>
+                      </div>
+                      <div className="xv-drive-spec-row">
+                        <span className="xv-drive-spec-key">Label</span>
+                        <span className="xv-drive-spec-val">
+                          {selectedDriveInfo.label} ({selectedDriveInfo.root.slice(0, 2)})
+                        </span>
+                      </div>
+                      <div className="xv-drive-spec-row">
+                        <span className="xv-drive-spec-key">Filesystem</span>
+                        <span className="xv-drive-spec-val fw-bold" style={{ color: "var(--xv-success-bright)" }}>
+                          {selectedDriveInfo.filesystem}
+                        </span>
+                      </div>
+                    </div>
+                    <div className={needsSetup ? "d-flex flex-column gap-1" : "col-12 col-md-6 d-flex flex-column gap-1"}>
+                      <div className="xv-drive-spec-row">
+                        <span className="xv-drive-spec-key">Size</span>
+                        <span className="xv-drive-spec-val font-monospace">
+                          {usedGb.toFixed(1)} / {totalGb.toFixed(1)} GB
+                        </span>
+                      </div>
+                      <div className="xv-drive-spec-row">
+                        <span className="xv-drive-spec-key">Protection</span>
+                        <span
+                          className="xv-drive-spec-val fw-bold"
+                          style={{
+                            color: selectedDriveInfo.isReadOnly ? "var(--xv-danger)" : "var(--xv-success-bright)",
+                          }}
+                        >
+                          {selectedDriveInfo.isReadOnly ? "Read-Only" : "Writable (guarded)"}
+                        </span>
+                      </div>
+                      <div className="xv-drive-spec-row">
+                        <span className="xv-drive-spec-key">Status</span>
+                        <span className="xv-drive-spec-val fw-bold" style={{ color: preparedStatus.tone }}>
+                          {preparedStatus.label}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-2 pt-2" style={{ borderTop: "1px solid var(--xv-border-subtle)" }}>
+                    <div className="d-flex justify-content-between align-items-center small mb-1">
+                      <span className="xv-text-secondary">Space used</span>
+                      <span className="font-monospace fw-semibold xv-text-primary">
+                        {usedPct.toFixed(1)}%
+                      </span>
+                    </div>
+                    <div className="xv-meter" style={{ height: 7 }}>
+                      <div
+                        className="xv-meter-fill"
+                        style={{
+                          width: `${usedPct}%`,
+                          background: "linear-gradient(90deg, var(--xv-accent), var(--xv-cyan))",
+                        }}
+                      />
                     </div>
                   </div>
                 </div>
@@ -1279,9 +1280,9 @@ export function MultibootView() {
 
       {/* Target USB Drive, Queue & Execution Bar */}
       {(multibootSubTab === "browse" || multibootSubTab === "bootloader") && (
-      <div className="xv-card p-3">
-        <div className="row g-3 align-items-end">
-          <div className="col-12 col-md-6">
+      <div className="xv-card p-2 px-3">
+        <div className="row g-2 align-items-end">
+          <div className="col-12">
             <label className="form-label small fw-semibold xv-text-secondary mb-1">
               Target Multiboot Drive (System Drives A–C Blocked)
             </label>
@@ -1313,65 +1314,48 @@ export function MultibootView() {
             </div>
           </div>
 
-          <div className="col-12 col-md-6 d-flex flex-wrap gap-2 justify-content-md-end align-items-center">
-            {status && (
-              <>
-                <span
-                  className={`xv-dt-pill ${hasBootloader ? "xv-dt-pill--safe" : "xv-dt-pill--danger"}`}
-                >
-                  Bootloader: {hasBootloader ? "VTOYEFI Ready" : "MISSING"}
-                </span>
-                <span
-                  className={`xv-dt-pill ${status.hasXivigDir ? "xv-dt-pill--safe" : "xv-dt-pill--idle"}`}
-                >
-                  XIVIG: {status.hasXivigDir ? "Ready" : "Missing"}
-                </span>
-                <span
-                  className={`xv-dt-pill ${status.hasVentoyJson ? "xv-dt-pill--safe" : "xv-dt-pill--info"}`}
-                >
-                  ventoy.json: {status.hasVentoyJson ? "OK" : "None"}
-                </span>
-              </>
-            )}
-            <button
-              type="button"
-              className="xv-dt-btn-outline"
-              onClick={handleInitLayout}
-              disabled={busy || !selectedRoot || !isTauriRuntime()}
-            >
-              Init XIVIG Folders Only
-            </button>
-            {ventoyStatus?.hasVtoyEfiPartition && (
-              <>
-                <button
-                  type="button"
-                  className="xv-dt-btn-outline"
-                  onClick={() => void handleSetSecureBoot(true)}
-                  disabled={busy || !selectedDriveInfo || !isTauriRuntime()}
-                  title="Re-enables Ventoy's signed UEFI Shim (fixes red Secure Boot Violation when BIOS Secure Boot is ON)"
-                >
-                  Enable Secure Boot (MOK)
-                </button>
-                <button
-                  type="button"
-                  className="xv-dt-btn-outline"
-                  onClick={() => void handleSetSecureBoot(false)}
-                  disabled={busy || !selectedDriveInfo || !isTauriRuntime()}
-                  title="Updates VTOYEFI with /NOSB (requires disabling Secure Boot in PC BIOS)"
-                >
-                  Remove Secure Boot (/NOSB)
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              className="xv-dt-btn-soft"
-              onClick={() => void handleSecureBootHelp()}
-              title="How to fix UEFI Verification failed: (0x1A) Security Violation"
-            >
-              Secure Boot (0x1A) Help
-            </button>
-            <div className="form-check form-switch mb-0">
+          <div className="col-12 d-flex flex-wrap align-items-center justify-content-between gap-2 pt-1">
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <button
+                type="button"
+                className="xv-dt-btn-outline text-nowrap"
+                onClick={handleInitLayout}
+                disabled={busy || !selectedRoot || !isTauriRuntime()}
+              >
+                Init XIVIG Folders Only
+              </button>
+              {ventoyStatus?.hasVtoyEfiPartition && (
+                <>
+                  <button
+                    type="button"
+                    className="xv-dt-btn-outline text-nowrap"
+                    onClick={() => void handleSetSecureBoot(true)}
+                    disabled={busy || !selectedDriveInfo || !isTauriRuntime()}
+                    title="Re-enables Ventoy's signed UEFI Shim (fixes red Secure Boot Violation when BIOS Secure Boot is ON)"
+                  >
+                    Enable Secure Boot (MOK)
+                  </button>
+                  <button
+                    type="button"
+                    className="xv-dt-btn-outline text-nowrap"
+                    onClick={() => void handleSetSecureBoot(false)}
+                    disabled={busy || !selectedDriveInfo || !isTauriRuntime()}
+                    title="Updates VTOYEFI with /NOSB (requires disabling Secure Boot in PC BIOS)"
+                  >
+                    Remove Secure Boot (/NOSB)
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="xv-dt-btn-soft text-nowrap"
+                onClick={() => void handleSecureBootHelp()}
+                title="How to fix UEFI Verification failed: (0x1A) Security Violation"
+              >
+                Secure Boot (0x1A) Help
+              </button>
+            </div>
+            <div className="form-check form-switch mb-0 text-nowrap">
               <input
                 id="mb-dry-run"
                 type="checkbox"
