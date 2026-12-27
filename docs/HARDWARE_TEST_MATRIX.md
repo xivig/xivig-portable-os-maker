@@ -5,7 +5,7 @@
 > **Safety Rule:** Never run destructive disk tests on a machine containing valuable data or in unattended CI.
 > Use disposable VHDX images inside a Windows VM first, then disposable USB/SATA/NVMe media on a dedicated station.
 
-## 0. Final Release Evidence Checklist (2 / 12 Automated Verified; 10 / 12 Pending Hardware/VM)
+## 0. Final Release Evidence Checklist (3 / 12 Verified; 9 / 12 Pending Hardware/VM)
 
 | Status | Gate | Evidence / Required Command |
 |--------|------|-----------------------------|
@@ -16,7 +16,7 @@
 | ☐ | Restore survives all 8 crash boundaries on real NTFS volume (incl. power loss) | Unit-tested in `windows-engine::backup`; real power-loss / forced-kill NTFS test pending |
 | ☐ | Tampered restore metadata & journal rejected | Unit-tested (`rev5_wal_transition_order_*` + `RestoreTxAnchor`); live USB test pending |
 | ☐ | Restore refuses mismatched disk or destination partition | Unit-tested (`verify_restore_tx_disk_binding` w/ GUID & root); live USB swap test pending |
-| ☐ | Partition creation & deletion match exact expected geometry | Unit-tested (`largest_contiguous_free_extent`, delete renumbering); disposable VHDX test pending (`.\scripts\test-vhdx-safe.ps1 -VerifyGptLayout`) |
+| [x] | Partition creation & deletion match exact expected geometry | Unit-tested (`largest_contiguous_free_extent`, delete renumbering) + **PASSED** on disposable 64 GiB Windows 11 VHDX via `.\scripts\test-vhdx-safe.ps1 -VerifyGptLayout` (`7f44bd1`, all 4 GPT partitions `[Reserved 16 MiB, System 100 MiB FAT32, Basic OS NTFS, Recovery 1024 MiB NTFS]`, clean detach & delete) |
 | ☐ | Ventoy installs from pinned 1.1.19 package & boots physical hardware | Staged 11-file manifest hash test passes locally; live boot test pending |
 | ☐ | External SATA SSD, USB SSD, NVMe & USB HDD identification | Pending dedicated hardware station |
 | ☐ | Windows migration completes in offline WinPE environment & boots | Pending VM/hardware WinPE test |
@@ -53,7 +53,7 @@
 | VM-1 | Multiboot Ventoy prepare + `VTOYEFI` verify + ISO boot | VHDX (32 GiB USB-emulated) | Worker executes `Ventoy2Disk.exe`, verifies `VTOYEFI`, boots menu | ☐ Pending | — |
 | VM-2 | Backup + verify + restore over non-empty folder | VHDX (16 GiB exFAT) | Conflict modal shows exact paths; restored hashes match | ☐ Pending | — |
 | VM-3 | Interrupt restore mid-extract | VHDX (16 GiB exFAT) | Destination untouched (staging isolated) or recovery note recorded | ☐ Pending | — |
-| VM-4 | Partition clean + GPT + format + resize + verify | VHDX (32 GiB GPT) | Post-op `verify_partition_operation_result` confirms exact layout | ☐ Pending | — |
+| VM-4 | Partition clean + GPT + format + resize + verify | VHDX (64 GiB GPT) | Post-op `verify_partition_operation_result` confirms exact layout | [x] Passed (GPT layout, types, sizes, GUID & FS verified) | Local Win11 (`7f44bd1`) / 2026-12-27 |
 | VM-5 | WinPE offline OS Migration + boot test | VHDX → VHDX (64 GiB) | Boots cleanly in UEFI VM with isolated ESP/BCD | ☐ Pending | — |
 | VM-6 | Live-OS migration warning + locked file handling | Live VM → VHDX | Requires live-OS caveat ack; never claims full VSS snapshot | ☐ Pending | — |
 
