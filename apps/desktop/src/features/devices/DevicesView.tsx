@@ -1,28 +1,38 @@
-import { formatBusLabel, formatBytesGiB } from "../../lib/format";
+import { formatBusLabel, formatBytesGiB, isSelectableTarget } from "../../lib/format";
 import { useAppStore } from "../../stores/appStore";
 
 export function DevicesView() {
   const { disks, isScanningDisks, lastScanError, refreshDisks } = useAppStore();
 
+  const totalParts = disks.reduce((acc, d) => acc + d.partitions.length, 0);
+  const eligibleCount = disks.filter((d) => isSelectableTarget(d)).length;
+  const lockedCount = disks.filter((d) => d.isSystemDisk || d.isBootDisk || d.isReadOnly).length;
+
   return (
-    <div className="d-flex flex-column gap-3">
-      <div className="d-flex flex-wrap justify-content-between align-items-end gap-3">
-        <div>
+    <div className="d-flex flex-column gap-2">
+      <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div className="min-w-0">
           <div className="xv-eyebrow">Storage Engine</div>
-          <h1 className="xv-page-title">Devices &amp; Storage Health</h1>
-          <p className="small xv-text-secondary mb-0 mt-1">
-            Read-only enumeration. Disks are always identified by model, serial, capacity,
-            connection bus, and persistent GUID — never by drive letter alone.
+          <h1 className="xv-page-title mb-0">Devices &amp; Storage Health</h1>
+          <p className="xv-text-secondary mb-0" style={{ fontSize: "0.76rem" }}>
+            Read-only CIM enumeration bound by model, serial, capacity, bus &amp; GUID.
           </p>
         </div>
-        <button
-          type="button"
-          className="btn btn-sm xv-btn-ghost px-3"
-          disabled={isScanningDisks}
-          onClick={() => void refreshDisks()}
-        >
-          {isScanningDisks ? "Scanning…" : "Refresh Scan (Read-Only)"}
-        </button>
+        <div className="d-flex flex-wrap align-items-center gap-2">
+          <span className="xv-dt-pill xv-dt-pill--info">{disks.length} Disks</span>
+          <span className="xv-dt-pill xv-dt-pill--safe">{eligibleCount} Eligible</span>
+          {lockedCount > 0 && (
+            <span className="xv-dt-pill xv-dt-pill--danger">{lockedCount} Locked</span>
+          )}
+          <button
+            type="button"
+            className="btn btn-sm xv-btn-ghost px-3 text-nowrap"
+            disabled={isScanningDisks}
+            onClick={() => void refreshDisks()}
+          >
+            {isScanningDisks ? "Scanning…" : "↻ Refresh Scan"}
+          </button>
+        </div>
       </div>
 
       {lastScanError && (
@@ -31,43 +41,61 @@ export function DevicesView() {
         </div>
       )}
 
-      <div className="xv-panel">
-        <div className="xv-section-label">Physical Storage Device Health</div>
+      <div className="xv-panel p-2 px-3">
+        <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+          <div className="xv-section-label mb-0">Physical Storage Device Health</div>
+          <span className="xv-text-secondary font-monospace" style={{ fontSize: "0.7rem" }}>
+            Hover Disk# / Serial for full ID
+          </span>
+        </div>
         <div className="table-responsive">
           <table className="table xv-table align-middle">
             <thead>
               <tr>
+                <th>Disk</th>
                 <th>Model</th>
-                <th>Bus</th>
-                <th>Media</th>
-                <th>Device ID</th>
+                <th>Bus / Media</th>
                 <th>Serial</th>
-                <th>Capacity</th>
+                <th>Size</th>
                 <th>Table</th>
                 <th>Health</th>
-                <th>Temp</th>
-                <th>Wear</th>
+                <th>Temp / Wear</th>
                 <th>Policy</th>
               </tr>
             </thead>
             <tbody>
               {disks.map((disk) => (
                 <tr key={disk.fingerprint.uniqueId}>
-                  <td className="fw-semibold">{disk.fingerprint.model}</td>
-                  <td>{formatBusLabel(disk.fingerprint.busType)}</td>
-                  <td className="text-uppercase small xv-text-secondary">
-                    {disk.mediaType}
+                  <td
+                    className="font-monospace small fw-semibold xv-text-secondary text-nowrap"
+                    title={disk.fingerprint.deviceId}
+                  >
+                    #{disk.fingerprint.diskNumber}
                   </td>
-                  <td className="font-monospace small xv-text-secondary">
-                    {disk.fingerprint.deviceId}
+                  <td
+                    className="fw-semibold text-truncate"
+                    style={{ maxWidth: 165 }}
+                    title={disk.fingerprint.model}
+                  >
+                    {disk.fingerprint.model}
                   </td>
-                  <td className="font-monospace small xv-text-secondary">
+                  <td className="text-nowrap">
+                    <span>{formatBusLabel(disk.fingerprint.busType)}</span>
+                    <span className="xv-text-muted ms-1 text-uppercase" style={{ fontSize: "0.66rem" }}>
+                      {disk.mediaType === "unknown" ? "—" : disk.mediaType}
+                    </span>
+                  </td>
+                  <td
+                    className="font-monospace small xv-text-secondary text-truncate"
+                    style={{ maxWidth: 130 }}
+                    title={disk.fingerprint.serial ?? "N/A"}
+                  >
                     {disk.fingerprint.serial ?? "N/A"}
                   </td>
-                  <td className="fw-medium">
+                  <td className="fw-medium font-monospace text-nowrap">
                     {formatBytesGiB(disk.fingerprint.capacityBytes)}
                   </td>
-                  <td>
+                  <td className="text-nowrap">
                     <span
                       className={`xv-badge ${
                         disk.partitionStyle === "MBR" ? "xv-badge--warn" : ""
@@ -76,46 +104,50 @@ export function DevicesView() {
                       {disk.partitionStyle}
                     </span>
                   </td>
-                  <td>
+                  <td className="text-nowrap">
                     <span className="xv-badge xv-badge--safe text-capitalize">
                       {disk.healthStatus}
                     </span>
                   </td>
-                  <td className="font-monospace">
-                    {disk.tempCelsius !== null ? `${disk.tempCelsius}°C` : "—"}
-                  </td>
-                  <td style={{ minWidth: 110 }}>
-                    {disk.wearPercent !== null ? (
-                      <div className="d-flex align-items-center gap-2">
-                        <div className="xv-meter flex-grow-1">
-                          <div
-                            className="xv-meter-fill"
-                            style={{
-                              width: `${disk.wearPercent}%`,
-                              backgroundColor:
-                                disk.wearPercent > 60
-                                  ? "var(--xv-amber)"
-                                  : "var(--xv-accent)",
-                            }}
-                          />
-                        </div>
-                        <span className="small xv-text-secondary font-monospace">
-                          {disk.wearPercent}%
-                        </span>
-                      </div>
-                    ) : (
+                  <td className="text-nowrap" style={{ minWidth: 96 }}>
+                    {disk.tempCelsius === null && disk.wearPercent === null ? (
                       <span className="small xv-text-secondary">—</span>
+                    ) : (
+                      <div className="d-flex align-items-center gap-1">
+                        {disk.tempCelsius !== null && (
+                          <span className="font-monospace small">{disk.tempCelsius}°C</span>
+                        )}
+                        {disk.wearPercent !== null && (
+                          <div className="d-flex align-items-center gap-1 flex-grow-1">
+                            <div className="xv-meter flex-grow-1" style={{ height: 5, minWidth: 32 }}>
+                              <div
+                                className="xv-meter-fill"
+                                style={{
+                                  width: `${disk.wearPercent}%`,
+                                  backgroundColor:
+                                    disk.wearPercent > 60
+                                      ? "var(--xv-amber)"
+                                      : "var(--xv-accent)",
+                                }}
+                              />
+                            </div>
+                            <span className="xv-text-secondary font-monospace" style={{ fontSize: "0.7rem" }}>
+                              {disk.wearPercent}%
+                            </span>
+                          </div>
+                        )}
+                      </div>
                     )}
                   </td>
-                  <td>
+                  <td className="text-nowrap">
                     {disk.isSystemDisk ? (
-                      <span className="xv-badge xv-badge--danger">Locked: System</span>
+                      <span className="xv-badge xv-badge--danger">System</span>
                     ) : disk.isBootDisk ? (
-                      <span className="xv-badge xv-badge--danger">Locked: Boot</span>
+                      <span className="xv-badge xv-badge--danger">Boot</span>
                     ) : disk.isReadOnly ? (
                       <span className="xv-badge xv-badge--danger">Read-Only</span>
                     ) : disk.isExternal ? (
-                      <span className="xv-badge xv-badge--warn">External (Caveat)</span>
+                      <span className="xv-badge xv-badge--warn">External</span>
                     ) : (
                       <span className="xv-badge xv-badge--safe">Eligible</span>
                     )}
@@ -127,8 +159,11 @@ export function DevicesView() {
         </div>
       </div>
 
-      <div className="xv-panel">
-        <div className="xv-section-label">Disks and Logical Partitions</div>
+      <div className="xv-panel p-2 px-3">
+        <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+          <div className="xv-section-label mb-0">Disks and Logical Partitions</div>
+          <span className="xv-dt-pill xv-dt-pill--idle">{totalParts} Partitions</span>
+        </div>
         <div className="table-responsive">
           <table className="table xv-table align-middle">
             <thead>
@@ -137,7 +172,7 @@ export function DevicesView() {
                 <th>Partition</th>
                 <th>Role</th>
                 <th>Drive</th>
-                <th>Filesystem</th>
+                <th>FS</th>
                 <th>Size</th>
                 <th>Offset</th>
                 <th>Used (%)</th>
@@ -152,20 +187,36 @@ export function DevicesView() {
                       : 0;
                   return (
                     <tr key={part.id}>
-                      <td className="xv-text-secondary">{disk.fingerprint.model}</td>
-                      <td className="fw-semibold">{part.label}</td>
-                      <td className="text-uppercase small">{part.role}</td>
-                      <td className="font-monospace">{part.driveLetter ?? "—"}</td>
-                      <td>
+                      <td
+                        className="xv-text-secondary text-truncate"
+                        style={{ maxWidth: 150 }}
+                        title={disk.fingerprint.model}
+                      >
+                        {disk.fingerprint.model}
+                      </td>
+                      <td
+                        className="fw-semibold text-truncate"
+                        style={{ maxWidth: 150 }}
+                        title={part.label}
+                      >
+                        {part.label}
+                      </td>
+                      <td className="text-uppercase small text-nowrap">{part.role}</td>
+                      <td className="font-monospace fw-semibold text-nowrap">
+                        {part.driveLetter ?? "—"}
+                      </td>
+                      <td className="text-nowrap">
                         <span className="xv-badge">{part.filesystem}</span>
                       </td>
-                      <td>{formatBytesGiB(part.sizeBytes)}</td>
-                      <td className="font-monospace small xv-text-secondary">
+                      <td className="font-monospace text-nowrap">
+                        {formatBytesGiB(part.sizeBytes)}
+                      </td>
+                      <td className="font-monospace small xv-text-secondary text-nowrap">
                         {(part.offsetBytes / 1024 ** 2).toFixed(0)} MiB
                       </td>
-                      <td style={{ minWidth: 120 }}>
+                      <td className="text-nowrap" style={{ minWidth: 108 }}>
                         <div className="d-flex align-items-center gap-2">
-                          <div className="xv-meter flex-grow-1">
+                          <div className="xv-meter flex-grow-1" style={{ height: 6 }}>
                             <div
                               className="xv-meter-fill"
                               style={{
@@ -179,7 +230,10 @@ export function DevicesView() {
                               }}
                             />
                           </div>
-                          <span className="small xv-text-secondary font-monospace">
+                          <span
+                            className="xv-text-secondary font-monospace"
+                            style={{ fontSize: "0.72rem", minWidth: 28, textAlign: "right" }}
+                          >
                             {usedPct}%
                           </span>
                         </div>
