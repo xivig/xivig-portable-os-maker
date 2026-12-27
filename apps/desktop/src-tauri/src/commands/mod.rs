@@ -42,13 +42,14 @@ use windows_engine::PartitionOperationResult;
 use windows_engine::{
     add_multiboot_images_root_with_oobe, build_clone_migration_plan,
     build_multi_clone_migration_plan, build_os_migration_descriptor,
-    build_partition_operation_plan, build_raw_disk_clone_plan, clone_drive_files_root,
-    collect_used_drive_letters, create_drive_backup_root, detect_ventoy_exe_in,
-    detect_winpe_environment, has_vtoy_efi_partition, init_multiboot_layout_root,
-    inspect_restore_transaction, inspect_zip_backup, multiboot_categories,
-    preview_restore_conflicts, read_restore_tx_metadata, recover_restore_transaction,
-    remove_multiboot_image_root, restore_drive_backup_root_with_binding_and_anchor,
-    run_multi_clone_migration_dry_run, run_raw_disk_clone_dry_run, run_windows_deployment_dry_run,
+    build_partition_operation_plan, build_raw_disk_clone_plan, canonical_multi_clone_plan_json,
+    clone_drive_files_root, collect_used_drive_letters, create_drive_backup_root,
+    detect_ventoy_exe_in, detect_winpe_environment, has_vtoy_efi_partition,
+    init_multiboot_layout_root, inspect_restore_transaction, inspect_zip_backup,
+    multiboot_categories, normalize_clone_plan_for_digest, preview_restore_conflicts,
+    read_restore_tx_metadata, recover_restore_transaction, remove_multiboot_image_root,
+    restore_drive_backup_root_with_binding_and_anchor, run_multi_clone_migration_dry_run,
+    run_raw_disk_clone_dry_run, run_windows_deployment_dry_run,
     scan_incomplete_restore_transactions, scan_multiboot_root,
     validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
     verify_restore_tx_disk_binding, verify_ventoy_exe_pin, ActiveJobCancel, BackupArchiveSummary,
@@ -484,7 +485,8 @@ pub async fn issue_destructive_approval(
                 let env = detect_winpe_environment();
                 let descriptor =
                     build_os_migration_descriptor(&source, &target, &plan.source_os_drive, env)?;
-                let json = canonical_json(&(&plan, &descriptor))?;
+                let normalized_plan = normalize_clone_plan_for_digest(&plan);
+                let json = canonical_json(&(&normalized_plan, &descriptor))?;
                 store.issue(
                     "clone-migrate",
                     &plan.plan_id,
@@ -522,7 +524,7 @@ pub async fn issue_destructive_approval(
                     .ok_or_else(|| {
                         PortableOsError::SafetyViolation("Empty multi-clone batch".to_string())
                     })?;
-                let json = canonical_json(&plan)?;
+                let json = canonical_multi_clone_plan_json(&plan)?;
                 store.issue(
                     "multi-clone-migrate",
                     &plan.batch_id,
@@ -1204,7 +1206,8 @@ pub async fn run_clone_migration(
             let env = detect_winpe_environment();
             let descriptor =
                 build_os_migration_descriptor(&source, &target, &plan.source_os_drive, env)?;
-            let plan_json = canonical_json(&(&plan, &descriptor))?;
+            let normalized_plan = normalize_clone_plan_for_digest(&plan);
+            let plan_json = canonical_json(&(&normalized_plan, &descriptor))?;
             let (approval, plan_digest) = store.consume(
                 aid,
                 "clone-migrate",
@@ -1457,7 +1460,7 @@ pub async fn run_multi_clone_migration(
                     .ok_or_else(|| {
                         PortableOsError::SafetyViolation("Empty multi-clone batch".to_string())
                     })?;
-                let plan_json = canonical_json(&plan)?;
+                let plan_json = canonical_multi_clone_plan_json(&plan)?;
                 let (approval, plan_digest) = store.consume(
                     aid,
                     "multi-clone-migrate",

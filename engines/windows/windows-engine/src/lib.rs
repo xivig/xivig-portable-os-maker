@@ -32,12 +32,14 @@ use bcdboot_adapter::{
 };
 pub use clone::{
     build_clone_migration_plan, build_clone_migration_plan_with_letters,
-    build_multi_clone_migration_plan, execute_clone_migration_real,
-    execute_clone_migration_real_streaming, execute_multi_clone_migration_real_streaming,
-    normalize_batch_concurrency, run_clone_migration_dry_run, run_multi_clone_migration_dry_run,
-    verify_source_and_target_identity, CloneExecutionReport, CloneMigrationPlan, CloneMode,
-    MultiCloneExecutionReport, MultiCloneMigrationPlan, MultiProgressUpdate, MultiTargetOutcome,
-    DEFAULT_MAX_CONCURRENT_CLONES, MAX_ALLOWED_CONCURRENT_CLONES,
+    build_multi_clone_migration_plan, canonical_multi_clone_plan_json,
+    execute_clone_migration_real, execute_clone_migration_real_streaming,
+    execute_multi_clone_migration_real_streaming, normalize_batch_concurrency,
+    normalize_clone_plan_for_digest, run_clone_migration_dry_run,
+    run_multi_clone_migration_dry_run, verify_source_and_target_identity, CloneExecutionReport,
+    CloneMigrationPlan, CloneMode, MultiCloneExecutionReport, MultiCloneMigrationPlan,
+    MultiProgressUpdate, MultiTargetOutcome, DEFAULT_MAX_CONCURRENT_CLONES,
+    MAX_ALLOWED_CONCURRENT_CLONES,
 };
 pub use diskpart::{
     allocate_free_drive_letters, collect_used_drive_letters, generate_gpt_diskpart_script,

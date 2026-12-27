@@ -430,6 +430,35 @@ pub fn build_clone_migration_plan(
     build_clone_migration_plan_with_letters(source, target, mode, &[])
 }
 
+/// Normalizes out volatile live-OS NTFS byte counts (`source_used_bytes` and
+/// `required_target_bytes`) before hashing a `CloneMigrationPlan` for approval
+/// verification. All physical disk fingerprints, drive letters, compatibility flags,
+/// DiskPart scripts, commands, and confirmation phrases remain 100% locked under SHA-256.
+pub fn normalize_clone_plan_for_digest(plan: &CloneMigrationPlan) -> CloneMigrationPlan {
+    let mut normalized = plan.clone();
+    normalized.source_used_bytes = 0;
+    normalized.required_target_bytes = 0;
+    normalized
+}
+
+/// Serializes a `MultiCloneMigrationPlan` into canonical JSON for approval digest hashing,
+/// normalizing out volatile live-OS NTFS byte counts (`source_used_bytes` and
+/// `required_target_bytes`) that drift continuously on an active Windows `C:` volume.
+/// All source/target fingerprints, drive letters, scripts, commands, concurrency,
+/// compatibility flags, and confirmation phrases remain 100% locked under SHA-256.
+pub fn canonical_multi_clone_plan_json(
+    plan: &MultiCloneMigrationPlan,
+) -> Result<String, PortableOsError> {
+    let mut normalized = plan.clone();
+    normalized.source_used_bytes = 0;
+    for target in &mut normalized.targets {
+        target.source_used_bytes = 0;
+        target.required_target_bytes = 0;
+    }
+    serde_json::to_string(&normalized)
+        .map_err(|e| PortableOsError::ParseError(format!("canonical multi-clone json: {e}")))
+}
+
 /// Builds a validated multi-target `MultiCloneMigrationPlan` allocating strictly disjoint
 /// `[ESP, OS, Recovery]` drive-letter triplets across every selected internal/external target disk.
 pub fn build_multi_clone_migration_plan(
@@ -1562,5 +1591,57 @@ mod tests {
             2,
         );
         assert!(matches!(dup, Err(PortableOsError::SafetyViolation(_))));
+    }
+
+    #[test]
+    fn canonical_multi_clone_json_ignores_live_source_used_bytes_drift_only() {
+        let storage = SimulatedStorageBackend::default();
+        let disks = storage.list_disks().unwrap();
+        let mut src_a = disks[0].clone();
+        let mut src_b = disks[0].clone();
+        // Simulate active Windows C: writing 64 MiB between approval issuance and execution.
+        let part_a = src_a
+            .partitions
+            .iter_mut()
+            .find(|p| p.drive_letter.is_some())
+            .expect("source disk has a mounted partition");
+        part_a.used_bytes = 30 * 1024 * 1024 * 1024;
+        let part_b = src_b
+            .partitions
+            .iter_mut()
+            .find(|p| p.drive_letter.is_some())
+            .expect("source disk has a mounted partition");
+        part_b.used_bytes = 30 * 1024 * 1024 * 1024 + 64 * 1024 * 1024;
+        let targets = vec![disks[1].clone(), disks[2].clone()];
+        let plan_a =
+            build_multi_clone_migration_plan(&src_a, &targets, CloneMode::OsMigration, &['C'], 2)
+                .unwrap();
+        let plan_b =
+            build_multi_clone_migration_plan(&src_b, &targets, CloneMode::OsMigration, &['C'], 2)
+                .unwrap();
+
+        assert_eq!(
+            canonical_multi_clone_plan_json(&plan_a).unwrap(),
+            canonical_multi_clone_plan_json(&plan_b).unwrap(),
+            "live C: used_bytes drift must not invalidate approved multi-clone digest"
+        );
+
+        let mut tampered = plan_b.clone();
+        tampered.targets[0].target_fingerprint.serial = Some("TAMPERED".to_string());
+        assert_ne!(
+            canonical_multi_clone_plan_json(&plan_a).unwrap(),
+            canonical_multi_clone_plan_json(&tampered).unwrap(),
+            "target identity changes must still invalidate multi-clone digest"
+        );
+
+        let single_a =
+            build_clone_migration_plan(&src_a, &disks[2], CloneMode::OsMigration).unwrap();
+        let single_b =
+            build_clone_migration_plan(&src_b, &disks[2], CloneMode::OsMigration).unwrap();
+        assert_eq!(
+            serde_json::to_string(&normalize_clone_plan_for_digest(&single_a)).unwrap(),
+            serde_json::to_string(&normalize_clone_plan_for_digest(&single_b)).unwrap(),
+            "live C: used_bytes drift must not invalidate approved single-clone digest"
+        );
     }
 }

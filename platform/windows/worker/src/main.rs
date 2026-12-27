@@ -49,8 +49,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ))]
 use windows_engine::{
     build_clone_migration_plan, build_multi_clone_migration_plan, build_os_migration_descriptor,
-    detect_winpe_environment, execute_clone_migration_real_streaming,
-    execute_multi_clone_migration_real_streaming, CloneMode,
+    canonical_multi_clone_plan_json, detect_winpe_environment,
+    execute_clone_migration_real_streaming, execute_multi_clone_migration_real_streaming,
+    normalize_clone_plan_for_digest, CloneMode,
 };
 #[cfg(feature = "partition-utility-real")]
 use windows_engine::{
@@ -944,7 +945,8 @@ fn run_request(
                         .to_string(),
                 ));
             }
-            let canonical = serde_json::to_string(&(&plan, &descriptor))
+            let normalized_plan = normalize_clone_plan_for_digest(&plan);
+            let canonical = serde_json::to_string(&(&normalized_plan, &descriptor))
                 .map_err(|e| PortableOsError::ParseError(format!("canonical clone json: {e}")))?;
             let actual_digest = compute_canonical_plan_digest(
                 "clone-migrate",
@@ -1045,9 +1047,7 @@ fn run_request(
                 &used_letters,
                 max_concurrency,
             )?;
-            let canonical = serde_json::to_string(&plan).map_err(|e| {
-                PortableOsError::ParseError(format!("canonical multi-clone json: {e}"))
-            })?;
+            let canonical = canonical_multi_clone_plan_json(&plan)?;
             let first_fp = plan
                 .targets
                 .first()

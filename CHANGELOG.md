@@ -3,6 +3,10 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.5] - 2026-12-27
+### Fixed
+- **OS Migration Canonical Plan Digest Drift:** Normalized volatile live `C:` NTFS byte counts (`source_used_bytes` and `required_target_bytes`) via `normalize_clone_plan_for_digest()` and `canonical_multi_clone_plan_json()` across approval issuance, consumption, and elevated worker verification so active Windows disk writes no longer trigger `disk-identity-mismatch`. All disk fingerprints, drive letters, scripts, commands, and confirmation phrases remain locked under SHA-256.
+
 ## [1.3.4] - 2026-12-27
 ### Added
 - **Real OS Migration Enabled by Default (`os-migration-real`):** Enabled real single- and multi-target file-level OS Migration (`diskpart` + `robocopy` + `bcdboot`) through the signed privileged worker in standard releases, while keeping raw sector-by-sector `RawDiskClone` gated behind `experimental-destructive-tools`.
