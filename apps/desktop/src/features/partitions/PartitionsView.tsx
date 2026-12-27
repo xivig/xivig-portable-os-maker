@@ -589,7 +589,7 @@ export function PartitionsView() {
 
       {/* Action Selector + Parameters */}
       <div className="xv-panel d-flex flex-column gap-3">
-        <div className="xv-segmented" role="tablist" aria-label="Partition actions">
+        <div className="xv-segmented xv-segmented--wrap" role="tablist" aria-label="Partition actions">
           {ACTION_TABS.map((t, idx) => {
             const active = tab === t.id;
             return (
