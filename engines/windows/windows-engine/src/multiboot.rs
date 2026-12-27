@@ -868,21 +868,32 @@ pub fn merge_xivig_ventoy_json(existing_raw: &str) -> Result<String, PortableOsE
 
 fn install_xivig_theme_assets(ventoy_dir: &Path) -> Result<(), PortableOsError> {
     let theme_dir = ventoy_dir.join("theme").join("XIVIG");
-    fs::create_dir_all(&theme_dir).map_err(|e| {
-        PortableOsError::StorageReadError(format!(
-            "Failed creating XIVIG theme directory `{}`: {e}",
-            theme_dir.display()
-        ))
-    })?;
+    if !theme_dir.is_dir() {
+        fs::create_dir_all(&theme_dir).map_err(|e| {
+            PortableOsError::StorageReadError(format!(
+                "Failed creating XIVIG theme directory `{}`: {e}",
+                theme_dir.display()
+            ))
+        })?;
+    }
     for (rel, bytes) in crate::xivig_theme_assets::EMBEDDED_XIVIG_THEME_FILES {
         let dest = theme_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        // Skip unchanged assets (same byte length) so adding ISOs to a prepared USB stays instant.
+        if fs::metadata(&dest)
+            .ok()
+            .is_some_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+        {
+            continue;
+        }
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                PortableOsError::StorageReadError(format!(
-                    "Failed creating XIVIG theme subdir `{}`: {e}",
-                    parent.display()
-                ))
-            })?;
+            if !parent.is_dir() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    PortableOsError::StorageReadError(format!(
+                        "Failed creating XIVIG theme subdir `{}`: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
         }
         fs::write(&dest, bytes).map_err(|e| {
             PortableOsError::StorageReadError(format!(
@@ -954,80 +965,6 @@ pub fn init_multiboot_layout_root(root: &Path) -> Result<MultibootDriveStatus, P
     let status = scan_multiboot_root(root)?;
     write_installed_txt(&xivig_dir, &status.items)?;
     scan_multiboot_root(root)
-}
-
-fn sha256_file_hex(path: &Path) -> Result<String, PortableOsError> {
-    let mut f = File::open(path).map_err(|e| {
-        PortableOsError::StorageReadError(format!(
-            "Failed opening `{}` for SHA-256 verification: {e}",
-            path.display()
-        ))
-    })?;
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len <= 64 * 1024 * 1024 {
-        let mut buf = Vec::with_capacity(len as usize);
-        f.read_to_end(&mut buf).map_err(|e| {
-            PortableOsError::StorageReadError(format!("Failed reading `{}`: {e}", path.display()))
-        })?;
-        let digest = portableos_core::sha256_bytes(&buf);
-        let mut out = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{b:02x}");
-        }
-        return Ok(out);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let escaped = path.to_string_lossy().replace('\'', "''");
-        let ps = PathBuf::from(
-            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
-        )
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-        let out = std::process::Command::new(ps)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "(Get-FileHash -LiteralPath '{escaped}' -Algorithm SHA256).Hash.ToLower()"
-                ),
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .creation_flags(0x0800_0000)
-            .output()
-            .map_err(|e| {
-                PortableOsError::StorageReadError(format!("Failed running Get-FileHash: {e}"))
-            })?;
-        let hex = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Ok(hex);
-        }
-        Err(PortableOsError::StorageReadError(format!(
-            "Invalid SHA-256 output for `{}`",
-            path.display()
-        )))
-    }
-    #[cfg(not(windows))]
-    {
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(|e| {
-            PortableOsError::StorageReadError(format!("Failed reading `{}`: {e}", path.display()))
-        })?;
-        let digest = portableos_core::sha256_bytes(&buf);
-        let mut out = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{b:02x}");
-        }
-        Ok(out)
-    }
 }
 
 fn check_free_space_bytes(root: &Path) -> Option<u64> {
@@ -1105,6 +1042,17 @@ where
         None => None,
     };
     if !dry_run {
+        on_progress(MultibootProgress {
+            file_name: String::new(),
+            file_index: 0,
+            total_files: requests.len(),
+            percent: 0.0,
+            bytes_done: 0,
+            total_bytes: 0,
+            speed_mbps: None,
+            eta_seconds: None,
+            message: "Checking XIVIG folders, theme assets & ventoy.json…".to_string(),
+        });
         let _ = init_multiboot_layout_root(root)?;
     }
 
@@ -1255,10 +1203,25 @@ where
         let stage = dst_dir.join(format!("{file_name}.copying"));
         // Remove any stale staging file left behind by an interrupted previous copy.
         let _ = fs::remove_file(&stage);
-        let copy_res = (|| -> Result<u64, std::io::Error> {
+        on_progress(MultibootProgress {
+            file_name: file_name.clone(),
+            file_index: idx + 1,
+            total_files,
+            percent: 0.0,
+            bytes_done: 0,
+            total_bytes: file_size,
+            speed_mbps: None,
+            eta_seconds: None,
+            message: format!(
+                "Starting copy of {file_name} ({:.1} MiB) → XIVIG\\{category}\\",
+                file_size as f64 / (1024.0 * 1024.0)
+            ),
+        });
+        let copy_res = (|| -> Result<(u64, String), std::io::Error> {
             let mut reader = File::open(&src)?;
             let mut writer = File::create(&stage)?;
             let mut buf = vec![0u8; 4 * 1024 * 1024];
+            let mut src_hasher = portableos_core::Sha256::new();
             let mut written = 0u64;
             let started = std::time::Instant::now();
             let mut last_emit = std::time::Instant::now()
@@ -1273,7 +1236,9 @@ where
                 if n == 0 {
                     break;
                 }
-                writer.write_all(&buf[..n])?;
+                let chunk = &buf[..n];
+                writer.write_all(chunk)?;
+                src_hasher.update(chunk);
                 written += n as u64;
                 let now = std::time::Instant::now();
                 let dt_sample = now.duration_since(prev_t).as_secs_f64();
@@ -1348,15 +1313,21 @@ where
                     format!("Copied byte count mismatch ({written} != {file_size})"),
                 ));
             }
-            Ok(written)
+            let digest = src_hasher.finalize();
+            let mut src_hex = String::with_capacity(64);
+            for b in digest {
+                src_hex.push_str(&format!("{b:02x}"));
+            }
+            Ok((written, src_hex))
         })();
 
-        // Finding 11: Verify source did not change mid-copy and staged payload SHA-256 matches!
+        // Finding 11: Verify source did not change mid-copy and staged payload SHA-256 matches
+        // (source hash was computed in-flight during copy; stage hash streams live progress).
         let verified_res: Result<u64, PortableOsError> = match copy_res {
             Err(err) => Err(PortableOsError::StorageReadError(format!(
                 "Copy failed: {err}"
             ))),
-            Ok(bytes_copied) => {
+            Ok((bytes_copied, src_hash)) => {
                 let src_meta_after = fs::metadata(&src).map_err(|e| {
                     PortableOsError::StorageReadError(format!("Source disappeared mid-copy: {e}"))
                 })?;
@@ -1368,8 +1339,73 @@ where
                             .to_string(),
                     ))
                 } else {
-                    let src_hash = sha256_file_hex(&src)?;
-                    let dst_hash = sha256_file_hex(&stage)?;
+                    let dst_hash = (|| -> Result<String, PortableOsError> {
+                        let mut f = File::open(&stage).map_err(|e| {
+                            PortableOsError::StorageReadError(format!(
+                                "Failed opening staged file for SHA-256 verify: {e}"
+                            ))
+                        })?;
+                        let mut hasher = portableos_core::Sha256::new();
+                        let mut buf = vec![0u8; 4 * 1024 * 1024];
+                        let mut hashed = 0u64;
+                        let v_start = std::time::Instant::now();
+                        let mut last_emit = v_start
+                            .checked_sub(std::time::Duration::from_secs(1))
+                            .unwrap_or(v_start);
+                        loop {
+                            let n = f.read(&mut buf).map_err(|e| {
+                                PortableOsError::StorageReadError(format!(
+                                    "Failed reading staged file for SHA-256 verify: {e}"
+                                ))
+                            })?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                            hashed += n as u64;
+                            let now = std::time::Instant::now();
+                            if hashed >= file_size
+                                || now.duration_since(last_emit).as_millis() >= 250
+                            {
+                                last_emit = now;
+                                let elapsed = now.duration_since(v_start).as_secs_f64().max(0.001);
+                                let bps = hashed as f64 / elapsed;
+                                let speed_mbps = Some((bps / (1024.0 * 1024.0)) as f32);
+                                let eta = if bps > 0.0 && file_size > hashed {
+                                    Some(((file_size - hashed) as f64 / bps).ceil() as u64)
+                                } else {
+                                    Some(0)
+                                };
+                                let pct = if file_size > 0 {
+                                    ((hashed as f64 / file_size as f64) * 100.0).min(100.0) as f32
+                                } else {
+                                    100.0
+                                };
+                                on_progress(MultibootProgress {
+                                    file_name: file_name.clone(),
+                                    file_index: idx + 1,
+                                    total_files,
+                                    percent: pct,
+                                    bytes_done: hashed,
+                                    total_bytes: file_size,
+                                    speed_mbps,
+                                    eta_seconds: eta,
+                                    message: format!(
+                                        "Verifying SHA-256 on drive: {file_name} ({:.1} / {:.1} MiB · {:.1} MB/s)",
+                                        hashed as f64 / (1024.0 * 1024.0),
+                                        file_size as f64 / (1024.0 * 1024.0),
+                                        bps / (1024.0 * 1024.0)
+                                    ),
+                                });
+                            }
+                        }
+                        let d = hasher.finalize();
+                        let mut hex = String::with_capacity(64);
+                        for b in d {
+                            hex.push_str(&format!("{b:02x}"));
+                        }
+                        Ok(hex)
+                    })()?;
                     if !portableos_core::constant_time_eq(&src_hash, &dst_hash) {
                         Err(PortableOsError::SafetyViolation(format!(
                             "Copied image SHA-256 mismatch (src={src_hash}, dst={dst_hash})."
