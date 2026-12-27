@@ -542,7 +542,7 @@ export function MultibootView() {
         html: `
           <div class="xv-swal-subtitle text-start">
             Creating folders alone (<code>XIVIG/</code>) does <strong>not</strong> make a USB bootable.
-            To install the real <strong>MBR/EFI bootloader + 32 MB <code>VTOYEFI</code> partition</strong>,
+            To install the real <strong>MBR/EFI bootloader &amp; 32 MB boot partition</strong>,
             Xivig invokes the official <code>Ventoy2Disk.exe</code> binary:
             <ol class="mt-2 mb-2 ps-3">
               <li>Download official Ventoy from <a href="https://www.ventoy.net/en/download.html" target="_blank" rel="noreferrer">ventoy.net</a> and extract the zip.</li>
@@ -583,7 +583,7 @@ export function MultibootView() {
         <div class="xv-swal-subtitle text-start">
           ${
             alreadyHasBootloader
-              ? "Updates the 32 MB <code>VTOYEFI</code> bootloader (keeping your ISOs &amp; volume label intact) and syncs the <code>XIVIG/</code> layout."
+              ? "Updates the 32 MB boot partition (keeping your ISOs &amp; <code>XIVIG</code> volume label intact) and syncs the <code>XIVIG/</code> layout."
               : "<strong>ERASES ALL DATA on Disk " +
                 drive.diskNumber +
                 "</strong>, installs the real Ventoy MBR/EFI bootloader, labels the main data partition <code>XIVIG</code> (instead of <code>Ventoy</code>), keeps the 32 MB boot partition as <code>VTOYEFI</code> (required by Ventoy 1.1.19 for UEFI/Secure Boot/updates), and creates the <code>XIVIG/</code> layout."
@@ -691,7 +691,7 @@ export function MultibootView() {
       const pick = await Swal.fire({
         icon: "info",
         title: "Locate Ventoy2Disk.exe",
-        html: `<div class="xv-swal-subtitle">Select the official Ventoy 1.1.19 <code>Ventoy2Disk.exe</code> so Xivig can update the <code>VTOYEFI</code> boot partition.</div>`,
+        html: `<div class="xv-swal-subtitle">Select the official Ventoy 1.1.19 <code>Ventoy2Disk.exe</code> so Xivig can update the 32 MB boot partition.</div>`,
         showCancelButton: true,
         confirmButtonText: "Locate Ventoy2Disk.exe…",
         cancelButtonText: "Cancel",
@@ -714,7 +714,7 @@ export function MultibootView() {
     if (!liveVentoy.hasVtoyEfiPartition) {
       await showErrorAlert(
         "No Ventoy Bootloader Detected",
-        `Disk ${drive.diskNumber} (${drive.root.slice(0, 2)}) has no 32 MB \`VTOYEFI\` partition to update.`
+        `Disk ${drive.diskNumber} (${drive.root.slice(0, 2)}) has no 32 MB multiboot boot partition to update.`
       );
       return;
     }
@@ -732,8 +732,8 @@ export function MultibootView() {
           <ul class="mt-2 mb-2 ps-3 small">
             <li>${
               enable
-                ? "Installs Ventoy's Microsoft-signed UEFI Shim on the 32 MB <code>VTOYEFI</code> partition (fixes the <strong>red</strong> ASUS Secure Boot Violation screen)."
-                : "Replaces the Secure Boot shim on the 32 MB <code>VTOYEFI</code> partition with the non-Secure-Boot bootloader."
+                ? "Installs Ventoy's Microsoft-signed UEFI Shim on the 32 MB boot partition (fixes the <strong>red</strong> ASUS Secure Boot Violation screen)."
+                : "Replaces the Secure Boot shim on the 32 MB boot partition with the non-Secure-Boot bootloader."
             }</li>
             <li><strong>Keeps all ISOs, <code>XIVIG/</code> folders, and <code>ventoy.json</code> intact.</strong></li>
             <li>${
@@ -791,8 +791,8 @@ export function MultibootView() {
       await showDeploySuccessAlert(
         enable ? "Secure Boot Support Enabled" : "Secure Boot Support Removed",
         enable
-          ? `Updated \`VTOYEFI\` on Disk ${drive.diskNumber} with the signed UEFI Shim. All ISOs preserved. Enroll \`ENROLL_THIS_KEY_IN_MOKMANAGER.cer\` once on first boot if prompted.`
-          : `Updated \`VTOYEFI\` on Disk ${drive.diskNumber} with \`/NOSB\` (Secure Boot OFF). All ISOs preserved. Disable Secure Boot (\`Other OS\` / \`Disabled\`) in your PC BIOS before booting.`
+          ? `Updated the 32 MB boot partition on Disk ${drive.diskNumber} with the signed UEFI Shim. All ISOs preserved. Enroll \`ENROLL_THIS_KEY_IN_MOKMANAGER.cer\` once on first boot if prompted.`
+          : `Updated the 32 MB boot partition on Disk ${drive.diskNumber} with \`/NOSB\` (Secure Boot OFF). All ISOs preserved. Disable Secure Boot (\`Other OS\` / \`Disabled\`) in your PC BIOS before booting.`
       );
     } catch (err) {
       const msg = formatIpcError(err);
@@ -910,9 +910,9 @@ export function MultibootView() {
                 : 0;
             const preparedStatus =
               hasBootloader && status?.hasXivigDir
-                ? { label: "Prepared (Ventoy + XIVIG)", tone: "var(--xv-success-bright)" }
+                ? { label: "Prepared (XIVIG Multiboot)", tone: "var(--xv-success-bright)" }
                 : hasBootloader
-                  ? { label: "Bootloader ready (VTOYEFI)", tone: "var(--xv-accent-bright)" }
+                  ? { label: "Bootloader ready", tone: "var(--xv-accent-bright)" }
                   : { label: "Not prepared", tone: "var(--xv-text-primary)" };
             return (
               <div className={needsSetup ? "col-12 col-lg-5" : "col-12"}>
@@ -921,7 +921,7 @@ export function MultibootView() {
                     <span className="xv-section-label mb-0">Drive Summary</span>
                     <div className="d-flex flex-wrap align-items-center gap-1">
                       <span className={`xv-dt-pill ${hasBootloader ? "xv-dt-pill--safe" : "xv-dt-pill--danger"}`}>
-                        Boot: {hasBootloader ? "VTOYEFI Ready" : "Missing"}
+                        Boot: {hasBootloader ? "Ready" : "Missing"}
                       </span>
                       <span className={`xv-dt-pill ${status?.hasXivigDir ? "xv-dt-pill--safe" : "xv-dt-pill--idle"}`}>
                         XIVIG: {status?.hasXivigDir ? "Ready" : "None"}
@@ -1079,7 +1079,7 @@ export function MultibootView() {
                   {selectedDriveInfo ? (
                     hasBootloader ? (
                       <>
-                        <code>VTOYEFI</code> present on{" "}
+                        Bootloader ready on{" "}
                         <strong>
                           Disk {selectedDriveInfo.diskNumber} ({selectedDriveInfo.root.slice(0, 2)})
                         </strong>
@@ -1088,11 +1088,11 @@ export function MultibootView() {
                       </>
                     ) : (
                       <>
-                        <strong><code>VTOYEFI</code> missing</strong> on{" "}
+                        <strong>Multiboot bootloader missing</strong> on{" "}
                         <strong>
                           Disk {selectedDriveInfo.diskNumber} ({selectedDriveInfo.root.slice(0, 2)})
                         </strong>
-                        . Runs verified <code>Ventoy2Disk.exe</code> (<code>/NOSB</code>) and{" "}
+                        . Installs the verified bootloader, labels the drive <strong>XIVIG</strong>, and{" "}
                         <strong>erases all data</strong> — back up first.
                       </>
                     )
@@ -1418,7 +1418,7 @@ export function MultibootView() {
                     className="xv-dt-btn-outline text-nowrap"
                     onClick={() => void handleSetSecureBoot(false)}
                     disabled={busy || !selectedDriveInfo || !isTauriRuntime()}
-                    title="Updates VTOYEFI with /NOSB (requires disabling Secure Boot in PC BIOS)"
+                    title="Updates the 32 MB boot partition with /NOSB (requires disabling Secure Boot in PC BIOS)"
                   >
                     Remove Secure Boot (/NOSB)
                   </button>

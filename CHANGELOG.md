@@ -3,6 +3,10 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.7] - 2026-12-27
+### Changed
+- **Multiboot UI Terminology Cleanup:** Replaced raw `VTOYEFI` / `Ventoy2Disk.exe` wording in onboarding banners, status pills, Drive Summary, and dialogs with clean **Multiboot bootloader** / **32 MB boot partition** / **Prepared (XIVIG Multiboot)** text (retaining `VTOYEFI` only inside BIOS MokManager enrollment instructions and the compatibility note).
+
 ## [1.3.6] - 2026-12-27
 ### Added
 - **XIVIG Data Partition Labeling on Fresh Multiboot Prepare:** Automatically labels partition 1 as `XIVIG` (instead of `Ventoy`) on fresh Ventoy installs via `label.exe` (with `Set-Volume` fallback, 3× retry settle delay, `vol` read-back verification, and strict `A:`–`C:` hard-blocking), while preserving `VTOYEFI` for Ventoy 1.1.19 UEFI/Secure Boot/update compatibility.
