@@ -2484,9 +2484,7 @@ pub async fn scan_incomplete_restore_txs() -> Result<Vec<IncompleteRestoreTx>, P
                 let Ok(root) = validate_live_non_system_root(&root_str) else {
                     continue;
                 };
-                let Ok(tx_dirs) = scan_incomplete_restore_transactions(&root) else {
-                    continue;
-                };
+                let tx_dirs = scan_incomplete_restore_transactions(&root)?;
                 for tx_dir in tx_dirs {
                     let sum = inspect_restore_transaction(&root, &tx_dir);
                     found.push(IncompleteRestoreTx {
@@ -2644,13 +2642,41 @@ pub async fn restore_drive_backup(
         let tx_binding = target_fp.as_ref().map(|fp| {
             let archive_sha =
                 portableos_core::sha256_file_hex(std::path::Path::new(zip_path.trim())).ok();
+            let part_guid = root
+                .to_string_lossy()
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .and_then(|ch| {
+                    WindowsReadOnlyStorageBackend
+                        .list_disks()
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter()
+                                .find(|d| d.fingerprint.unique_id == fp.unique_id)
+                                .and_then(|d| {
+                                    d.partitions.into_iter().find_map(|p| {
+                                        let pl = p
+                                            .drive_letter
+                                            .as_deref()
+                                            .and_then(|s| s.trim().chars().next())
+                                            .map(|c| c.to_ascii_uppercase());
+                                        if pl == Some(ch) {
+                                            p.partition_guid
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                })
+                        })
+                });
             RestoreTxMetadata {
                 operation_id: op_id.clone(),
                 target_root: root.to_string_lossy().to_string(),
                 disk_unique_id: fp.unique_id.clone(),
                 disk_serial: fp.serial.clone(),
                 disk_capacity_bytes: fp.capacity_bytes,
-                partition_guid: None,
+                partition_guid: part_guid,
                 archive_sha256: archive_sha,
                 expected_files: Vec::new(),
                 original_hashes: std::collections::BTreeMap::new(),

@@ -3647,4 +3647,46 @@ mod tests {
             let _ = fs::remove_dir_all(&p);
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_real_windows_ntfs_junction_as_restore_tx_dir() {
+        let root = temp_dir("junc-root");
+        let outside = temp_dir("junc-outside");
+        fs::write(outside.join("secret.txt"), b"DO-NOT-DELETE").unwrap();
+        let junction = root.join(".xivig-restore-tx-evil");
+        let status = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("mklink /J must run");
+        assert!(status.success(), "mklink /J failed");
+
+        // Both scanner and recoverer MUST hard-reject the real NTFS junction!
+        let scan_err = scan_incomplete_restore_transactions(&root).unwrap_err();
+        assert!(
+            scan_err.to_string().contains("symlink/junction"),
+            "unexpected scan error: {scan_err}"
+        );
+        let rec_err = recover_restore_transaction(&root, &junction).unwrap_err();
+        assert!(
+            rec_err.to_string().contains("symlink/junction"),
+            "unexpected recover error: {rec_err}"
+        );
+        // Outside target MUST be completely untouched!
+        assert_eq!(
+            fs::read(outside.join("secret.txt")).unwrap(),
+            b"DO-NOT-DELETE"
+        );
+
+        let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
 }
