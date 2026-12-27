@@ -593,6 +593,44 @@ fn proportional_size_tolerance(target_bytes: u64) -> u64 {
     }
 }
 
+/// Computes the largest contiguous unallocated byte extent `(start, len)` from pre-operation
+/// partition geometry, respecting 1 MiB GPT start/end alignment margins (P0 Finding 5).
+pub fn largest_contiguous_free_extent(disk: &DiskInfo) -> Option<(u64, u64)> {
+    let cap = disk.fingerprint.capacity_bytes;
+    let margin = MIB;
+    if cap <= 2 * margin {
+        return None;
+    }
+    let usable_start = margin;
+    let usable_end = cap.saturating_sub(margin);
+    let mut intervals: Vec<(u64, u64)> = disk
+        .partitions
+        .iter()
+        .filter(|p| p.size_bytes > 0)
+        .map(|p| (p.offset_bytes, p.offset_bytes.saturating_add(p.size_bytes)))
+        .collect();
+    intervals.sort_by_key(|(s, _)| *s);
+    let mut cursor = usable_start;
+    let mut best: Option<(u64, u64)> = None;
+    for (start, end) in intervals {
+        let clamped_s = start.max(usable_start);
+        if clamped_s > cursor {
+            let gap = clamped_s - cursor;
+            if best.is_none_or(|(_, bl)| gap > bl) {
+                best = Some((cursor, gap));
+            }
+        }
+        cursor = cursor.max(end);
+    }
+    if usable_end > cursor {
+        let gap = usable_end - cursor;
+        if best.is_none_or(|(_, bl)| gap > bl) {
+            best = Some((cursor, gap));
+        }
+    }
+    best
+}
+
 /// Checks whether a created partition's observed `role` / `partition_guid` matches `kind`.
 fn created_partition_matches_kind(
     created: &portableos_models::PartitionInfo,
@@ -722,15 +760,19 @@ pub fn verify_partition_operation_against_pre(
                     ),
                 );
             }
-            // P1 Finding 6: Derive expected size from free extent when size_mb is None —
-            // never copy observed size_bytes as its own expected value!
-            let used_pre: u64 = pre_disk.partitions.iter().map(|p| p.size_bytes).sum();
-            let free_pre = pre_disk.fingerprint.capacity_bytes.saturating_sub(used_pre);
+            // P0 Finding 5: Derive expected extent from actual contiguous free-extent map
+            // instead of naive summed partition-size subtraction!
+            let free_extent = largest_contiguous_free_extent(pre_disk);
+            let free_pre = free_extent.map(|(_, len)| len).unwrap_or(0);
             let derived_size_bytes = size_mb.map(|m| m.saturating_mul(MIB)).unwrap_or(free_pre);
             let expected = ExpectedPartitionState {
                 disk_fingerprint: pre_disk.fingerprint.clone(),
                 partition_number: created.index,
-                offset_bytes: None,
+                offset_bytes: if size_mb.is_none() {
+                    free_extent.map(|(s, _)| s)
+                } else {
+                    None
+                },
                 size_bytes: Some(derived_size_bytes),
                 partition_type: Some(format!("{kind:?}")),
                 filesystem: filesystem.map(|fs_req| match fs_req {
@@ -838,32 +880,74 @@ pub fn verify_partition_operation_against_pre(
             )
         }
         PartitionAction::DeletePartition { partition_number } => {
-            let still_exists = post_disk
-                .partitions
-                .iter()
-                .any(|p| p.index == Some(*partition_number));
+            // P1 Finding 6: Verify deleted partition is absent AND every surviving partition
+            // matches pre-op geometry/filesystem/drive-letter even if Windows renumbered indices!
             let expected_count = pre_disk.partitions.len().saturating_sub(1);
-            if still_exists || post_disk.partitions.len() != expected_count {
+            if post_disk.partitions.len() != expected_count {
                 return (
                     false,
                     format!(
-                        "Post-op mismatch: Partition {partition_number} still_exists={still_exists}, count={} (expected {expected_count}).",
+                        "Post-op mismatch: DeletePartition({partition_number}) expected {expected_count} partition(s), found {}.",
                         post_disk.partitions.len()
                     ),
                 );
             }
-            if let Some(msg) = assert_unrelated_partitions_unchanged(
-                pre_disk,
-                post_disk,
-                Some(*partition_number),
-                &format!("DeletePartition({partition_number})"),
-            ) {
-                return (false, msg);
+            let Some(pre_target) = pre_disk
+                .partitions
+                .iter()
+                .find(|p| p.index == Some(*partition_number))
+            else {
+                return (
+                    false,
+                    format!("Pre-op Partition {partition_number} not found in snapshot."),
+                );
+            };
+            // Target's exact byte extent must NOT survive in post_disk!
+            if post_disk.partitions.iter().any(|p| {
+                p.offset_bytes == pre_target.offset_bytes && p.size_bytes == pre_target.size_bytes
+            }) {
+                return (
+                    false,
+                    format!(
+                        "Post-op mismatch: deleted Partition {partition_number} extent (offset={}, size={}) is still present.",
+                        pre_target.offset_bytes, pre_target.size_bytes
+                    ),
+                );
+            }
+            for pre_p in &pre_disk.partitions {
+                if pre_p.index == Some(*partition_number) {
+                    continue;
+                }
+                let pre_letter = pre_p
+                    .drive_letter
+                    .as_deref()
+                    .and_then(|s| s.trim().chars().next())
+                    .map(|c| c.to_ascii_uppercase());
+                let matched = post_disk.partitions.iter().any(|post_p| {
+                    let post_letter = post_p
+                        .drive_letter
+                        .as_deref()
+                        .and_then(|s| s.trim().chars().next())
+                        .map(|c| c.to_ascii_uppercase());
+                    post_p.offset_bytes == pre_p.offset_bytes
+                        && post_p.size_bytes == pre_p.size_bytes
+                        && post_p.filesystem == pre_p.filesystem
+                        && post_letter == pre_letter
+                });
+                if !matched {
+                    return (
+                        false,
+                        format!(
+                            "Post-op mismatch: surviving Partition {:?} (offset={}, size={}, {:?}, letter={pre_letter:?}) was missing or mutated during DeletePartition({partition_number}).",
+                            pre_p.index, pre_p.offset_bytes, pre_p.size_bytes, pre_p.filesystem
+                        ),
+                    );
+                }
             }
             (
                 true,
                 format!(
-                    "Verified Partition {partition_number} deleted and all remaining {} partition(s) unchanged.",
+                    "Verified Partition {partition_number} deleted and all {} surviving partition(s) match pre-op identity & geometry.",
                     post_disk.partitions.len()
                 ),
             )
@@ -1976,5 +2060,57 @@ mod tests {
             },
         );
         assert!(!ok_role);
+
+        // Largest contiguous free extent MUST find the biggest gap, not sum of disconnected gaps!
+        let mut gap_disk = sample_usb();
+        gap_disk.fingerprint.capacity_bytes = 20_000 * MIB;
+        gap_disk.partitions = vec![
+            portableos_models::PartitionInfo {
+                id: "p1".to_string(),
+                index: Some(1),
+                label: "A".to_string(),
+                filesystem: portableos_models::FilesystemType::Ntfs,
+                role: portableos_models::PartitionRole::Data,
+                offset_bytes: 1001 * MIB,
+                size_bytes: 2000 * MIB,
+                used_bytes: 0,
+                drive_letter: Some("F:".to_string()),
+                partition_guid: None,
+                is_boot: false,
+                is_system: false,
+            },
+            portableos_models::PartitionInfo {
+                id: "p2".to_string(),
+                index: Some(2),
+                label: "B".to_string(),
+                filesystem: portableos_models::FilesystemType::ExFat,
+                role: portableos_models::PartitionRole::Data,
+                offset_bytes: 10_001 * MIB,
+                size_bytes: 5000 * MIB,
+                used_bytes: 0,
+                drive_letter: Some("G:".to_string()),
+                partition_guid: None,
+                is_boot: false,
+                is_system: false,
+            },
+        ];
+        // Gaps: [1..1001]=1000 MiB, [3001..10001]=7000 MiB, [15001..19999]=4998 MiB -> largest is 7000 MiB!
+        assert_eq!(
+            largest_contiguous_free_extent(&gap_disk),
+            Some((3001 * MIB, 7000 * MIB))
+        );
+
+        // DeletePartition MUST pass when Windows renumbers surviving Partition 2 -> Partition 1 cleanly!
+        let mut post_renum = gap_disk.clone();
+        post_renum.partitions.remove(0);
+        post_renum.partitions[0].index = Some(1);
+        let (ok_renum, _) = verify_partition_operation_against_pre(
+            &gap_disk,
+            &post_renum,
+            &PartitionAction::DeletePartition {
+                partition_number: 1,
+            },
+        );
+        assert!(ok_renum);
     }
 }

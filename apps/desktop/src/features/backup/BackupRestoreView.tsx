@@ -162,7 +162,12 @@ export function BackupRestoreView() {
     if (!res.isConfirmed) return;
     setRecoveringTx(`${tx.targetRoot}:${tx.txDirName}`);
     try {
-      const msg = await recoverRestoreTx(tx.targetRoot, tx.txDirName);
+      const msg = await recoverRestoreTx(
+        tx.targetRoot,
+        tx.txDirName,
+        tx.metaSha256,
+        tx.journalSha256
+      );
       pushLog(`[RECOVERED] ${msg}`);
       await showDeploySuccessAlert("Restore Transaction Recovered", msg);
       await refreshIncompleteTxs();

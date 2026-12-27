@@ -1440,25 +1440,47 @@ pub fn recover_restore_transaction(
     }
     let tx_completed = validate_wal_records(&records)?;
     if tx_completed {
-        // P0 Finding 1: Do NOT blindly delete tx_dir just because tx-complete exists!
-        // Verify every committed file exists at dst_root (and matches replacement hash if stored),
-        // and verify expected_files (when present in tx-meta.json) matches the committed set.
-        let committed_set: Vec<&str> = records
-            .iter()
-            .filter(|r| r.state == "committed")
-            .map(|r| r.rel_path.as_str())
-            .collect();
-        if let Some(ref meta) = tx_meta {
-            for exp in &meta.expected_files {
-                if !committed_set.contains(&exp.as_str()) {
-                    return Err(PortableOsError::SafetyViolation(format!(
-                        "RecoveryRequired: tx-complete missing expected file `{exp}` from tx-meta.json; retaining `{}`.",
-                        tx_dir.display()
-                    )));
-                }
+        // P0 Finding 2: Require exact normalized set equality ExpectedFiles == CommittedFiles,
+        // reject duplicate normalized committed paths, and require a valid 64-hex replacement
+        // SHA-256 for EVERY committed file matching disk before cleaning up tx_dir!
+        let meta = tx_meta.as_ref().ok_or_else(|| {
+            PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: tx-complete lacks mandatory `{RESTORE_TX_META_FILE}`; retaining `{}`.",
+                tx_dir.display()
+            ))
+        })?;
+        let mut committed_norm = std::collections::BTreeSet::<String>::new();
+        let mut committed_raw = Vec::<&str>::new();
+        for rec in records.iter().filter(|r| r.state == "committed") {
+            let norm = rec.rel_path.replace('\\', "/").to_ascii_lowercase();
+            if !committed_norm.insert(norm) {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: duplicate normalized committed path `{}` in WAL; retaining `{}`.",
+                    rec.rel_path,
+                    tx_dir.display()
+                )));
+            }
+            committed_raw.push(rec.rel_path.as_str());
+        }
+        let mut expected_norm = std::collections::BTreeSet::<String>::new();
+        for exp in &meta.expected_files {
+            let norm = exp.replace('\\', "/").to_ascii_lowercase();
+            if !expected_norm.insert(norm) {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: duplicate normalized expected path `{exp}` in `{RESTORE_TX_META_FILE}`; retaining `{}`.",
+                    tx_dir.display()
+                )));
             }
         }
-        for rel in &committed_set {
+        if expected_norm != committed_norm {
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: tx-complete committed set ({} file(s)) does not match expected_files ({} file(s)); retaining `{}`.",
+                committed_norm.len(),
+                expected_norm.len(),
+                tx_dir.display()
+            )));
+        }
+        for rel in &committed_raw {
             let dst = validate_contained_destination(dst_root, rel)?;
             let dm = fs::symlink_metadata(&dst).map_err(|e| {
                 PortableOsError::SafetyViolation(format!(
@@ -1472,17 +1494,24 @@ pub fn recover_restore_transaction(
                     tx_dir.display()
                 )));
             }
-            if let Some(expected_hash) = tx_meta
-                .as_ref()
-                .and_then(|m| m.replacement_hashes.get(*rel))
-            {
-                let actual = compute_sha256_hex(&dst)?;
-                if !actual.eq_ignore_ascii_case(expected_hash) {
-                    return Err(PortableOsError::SafetyViolation(format!(
-                        "RecoveryRequired: tx-complete file `{rel}` hash mismatch; retaining `{}`.",
-                        tx_dir.display()
-                    )));
-                }
+            let expected_hash = meta.replacement_hashes.get(*rel).ok_or_else(|| {
+                PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: tx-complete missing mandatory replacement SHA-256 for `{rel}`; retaining `{}`.",
+                    tx_dir.display()
+                ))
+            })?;
+            if expected_hash.len() != 64 || !expected_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: tx-complete malformed replacement SHA-256 for `{rel}`; retaining `{}`.",
+                    tx_dir.display()
+                )));
+            }
+            let actual = compute_sha256_hex(&dst)?;
+            if !actual.eq_ignore_ascii_case(expected_hash) {
+                return Err(PortableOsError::SafetyViolation(format!(
+                    "RecoveryRequired: tx-complete file `{rel}` hash mismatch; retaining `{}`.",
+                    tx_dir.display()
+                )));
             }
         }
         fs::remove_dir_all(tx_dir).map_err(|e| {
@@ -1907,13 +1936,42 @@ fn append_wal_record(
         })
 }
 
-/// Verifies a transaction's persisted `tx-meta.json` matches the live destination disk identity.
+/// Opens and `sync_all()`-flushes a file handle so data hits storage before journal commit
+/// (P0 Finding 4 — file-level NTFS durability barrier; directory-entry metadata & power-loss
+/// testing remain hardware-validated per docs/HARDWARE_TEST_MATRIX.md).
+fn fsync_file_path(path: &Path) -> Result<(), PortableOsError> {
+    // Windows `FlushFileBuffers` (`sync_all()`) requires a writable handle (`GENERIC_WRITE`);
+    // read-only `File::open()` returns `ERROR_ACCESS_DENIED` (os error 5).
+    let f = fs::OpenOptions::new().write(true).open(path).map_err(|e| {
+        PortableOsError::StorageReadError(format!(
+            "Failed opening `{}` for durability flush: {e}",
+            path.display()
+        ))
+    })?;
+    f.sync_all().map_err(|e| {
+        PortableOsError::StorageReadError(format!("Failed flushing `{}`: {e}", path.display()))
+    })
+}
+
+/// Verifies a transaction's persisted `tx-meta.json` matches the live destination disk AND
+/// partition identity + destination root (P0 Finding 1). Fails closed on empty/incomplete metadata.
 pub fn verify_restore_tx_disk_binding(
     meta: &RestoreTxMetadata,
     live_unique_id: &str,
     live_serial: Option<&str>,
     live_capacity_bytes: u64,
+    live_partition_guid: Option<&str>,
+    live_target_root: Option<&str>,
 ) -> Result<(), PortableOsError> {
+    if meta.operation_id.trim().is_empty()
+        || meta.disk_unique_id.trim().is_empty()
+        || meta.disk_capacity_bytes == 0
+    {
+        return Err(PortableOsError::DiskIdentityMismatch(
+            "RecoveryRequired: tx-meta.json is missing mandatory operation_id, disk_unique_id, or capacity."
+                .to_string(),
+        ));
+    }
     if meta.disk_unique_id != live_unique_id
         || meta.disk_serial.as_deref() != live_serial
         || meta.disk_capacity_bytes != live_capacity_bytes
@@ -1922,6 +1980,37 @@ pub fn verify_restore_tx_disk_binding(
             "RecoveryRequired: restore transaction `{}` is bound to disk `{}` (serial={:?}, cap={}), not live disk `{live_unique_id}` (serial={live_serial:?}, cap={live_capacity_bytes}).",
             meta.operation_id, meta.disk_unique_id, meta.disk_serial, meta.disk_capacity_bytes
         )));
+    }
+    if let Some(ref saved_guid) = meta.partition_guid {
+        let norm_saved = saved_guid
+            .trim()
+            .trim_matches(['{', '}'])
+            .to_ascii_uppercase();
+        let norm_live =
+            live_partition_guid.map(|g| g.trim().trim_matches(['{', '}']).to_ascii_uppercase());
+        if !norm_saved.is_empty() && norm_live.as_deref() != Some(norm_saved.as_str()) {
+            return Err(PortableOsError::DiskIdentityMismatch(format!(
+                "RecoveryRequired: restore transaction `{}` is bound to partition GUID `{saved_guid}`, not live `{live_partition_guid:?}`.",
+                meta.operation_id
+            )));
+        }
+    }
+    if let Some(live_root) = live_target_root {
+        let a = meta
+            .target_root
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        let b = live_root
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        if !a.is_empty() && a != b {
+            return Err(PortableOsError::DiskIdentityMismatch(format!(
+                "RecoveryRequired: restore transaction `{}` is bound to root `{}`, not live `{live_root}`.",
+                meta.operation_id, meta.target_root
+            )));
+        }
     }
     Ok(())
 }
@@ -2231,7 +2320,8 @@ where
                 )?;
             }
 
-            // 4. Move staged replacement into place.
+            // 4. Flush replacement data, move into place, flush again, then WAL commit!
+            fsync_file_path(&src)?;
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| {
                     PortableOsError::StorageReadError(format!(
@@ -2246,6 +2336,7 @@ where
                     dst_root.display()
                 ))
             })?;
+            fsync_file_path(&dst)?;
             tx_entries[idx].3 = true;
 
             // 5. WAL committed!
@@ -3353,12 +3444,29 @@ mod tests {
         assert_eq!(fs::read(d7.join("XIVIG/keep.txt")).unwrap(), b"ORIG-7");
         assert!(!t7.exists());
 
-        // [8/8] After tx-complete record, before tx dir cleanup: leaves committed files untouched!
+        // [8/8] After tx-complete record, before tx dir cleanup: requires matching tx-meta.json & hashes!
         let d8 = temp_dir("ci-8");
         let t8 = d8.join(".xivig-restore-tx-8");
         fs::create_dir_all(d8.join("XIVIG")).unwrap();
         fs::create_dir_all(t8.join("backup")).unwrap();
         fs::write(d8.join("XIVIG/keep.txt"), b"COMMITTED-8").unwrap();
+        let h8 = compute_sha256_hex(&d8.join("XIVIG/keep.txt")).unwrap();
+        let mut r8 = BTreeMap::new();
+        r8.insert("XIVIG/keep.txt".to_string(), h8);
+        write_restore_tx_metadata(
+            &t8,
+            &RestoreTxMetadata {
+                operation_id: "rst-8".to_string(),
+                target_root: d8.to_string_lossy().to_string(),
+                disk_unique_id: "UID-8".to_string(),
+                disk_serial: Some("SER-8".to_string()),
+                disk_capacity_bytes: 1024,
+                expected_files: vec!["XIVIG/keep.txt".to_string()],
+                replacement_hashes: r8,
+                ..RestoreTxMetadata::default()
+            },
+        )
+        .unwrap();
         for (seq, rel, had, st) in [
             (1, "XIVIG/keep.txt", true, "intent"),
             (2, "XIVIG/keep.txt", true, "preserved"),
@@ -3626,17 +3734,122 @@ mod tests {
         assert!(recover_restore_transaction(&d_bad, &t_bad).is_err());
         assert!(t_bad.exists());
 
-        // 5. Volume identity mismatch MUST fail closed!
+        // 5. Volume, partition GUID, destination root & non-empty identity binding MUST fail closed!
         let meta = RestoreTxMetadata {
             operation_id: "rst-bind".to_string(),
+            target_root: r"E:\".to_string(),
             disk_unique_id: "UID-A".to_string(),
             disk_serial: Some("SER-A".to_string()),
             disk_capacity_bytes: 1024,
+            partition_guid: Some("{11111111-2222-3333-4444-555555555555}".to_string()),
             ..RestoreTxMetadata::default()
         };
-        assert!(verify_restore_tx_disk_binding(&meta, "UID-A", Some("SER-A"), 1024).is_ok());
-        assert!(verify_restore_tx_disk_binding(&meta, "UID-B", Some("SER-A"), 1024).is_err());
-        assert!(verify_restore_tx_disk_binding(&meta, "UID-A", Some("SER-B"), 1024).is_err());
+        assert!(verify_restore_tx_disk_binding(
+            &meta,
+            "UID-A",
+            Some("SER-A"),
+            1024,
+            Some("11111111-2222-3333-4444-555555555555"),
+            Some(r"E:\")
+        )
+        .is_ok());
+        assert!(verify_restore_tx_disk_binding(
+            &meta,
+            "UID-B",
+            Some("SER-A"),
+            1024,
+            Some("11111111-2222-3333-4444-555555555555"),
+            Some(r"E:\")
+        )
+        .is_err());
+        assert!(verify_restore_tx_disk_binding(
+            &meta,
+            "UID-A",
+            Some("SER-B"),
+            1024,
+            Some("11111111-2222-3333-4444-555555555555"),
+            Some(r"E:\")
+        )
+        .is_err());
+        assert!(verify_restore_tx_disk_binding(
+            &meta,
+            "UID-A",
+            Some("SER-A"),
+            1024,
+            Some("99999999-2222-3333-4444-555555555555"),
+            Some(r"E:\")
+        )
+        .is_err());
+        assert!(verify_restore_tx_disk_binding(
+            &meta,
+            "UID-A",
+            Some("SER-A"),
+            1024,
+            Some("11111111-2222-3333-4444-555555555555"),
+            Some(r"F:\")
+        )
+        .is_err());
+        assert!(verify_restore_tx_disk_binding(
+            &RestoreTxMetadata::default(),
+            "UID-A",
+            Some("SER-A"),
+            1024,
+            None,
+            Some(r"E:\")
+        )
+        .is_err());
+
+        // 5b. Extra committed file not in expected_files MUST fail tx-complete validation!
+        let d_ext = temp_dir("rev6-extra");
+        let t_ext = d_ext.join(".xivig-restore-tx-ext");
+        fs::create_dir_all(d_ext.join("XIVIG")).unwrap();
+        fs::create_dir_all(t_ext.join("backup")).unwrap();
+        fs::write(d_ext.join("XIVIG/a.txt"), b"AAA").unwrap();
+        fs::write(d_ext.join("XIVIG/extra.txt"), b"EEE").unwrap();
+        let mut rh = BTreeMap::new();
+        rh.insert(
+            "XIVIG/a.txt".to_string(),
+            compute_sha256_hex(&d_ext.join("XIVIG/a.txt")).unwrap(),
+        );
+        rh.insert(
+            "XIVIG/extra.txt".to_string(),
+            compute_sha256_hex(&d_ext.join("XIVIG/extra.txt")).unwrap(),
+        );
+        write_restore_tx_metadata(
+            &t_ext,
+            &RestoreTxMetadata {
+                operation_id: "rst-ext".to_string(),
+                target_root: d_ext.to_string_lossy().to_string(),
+                disk_unique_id: "UID-E".to_string(),
+                disk_capacity_bytes: 1024,
+                expected_files: vec!["XIVIG/a.txt".to_string()],
+                replacement_hashes: rh,
+                ..RestoreTxMetadata::default()
+            },
+        )
+        .unwrap();
+        for (seq, rel, had, st) in [
+            (1, "XIVIG/a.txt", false, "intent"),
+            (2, "XIVIG/a.txt", false, "committed"),
+            (3, "XIVIG/extra.txt", false, "intent"),
+            (4, "XIVIG/extra.txt", false, "committed"),
+            (5, "", false, "tx-complete"),
+        ] {
+            append_wal_record(
+                &t_ext.join("journal.jsonl"),
+                &RestoreJournalRecord {
+                    seq,
+                    rel_path: rel.to_string(),
+                    had_existing: had,
+                    state: st.to_string(),
+                    detail: None,
+                },
+            )
+            .unwrap();
+        }
+        assert!(recover_restore_transaction(&d_ext, &t_ext).is_err());
+        assert!(t_ext.exists());
+        let _ = fs::remove_dir_all(&d_ext);
 
         // 6. Non-direct-child tx_dir MUST be rejected!
         let nested = d_bad.join("sub").join(".xivig-restore-tx-nested");

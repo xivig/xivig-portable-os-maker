@@ -2409,6 +2409,77 @@ pub async fn create_drive_backup(
     .map_err(|err| PortableOsError::StorageReadError(format!("backup create failed: {err}")))?
 }
 
+fn restore_tx_anchors_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("XivigOSStudio").join("restore-tx-anchors.jsonl")
+}
+
+/// Off-volume authenticated anchor linking a restore transaction's `tx-meta.json` SHA-256
+/// outside the removable destination volume (P0 Finding 3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreTxAnchor {
+    operation_id: String,
+    target_root: String,
+    disk_unique_id: String,
+    meta_sha256: String,
+    created_utc: String,
+}
+
+fn persist_restore_tx_anchor(anchor: &RestoreTxAnchor) -> Result<(), PortableOsError> {
+    use std::io::Write as _;
+    let path = restore_tx_anchors_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            PortableOsError::StorageReadError(format!("anchor dir create failed: {e}"))
+        })?;
+    }
+    let mut line = serde_json::to_string(anchor)
+        .map_err(|e| PortableOsError::ParseError(format!("anchor serialize failed: {e}")))?;
+    line.push('\n');
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| PortableOsError::StorageReadError(format!("anchor open failed: {e}")))?;
+    f.write_all(line.as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| PortableOsError::StorageReadError(format!("anchor flush failed: {e}")))
+}
+
+fn verify_restore_tx_anchor(
+    operation_id: &str,
+    live_meta_sha256: &str,
+) -> Result<(), PortableOsError> {
+    let path = restore_tx_anchors_path();
+    let content = std::fs::read_to_string(&path).map_err(|e| {
+        PortableOsError::SafetyViolation(format!(
+            "RecoveryRequired: off-volume restore anchor log missing/unreadable ({e}). Refusing unauthenticated tx-meta.json."
+        ))
+    })?;
+    for line in content.lines().rev() {
+        let Ok(anchor) = serde_json::from_str::<RestoreTxAnchor>(line.trim()) else {
+            continue;
+        };
+        if anchor.operation_id == operation_id {
+            if portableos_core::constant_time_eq(
+                &anchor.meta_sha256.to_ascii_lowercase(),
+                &live_meta_sha256.to_ascii_lowercase(),
+            ) {
+                return Ok(());
+            }
+            return Err(PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: tx-meta.json SHA-256 does not match off-volume anchor for `{operation_id}` (possible tampering)."
+            )));
+        }
+    }
+    Err(PortableOsError::SafetyViolation(format!(
+        "RecoveryRequired: no off-volume anchor record found for restore operation `{operation_id}`."
+    )))
+}
+
 /// Discovered incomplete restore transaction surfaced to the UI on startup.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2421,6 +2492,8 @@ pub struct IncompleteRestoreTx {
     pub affected_files: usize,
     pub tx_completed: bool,
     pub journal_valid: bool,
+    pub meta_sha256: Option<String>,
+    pub journal_sha256: Option<String>,
     pub status_summary: String,
 }
 
@@ -2487,6 +2560,10 @@ pub async fn scan_incomplete_restore_txs() -> Result<Vec<IncompleteRestoreTx>, P
                 let tx_dirs = scan_incomplete_restore_transactions(&root)?;
                 for tx_dir in tx_dirs {
                     let sum = inspect_restore_transaction(&root, &tx_dir);
+                    let meta_sha256 =
+                        portableos_core::sha256_file_hex(&tx_dir.join("tx-meta.json")).ok();
+                    let journal_sha256 =
+                        portableos_core::sha256_file_hex(&tx_dir.join("journal.jsonl")).ok();
                     found.push(IncompleteRestoreTx {
                         tx_dir_name: sum.tx_dir_name,
                         target_root: sum.target_root,
@@ -2496,6 +2573,8 @@ pub async fn scan_incomplete_restore_txs() -> Result<Vec<IncompleteRestoreTx>, P
                         affected_files: sum.affected_files,
                         tx_completed: sum.tx_completed,
                         journal_valid: sum.journal_valid,
+                        meta_sha256,
+                        journal_sha256,
                         status_summary: sum.status_summary,
                     });
                 }
@@ -2512,6 +2591,8 @@ pub async fn scan_incomplete_restore_txs() -> Result<Vec<IncompleteRestoreTx>, P
 pub async fn recover_restore_tx(
     dst_drive_root: String,
     tx_dir_name: String,
+    expected_meta_sha256: Option<String>,
+    expected_journal_sha256: Option<String>,
 ) -> Result<String, PortableOsError> {
     tauri::async_runtime::spawn_blocking(move || {
         if !tx_dir_name.starts_with(".xivig-restore-tx-")
@@ -2538,16 +2619,66 @@ pub async fn recover_restore_tx(
                 tx_dir.display()
             )));
         }
-        // P1 Finding 4: Verify durable disk/volume identity binding in tx-meta.json!
-        if let Some(meta) = read_restore_tx_metadata(&tx_dir)? {
-            if !meta.disk_unique_id.is_empty() {
-                verify_restore_tx_disk_binding(
-                    &meta,
-                    &target_disk.fingerprint.unique_id,
-                    target_disk.fingerprint.serial.as_deref(),
-                    target_disk.fingerprint.capacity_bytes,
-                )?;
+        // P0 Findings 1, 3 & P1 Finding 7: Mandatory tx-meta.json, exact disk+partition+root binding,
+        // off-volume anchor check, AND scan-to-recover TOCTOU SHA-256 verification!
+        let meta = read_restore_tx_metadata(&tx_dir)?.ok_or_else(|| {
+            PortableOsError::SafetyViolation(format!(
+                "RecoveryRequired: `{}` is missing mandatory `tx-meta.json` identity metadata.",
+                tx_dir.display()
+            ))
+        })?;
+        let live_meta_sha = portableos_core::sha256_file_hex(&tx_dir.join("tx-meta.json"))?;
+        let live_journal_sha = portableos_core::sha256_file_hex(&tx_dir.join("journal.jsonl"))?;
+        if let Some(ref exp_m) = expected_meta_sha256 {
+            if !portableos_core::constant_time_eq(
+                &live_meta_sha.to_ascii_lowercase(),
+                &exp_m.trim().to_ascii_lowercase(),
+            ) {
+                return Err(PortableOsError::SafetyViolation(
+                    "RecoveryRequired: `tx-meta.json` changed since recovery scan; rescan before recovering."
+                        .to_string(),
+                ));
             }
+        }
+        if let Some(ref exp_j) = expected_journal_sha256 {
+            if !portableos_core::constant_time_eq(
+                &live_journal_sha.to_ascii_lowercase(),
+                &exp_j.trim().to_ascii_lowercase(),
+            ) {
+                return Err(PortableOsError::SafetyViolation(
+                    "RecoveryRequired: `journal.jsonl` changed since recovery scan; rescan before recovering."
+                        .to_string(),
+                ));
+            }
+        }
+        let ch = root
+            .to_string_lossy()
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase());
+        let live_part_guid = target_disk.partitions.iter().find_map(|p| {
+            let pl = p
+                .drive_letter
+                .as_deref()
+                .and_then(|s| s.trim().chars().next())
+                .map(|c| c.to_ascii_uppercase());
+            if pl == ch {
+                p.partition_guid.as_deref()
+            } else {
+                None
+            }
+        });
+        verify_restore_tx_disk_binding(
+            &meta,
+            &target_disk.fingerprint.unique_id,
+            target_disk.fingerprint.serial.as_deref(),
+            target_disk.fingerprint.capacity_bytes,
+            live_part_guid,
+            Some(&root.to_string_lossy()),
+        )?;
+        // Also verify against off-volume anchor when recorded!
+        if std::path::Path::new(&restore_tx_anchors_path()).is_file() {
+            verify_restore_tx_anchor(&meta.operation_id, &live_meta_sha)?;
         }
         let op_id = format!("rst-rec-{}", sample_timestamp_utc().replace(':', "-"));
         persist_operation_checkpoint_required(
@@ -2709,6 +2840,24 @@ pub async fn restore_drive_backup(
         );
         match &result {
             Ok(report) => {
+                if let Some(ref binding) = tx_binding {
+                    // Record off-volume anchor for any retained tx-meta.json (e.g. cleanup-required).
+                    if let Ok(tx_dirs) = scan_incomplete_restore_transactions(&root) {
+                        for td in tx_dirs {
+                            if let Ok(sha) =
+                                portableos_core::sha256_file_hex(&td.join("tx-meta.json"))
+                            {
+                                let _ = persist_restore_tx_anchor(&RestoreTxAnchor {
+                                    operation_id: binding.operation_id.clone(),
+                                    target_root: binding.target_root.clone(),
+                                    disk_unique_id: binding.disk_unique_id.clone(),
+                                    meta_sha256: sha,
+                                    created_utc: sample_timestamp_utc(),
+                                });
+                            }
+                        }
+                    }
+                }
                 if let Some(ref fp) = target_fp {
                     let _ = persist_operation_checkpoint_required(
                         &op_id,
@@ -2749,6 +2898,27 @@ pub async fn restore_drive_backup(
             }
             Err(err) => {
                 let msg = err.to_string();
+                if let Some(ref binding) = tx_binding {
+                    if let Ok(tx_dirs) = scan_incomplete_restore_transactions(&root) {
+                        for td in tx_dirs {
+                            if let Ok(Some(m)) = read_restore_tx_metadata(&td) {
+                                if m.operation_id == binding.operation_id {
+                                    if let Ok(sha) =
+                                        portableos_core::sha256_file_hex(&td.join("tx-meta.json"))
+                                    {
+                                        let _ = persist_restore_tx_anchor(&RestoreTxAnchor {
+                                            operation_id: m.operation_id,
+                                            target_root: m.target_root,
+                                            disk_unique_id: m.disk_unique_id,
+                                            meta_sha256: sha,
+                                            created_utc: sample_timestamp_utc(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(ref fp) = target_fp {
                     let _ = persist_operation_checkpoint_required(
                         &op_id,

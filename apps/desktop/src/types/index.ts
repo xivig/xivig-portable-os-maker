@@ -556,6 +556,8 @@ export interface IncompleteRestoreTx {
   affectedFiles: number;
   txCompleted: boolean;
   journalValid: boolean;
+  metaSha256?: string | null;
+  journalSha256?: string | null;
   statusSummary: string;
 }
 
