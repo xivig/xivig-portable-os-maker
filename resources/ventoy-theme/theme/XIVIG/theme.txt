@@ -11,8 +11,8 @@ terminal-box: "term_bkg_*.png"
 + boot_menu {
   left = 4%
   width = 62%
-  top = 18%
-  height = 65%
+  top = 25%
+  height = 56%
   item_color = "#e2e8f0"
   selected_item_color = "#ffffff"
   item_height = 38
@@ -32,7 +32,7 @@ terminal-box: "term_bkg_*.png"
 + progress_bar {
   id = "__timeout__"
   left = 4%
-  top = 86%
+  top = 83%
   width = 62%
   height = 18
   text_color = "#0f172a"
