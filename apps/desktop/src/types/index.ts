@@ -30,6 +30,7 @@ export type MediaType = "ssd" | "hdd" | "virtual" | "unknown";
 export type HealthStatus = "healthy" | "warning" | "unhealthy" | "unknown";
 export type PartitionStyle = "GPT" | "MBR" | "UNINITIALIZED" | "UNKNOWN";
 export type FilesystemType =
+  | "FAT"
   | "FAT32"
   | "NTFS"
   | "EXFAT"

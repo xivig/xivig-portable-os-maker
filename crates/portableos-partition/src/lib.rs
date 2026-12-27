@@ -30,6 +30,7 @@ pub fn detect_partition_style(lba0: &[u8], lba1: &[u8]) -> PartitionStyle {
 /// Normalizes Windows/Linux filesystem strings into strongly typed `FilesystemType`.
 pub fn parse_filesystem(raw: &str) -> FilesystemType {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "fat" | "fat16" | "fat12" => FilesystemType::Fat,
         "fat32" | "vfat" => FilesystemType::Fat32,
         "ntfs" => FilesystemType::Ntfs,
         "exfat" => FilesystemType::ExFat,
@@ -88,6 +89,9 @@ mod tests {
 
     #[test]
     fn normalizes_filesystems_and_checks_alignment() {
+        assert_eq!(parse_filesystem("FAT"), FilesystemType::Fat);
+        assert_eq!(parse_filesystem("FAT16"), FilesystemType::Fat);
+        assert_eq!(parse_filesystem("fat12"), FilesystemType::Fat);
         assert_eq!(parse_filesystem("FAT32"), FilesystemType::Fat32);
         assert_eq!(parse_filesystem("ntfs"), FilesystemType::Ntfs);
         assert_eq!(parse_filesystem("ext4"), FilesystemType::Ext4);

@@ -67,6 +67,7 @@ pub enum PartitionStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum FilesystemType {
+    Fat,
     Fat32,
     Ntfs,
     ExFat,

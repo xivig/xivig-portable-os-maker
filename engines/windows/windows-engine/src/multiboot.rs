@@ -147,7 +147,8 @@ pub fn has_vtoy_efi_partition(disk: &portableos_models::DiskInfo) -> bool {
             && p.role != portableos_models::PartitionRole::Msr;
         let is_fat_or_efi = matches!(
             p.filesystem,
-            portableos_models::FilesystemType::Fat32
+            portableos_models::FilesystemType::Fat
+                | portableos_models::FilesystemType::Fat32
                 | portableos_models::FilesystemType::Unknown
                 | portableos_models::FilesystemType::Raw
                 | portableos_models::FilesystemType::Unallocated
