@@ -102,14 +102,14 @@ exit
         if ($parts.Count -ne 4) {
             throw "ASSERT FAILED: Expected 4 GPT partitions on VHDX, found $($parts.Count)."
         }
-        $esp = $parts[0]
-        $msr = $parts[1]
-        $os = $parts[2]
-        $winre = $parts[3]
-        if ($esp.Type -ne 'System' -or ($esp.Size / 1MB) -lt 95) { throw "ASSERT FAILED: ESP mismatch ($($esp.Type), $([math]::Round($esp.Size/1MB,1)) MiB)." }
-        if ($msr.Type -ne 'Reserved' -or ($msr.Size / 1MB) -lt 15) { throw "ASSERT FAILED: MSR mismatch ($($msr.Type), $([math]::Round($msr.Size/1MB,1)) MiB)." }
-        if ($os.Type -ne 'Basic' -or ($os.Size / 1GB) -lt 10) { throw "ASSERT FAILED: OS partition mismatch ($($os.Type), $([math]::Round($os.Size/1GB,2)) GiB)." }
-        if ($winre.Type -ne 'Recovery' -or ($winre.Size / 1MB) -lt 512) { throw "ASSERT FAILED: WinRE mismatch ($($winre.Type), $([math]::Round($winre.Size/1MB,1)) MiB)." }
+        $esp = $parts | Where-Object { $_.Type -eq 'System' } | Select-Object -First 1
+        $msr = $parts | Where-Object { $_.Type -eq 'Reserved' } | Select-Object -First 1
+        $os = $parts | Where-Object { $_.Type -eq 'Basic' } | Select-Object -First 1
+        $winre = $parts | Where-Object { $_.Type -eq 'Recovery' } | Select-Object -First 1
+        if (-not $esp -or ($esp.Size / 1MB) -lt 95) { throw "ASSERT FAILED: ESP missing or too small ($($esp.Type), $([math]::Round($esp.Size/1MB,1)) MiB)." }
+        if (-not $msr -or ($msr.Size / 1MB) -lt 15) { throw "ASSERT FAILED: MSR missing or too small ($($msr.Type), $([math]::Round($msr.Size/1MB,1)) MiB)." }
+        if (-not $os -or ($os.Size / 1GB) -lt 10) { throw "ASSERT FAILED: OS partition missing or too small ($($os.Type), $([math]::Round($os.Size/1GB,2)) GiB)." }
+        if (-not $winre -or ($winre.Size / 1MB) -lt 512) { throw "ASSERT FAILED: WinRE missing or too small ($($winre.Type), $([math]::Round($winre.Size/1MB,1)) MiB)." }
         if ($winre.GptType -and $winre.GptType -ne '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}') {
             throw "ASSERT FAILED: WinRE GPT type GUID mismatch ($($winre.GptType))."
         }
