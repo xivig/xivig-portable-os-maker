@@ -583,10 +583,10 @@ export function MultibootView() {
         <div class="xv-swal-subtitle text-start">
           ${
             alreadyHasBootloader
-              ? "Updates the 32 MB <code>VTOYEFI</code> bootloader (keeping your ISOs intact) and syncs the <code>XIVIG/</code> layout."
+              ? "Updates the 32 MB <code>VTOYEFI</code> bootloader (keeping your ISOs &amp; volume label intact) and syncs the <code>XIVIG/</code> layout."
               : "<strong>ERASES ALL DATA on Disk " +
                 drive.diskNumber +
-                "</strong>, installs the real Ventoy MBR/EFI bootloader + 32 MB <code>VTOYEFI</code> partition, verifies it exists, and creates the <code>XIVIG/</code> layout."
+                "</strong>, installs the real Ventoy MBR/EFI bootloader, labels the main data partition <code>XIVIG</code> (instead of <code>Ventoy</code>), keeps the 32 MB boot partition as <code>VTOYEFI</code> (required by Ventoy 1.1.19 for UEFI/Secure Boot/updates), and creates the <code>XIVIG/</code> layout."
           }
           <div class="mt-2">
             <label class="form-label small fw-semibold mb-1">Data Partition Filesystem</label>

@@ -1475,6 +1475,27 @@ pub async fn run_multi_clone_migration(
                     .map(|t| t.target_fingerprint.clone())
                     .collect();
                 let batch_id_for_cb = plan.batch_id.clone();
+                if !plan.targets.is_empty() {
+                    for tp in &plan.targets {
+                        let _ = app.emit(
+                            MULTI_CLONE_PROGRESS_EVENT,
+                            MultiCloneProgressEvent {
+                                batch_id: batch_id_for_cb.clone(),
+                                plan_id: tp.plan_id.clone(),
+                                disk_number: tp.target_fingerprint.disk_number,
+                                done: false,
+                                error: None,
+                                stage: "launching".to_string(),
+                                stage_label: "Launching Worker".to_string(),
+                                percent: 4.0,
+                                active_program: "worker".to_string(),
+                                message: "Verifying worker signature & awaiting UAC elevation…"
+                                    .to_string(),
+                                elapsed_seconds: started.elapsed().as_secs(),
+                            },
+                        );
+                    }
+                }
 
                 let json = run_elevated_worker_cancellable(
                     Some(&app),

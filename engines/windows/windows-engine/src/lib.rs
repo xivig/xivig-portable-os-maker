@@ -55,15 +55,16 @@ pub use migration_clone::{
 };
 pub use multiboot::{
     add_multiboot_images_root, add_multiboot_images_root_with_oobe, build_ventoy_cli_args,
-    detect_ventoy_exe_in, has_vtoy_efi_partition, init_multiboot_layout_root,
-    match_distro_category, merge_xivig_ventoy_json, multiboot_categories,
-    remove_multiboot_image_root, safe_rel_path, scan_multiboot_root, validate_category,
-    validate_non_system_drive_root, validate_non_system_drive_root_against_disks,
-    verify_drive_root_belongs_to_disk, verify_ventoy_exe_pin, verify_ventoy_package_manifest,
-    MultibootAddReport, MultibootAddRequest, MultibootCategoryInfo, MultibootCopyOutcome,
-    MultibootDriveStatus, MultibootInstalledItem, MultibootProgress, PrepareMultibootReport,
-    VentoyBootloaderStatus, VentoyInstallRequest, MULTIBOOT_EXTENSIONS,
-    PINNED_VENTOY_1_1_19_MANIFEST, PINNED_VENTOY_EXE_SHA256,
+    build_volume_label_args, detect_ventoy_exe_in, has_vtoy_efi_partition,
+    init_multiboot_layout_root, match_distro_category, merge_xivig_ventoy_json,
+    multiboot_categories, parse_vol_label_output, remove_multiboot_image_root, safe_rel_path,
+    scan_multiboot_root, validate_category, validate_non_system_drive_root,
+    validate_non_system_drive_root_against_disks, verify_drive_root_belongs_to_disk,
+    verify_ventoy_exe_pin, verify_ventoy_package_manifest, MultibootAddReport, MultibootAddRequest,
+    MultibootCategoryInfo, MultibootCopyOutcome, MultibootDriveStatus, MultibootInstalledItem,
+    MultibootProgress, PrepareMultibootReport, VentoyBootloaderStatus, VentoyInstallRequest,
+    MULTIBOOT_EXTENSIONS, PINNED_VENTOY_1_1_19_MANIFEST, PINNED_VENTOY_EXE_SHA256,
+    XIVIG_DATA_VOLUME_LABEL,
 };
 pub use oobe_unattend::{
     generate_oobe_unattend_xml, merge_ventoy_auto_install_json, safe_unattend_filename,

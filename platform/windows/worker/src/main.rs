@@ -60,12 +60,13 @@ use windows_engine::{
 #[cfg(feature = "experimental-destructive-tools")]
 use windows_engine::{build_raw_disk_clone_plan, execute_raw_disk_clone_real};
 use windows_engine::{
-    build_ventoy_cli_args, collect_used_drive_letters, execute_windows_deployment_real_streaming,
-    generate_gpt_diskpart_script_for_disk_with_letters, has_vtoy_efi_partition,
-    init_multiboot_layout_root, validate_non_system_drive_root_against_disks,
-    validate_windows_deploy_script_against_plan, verify_drive_root_belongs_to_disk,
-    verify_ventoy_exe_pin, ActiveJobCancel, PrepareMultibootReport, ProgressUpdate,
-    RealWindowsCommandRunner, VentoyInstallRequest,
+    build_ventoy_cli_args, build_volume_label_args, collect_used_drive_letters,
+    execute_windows_deployment_real_streaming, generate_gpt_diskpart_script_for_disk_with_letters,
+    has_vtoy_efi_partition, init_multiboot_layout_root, parse_vol_label_output,
+    validate_non_system_drive_root_against_disks, validate_windows_deploy_script_against_plan,
+    verify_drive_root_belongs_to_disk, verify_ventoy_exe_pin, ActiveJobCancel,
+    PrepareMultibootReport, ProgressUpdate, RealWindowsCommandRunner, VentoyInstallRequest,
+    XIVIG_DATA_VOLUME_LABEL,
 };
 
 #[cfg(all(windows, feature = "worker-native-confirm"))]
@@ -848,6 +849,99 @@ fn run_request(
                     ))
                 })?;
 
+            let mut label_note = String::new();
+            #[cfg(windows)]
+            if !update_only {
+                send_signed_progress(
+                    pipe,
+                    key,
+                    request_id,
+                    plan_digest,
+                    &ProgressUpdate {
+                        stage: "label-volume".to_string(),
+                        program: "label.exe".to_string(),
+                        stage_percent: Some(82.0),
+                        message: format!(
+                            "Labeling data partition {} as `{XIVIG_DATA_VOLUME_LABEL}` (keeping boot partition `VTOYEFI`)…",
+                            final_root.display()
+                        ),
+                    },
+                );
+                let relabel_letter = final_root
+                    .to_string_lossy()
+                    .chars()
+                    .next()
+                    .map(|c| c.to_ascii_uppercase())
+                    .unwrap_or(' ');
+                let label_args = build_volume_label_args(&final_root, XIVIG_DATA_VOLUME_LABEL)?;
+                let mut relabeled = false;
+                let system_root =
+                    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                let label_exe = std::path::PathBuf::from(&system_root)
+                    .join("System32")
+                    .join("label.exe");
+                let cmd_exe = std::path::PathBuf::from(&system_root)
+                    .join("System32")
+                    .join("cmd.exe");
+                let ps_exe = std::path::PathBuf::from(&system_root)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe");
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(450));
+                    }
+                    use std::os::windows::process::CommandExt;
+                    const NO_WIN: u32 = 0x0800_0000;
+                    let ok_label = std::process::Command::new(&label_exe)
+                        .args(&label_args)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .creation_flags(NO_WIN)
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !ok_label {
+                        let ps_script = format!(
+                            "Set-Volume -DriveLetter '{relabel_letter}' -NewFileSystemLabel '{XIVIG_DATA_VOLUME_LABEL}' -ErrorAction Stop"
+                        );
+                        let _ = std::process::Command::new(&ps_exe)
+                            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .creation_flags(NO_WIN)
+                            .status();
+                    }
+                    if let Ok(out) = std::process::Command::new(&cmd_exe)
+                        .args(["/d", "/c", "vol", &format!("{relabel_letter}:")])
+                        .stdin(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .creation_flags(NO_WIN)
+                        .output()
+                    {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        if parse_vol_label_output(&text)
+                            .is_some_and(|l| l.eq_ignore_ascii_case(XIVIG_DATA_VOLUME_LABEL))
+                        {
+                            relabeled = true;
+                            break;
+                        }
+                    }
+                }
+                if relabeled {
+                    label_note = format!(", volume labeled `{XIVIG_DATA_VOLUME_LABEL}`");
+                } else {
+                    label_note = format!(
+                        ", warning: could not verify volume label `{XIVIG_DATA_VOLUME_LABEL}`"
+                    );
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = &mut label_note;
+
             send_signed_progress(
                 pipe,
                 key,
@@ -889,7 +983,7 @@ fn run_request(
                 ))
             })?;
             let summary = format!(
-                "Installed & verified Ventoy bootloader (`VTOYEFI`) via privileged worker on Disk {disk_num} ({}) — Secure Boot {}, sha256={}…, XIVIG layout ready.",
+                "Installed & verified Ventoy bootloader (`VTOYEFI`) via privileged worker on Disk {disk_num} ({}{label_note}) — Secure Boot {}, sha256={}…, XIVIG layout ready.",
                 final_root.display(),
                 if support_secure_boot { "ON" } else { "OFF (/NOSB)" },
                 &actual_sha[..12]

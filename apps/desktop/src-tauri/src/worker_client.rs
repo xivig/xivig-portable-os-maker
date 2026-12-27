@@ -307,10 +307,49 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Returns `true` only when PowerShell reports the exact Windows untrusted-root chain error
+/// (`CERT_E_UNTRUSTEDROOT`) without any revocation, expiry, corruption, or hash failure.
+fn is_untrusted_root_status_message(status_message: &str) -> bool {
+    let lower = status_message.to_ascii_lowercase();
+    let is_untrusted_root = lower.contains("terminated in a root certificate which is not trusted")
+        || (lower.contains("root certificate") && lower.contains("not trusted"));
+    let has_fatal_indicator = lower.contains("revoked")
+        || lower.contains("expired")
+        || lower.contains("hash")
+        || lower.contains("mismatch")
+        || lower.contains("corrupt")
+        || lower.contains("tamper")
+        || lower.contains("not yet valid");
+    is_untrusted_root && !has_fatal_indicator
+}
+
 /// Pure policy evaluator for worker Authenticode verification (unit-tested with negative cases).
+#[allow(dead_code)]
 fn check_worker_signature_policy(
     status: &str,
     thumbprint: &str,
+    pinned_thumb: Option<&str>,
+    require_signed: bool,
+) -> Result<(), PortableOsError> {
+    check_worker_signature_policy_with_detail(
+        status,
+        thumbprint,
+        false,
+        "",
+        pinned_thumb,
+        require_signed,
+    )
+}
+
+/// Full policy evaluator that accepts a self-signed pinned worker whose chain reports
+/// `UnknownError` **strictly** due to an untrusted root (`CERT_E_UNTRUSTEDROOT`), while
+/// still failing closed on missing pins, wrong thumbprints, expired certs, hash mismatches,
+/// revocations, or any other signature error.
+fn check_worker_signature_policy_with_detail(
+    status: &str,
+    thumbprint: &str,
+    time_valid: bool,
+    status_message: &str,
     pinned_thumb: Option<&str>,
     require_signed: bool,
 ) -> Result<(), PortableOsError> {
@@ -337,6 +376,41 @@ fn check_worker_signature_policy(
             }
             Ok(())
         }
+        "UnknownError" => {
+            if let Some(expected_thumb) = trimmed_pin {
+                let thumb_matches = portableos_core::constant_time_eq(
+                    &thumbprint.trim().to_ascii_uppercase(),
+                    &expected_thumb.to_ascii_uppercase(),
+                );
+                if thumb_matches && time_valid && is_untrusted_root_status_message(status_message) {
+                    tracing::warn!(
+                        thumbprint = %thumbprint.trim(),
+                        "Accepting pinned self-signed xivig-os-worker.exe (untrusted root chain only; PE digest & time window verified)"
+                    );
+                    return Ok(());
+                }
+                if !thumb_matches {
+                    return Err(PortableOsError::SafetyViolation(
+                        "Worker signer certificate thumbprint does not match pinned Xivig publisher (status: UnknownError)"
+                            .to_string(),
+                    ));
+                }
+                if !time_valid {
+                    return Err(PortableOsError::SafetyViolation(
+                        "Refusing to elevate xivig-os-worker.exe: signer certificate is expired or not yet valid"
+                            .to_string(),
+                    ));
+                }
+            }
+            Err(PortableOsError::SafetyViolation(format!(
+                "Refusing to elevate xivig-os-worker.exe with invalid signature status: `UnknownError` ({})",
+                if status_message.trim().is_empty() {
+                    "unverified chain"
+                } else {
+                    status_message.trim()
+                }
+            )))
+        }
         "NotSigned" => {
             if must_be_signed {
                 Err(PortableOsError::SafetyViolation(
@@ -362,7 +436,13 @@ fn check_worker_signature_policy(
 fn verify_worker_authenticode_status(path: &Path) -> Result<(), PortableOsError> {
     let escaped = path.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "$sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; [Console]::Out.Write($sig.Status.ToString() + '|' + ($sig.SignerCertificate.Thumbprint))"
+        "$sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
+         $cert = $sig.SignerCertificate; \
+         $thumb = if ($cert) {{ $cert.Thumbprint }} else {{ '' }}; \
+         $now = Get-Date; \
+         $timeOk = if ($cert -and $now -ge $cert.NotBefore -and $now -le $cert.NotAfter) {{ '1' }} else {{ '0' }}; \
+         $msg = if ($sig.StatusMessage) {{ ($sig.StatusMessage -replace '[\\r\\n]+', ' ').Trim() }} else {{ '' }}; \
+         [Console]::Out.Write($sig.Status.ToString() + '|' + $thumb + '|' + $timeOk + '|' + $msg)"
     );
     let mut cmd = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -374,10 +454,16 @@ fn verify_worker_authenticode_status(path: &Path) -> Result<(), PortableOsError>
         PortableOsError::SafetyViolation(format!("failed to check worker signature: {e}"))
     })?;
     let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let (status, thumbprint) = raw.split_once('|').unwrap_or((raw.as_str(), ""));
-    check_worker_signature_policy(
+    let mut parts = raw.splitn(4, '|');
+    let status = parts.next().unwrap_or("");
+    let thumbprint = parts.next().unwrap_or("");
+    let time_valid = parts.next() == Some("1");
+    let status_message = parts.next().unwrap_or("");
+    check_worker_signature_policy_with_detail(
         status,
         thumbprint,
+        time_valid,
+        status_message,
         option_env!("XIVIG_WORKER_CERT_THUMBPRINT"),
         cfg!(feature = "require-signed-worker"),
     )
@@ -777,6 +863,57 @@ mod tests {
         assert!(check_worker_signature_policy("NotTrusted", pin, None, false).is_err());
         // Dev build without flag or pin allows NotSigned with warning
         assert!(check_worker_signature_policy("NotSigned", "", None, false).is_ok());
+
+        // Self-signed pinned release on a PC without Root trust reports UnknownError
+        // with CERT_E_UNTRUSTEDROOT message: accept ONLY when pin matches + time valid.
+        let untrusted_root_msg =
+            "A certificate chain processed, but terminated in a root certificate which is not trusted by the trust provider.";
+        assert!(check_worker_signature_policy_with_detail(
+            "UnknownError",
+            &pin.to_ascii_lowercase(),
+            true,
+            untrusted_root_msg,
+            Some(pin),
+            true,
+        )
+        .is_ok());
+        // Negative cases for UnknownError must all fail closed:
+        assert!(check_worker_signature_policy_with_detail(
+            "UnknownError",
+            "1111111111111111111111111111111111111111",
+            true,
+            untrusted_root_msg,
+            Some(pin),
+            true,
+        )
+        .is_err());
+        assert!(check_worker_signature_policy_with_detail(
+            "UnknownError",
+            pin,
+            false,
+            untrusted_root_msg,
+            Some(pin),
+            true,
+        )
+        .is_err());
+        assert!(check_worker_signature_policy_with_detail(
+            "UnknownError",
+            pin,
+            true,
+            untrusted_root_msg,
+            None,
+            true,
+        )
+        .is_err());
+        assert!(check_worker_signature_policy_with_detail(
+            "UnknownError",
+            pin,
+            true,
+            "The certificate was revoked by its certification authority.",
+            Some(pin),
+            true,
+        )
+        .is_err());
     }
 
     #[test]

@@ -294,6 +294,61 @@ pub fn verify_drive_root_belongs_to_disk(
     Ok(())
 }
 
+/// Default volume label applied to the main multiboot ISO/data partition on fresh prepare.
+/// Note: The 32 MB internal boot partition **must** remain labeled `VTOYEFI` for official
+/// Ventoy 1.1.19 compatibility (boot scripts, `/U` updates, and MOK enrollment).
+pub const XIVIG_DATA_VOLUME_LABEL: &str = "XIVIG";
+
+/// Validates `drive_root` and `label` and builds safe allowlisted arguments for `label.exe`.
+/// Hard-blocks system drive letters `A:`–`C:` and enforces FAT32/exFAT-safe labels (1..=11 ASCII
+/// alphanumeric/`_`/`-` chars) so exFAT, NTFS, and FAT32 all accept the label consistently.
+pub fn build_volume_label_args(
+    drive_root: &Path,
+    label: &str,
+) -> Result<Vec<String>, PortableOsError> {
+    let raw = drive_root.to_string_lossy();
+    let letter = raw
+        .trim()
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase())
+        .filter(|c| c.is_ascii_uppercase())
+        .ok_or_else(|| {
+            PortableOsError::InvalidInput("Drive root has no valid drive letter.".to_string())
+        })?;
+    if matches!(letter, 'A'..='C') {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "Refusing to relabel protected system/floppy drive `{letter}:`."
+        )));
+    }
+    let clean_label = label.trim();
+    if clean_label.is_empty()
+        || clean_label.len() > 11
+        || !clean_label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(PortableOsError::InvalidInput(format!(
+            "Invalid volume label `{label}` (expected 1..=11 ASCII alphanumeric, `_`, or `-`)."
+        )));
+    }
+    Ok(vec![format!("{letter}:"), clean_label.to_string()])
+}
+
+/// Parses the volume label from `cmd /c vol X:` output (English/standard Windows format).
+pub fn parse_vol_label_output(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.to_ascii_lowercase().find(" is ") {
+            let tail = trimmed[idx + 4..].trim();
+            if !tail.is_empty() && !tail.to_ascii_lowercase().contains("has no label") {
+                return Some(tail.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Builds strict allowlisted `Ventoy2Disk.exe` CLI arguments.
 /// Defaults to `/NOSB` (Secure Boot support OFF) when `support_secure_boot` is `false`.
 pub fn build_ventoy_cli_args(
@@ -1881,5 +1936,34 @@ mod tests {
         verify_ventoy_package_manifest(&stage)
             .expect("genuine pinned Ventoy 1.1.19 staged allowlist must verify cleanly");
         let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn validates_xivig_volume_label_args_and_blocks_system_drives() {
+        assert_eq!(
+            build_volume_label_args(Path::new(r"F:\"), XIVIG_DATA_VOLUME_LABEL).unwrap(),
+            vec!["F:".to_string(), "XIVIG".to_string()]
+        );
+        assert_eq!(
+            build_volume_label_args(Path::new("e:"), "XIVIG").unwrap(),
+            vec!["E:".to_string(), "XIVIG".to_string()]
+        );
+        assert!(build_volume_label_args(Path::new(r"C:\"), "XIVIG").is_err());
+        assert!(build_volume_label_args(Path::new(r"A:\"), "XIVIG").is_err());
+        assert!(build_volume_label_args(Path::new(r"B:\"), "XIVIG").is_err());
+        assert!(build_volume_label_args(Path::new(r"F:\"), "TOO_LONG_LABEL_12").is_err());
+        assert!(build_volume_label_args(Path::new(r"F:\"), "BAD;INJECT").is_err());
+        assert!(build_volume_label_args(Path::new(r"F:\"), "").is_err());
+
+        assert_eq!(
+            parse_vol_label_output(
+                " Volume in drive F is XIVIG\r\n Volume Serial Number is 1234-5678"
+            ),
+            Some("XIVIG".to_string())
+        );
+        assert_eq!(
+            parse_vol_label_output(" Volume in drive F has no label.\r\n"),
+            None
+        );
     }
 }

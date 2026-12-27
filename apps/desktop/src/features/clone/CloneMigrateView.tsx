@@ -57,6 +57,14 @@ function formatOutcomeStatus(status: string): string {
     .join(" ");
 }
 
+function formatTimer(totalSeconds: number): string {
+  const m = Math.floor(totalSeconds / 60);
+  const s = totalSeconds % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+type ExecPhase = "idle" | "approving" | "launching" | "running" | "done" | "error";
+
 export function CloneMigrateView() {
   const { disks, telemetry, refreshAuditData, refreshDisks, setIsDeploying } =
     useAppStore();
@@ -87,11 +95,26 @@ export function CloneMigrateView() {
   const [externalAck, setExternalAck] = useState(false);
   const [typedPhrase, setTypedPhrase] = useState("");
   const [busy, setBusy] = useState(false);
+  const [execPhase, setExecPhase] = useState<ExecPhase>("idle");
+  const [execMessage, setExecMessage] = useState("");
+  const [execElapsed, setExecElapsed] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [copiedPlanId, setCopiedPlanId] = useState<string | null>(null);
   const [perTargetProgress, setPerTargetProgress] = useState<
     Record<string, MultiCloneProgressEvent>
   >({});
+
+  useEffect(() => {
+    if (execPhase !== "approving" && execPhase !== "launching" && execPhase !== "running") {
+      return;
+    }
+    const id = window.setInterval(() => {
+      setExecElapsed((prev) => prev + 1);
+    }, 1000);
+    return () => {
+      window.clearInterval(id);
+    };
+  }, [execPhase]);
 
   useEffect(() => {
     void isExperimentalToolsEnabled()
@@ -131,6 +154,13 @@ export function CloneMigrateView() {
           ...prev,
           [p.planId]: p,
         }));
+        if (p.stage === "launching") {
+          setExecPhase("launching");
+          setExecMessage(p.message);
+        } else {
+          setExecPhase("running");
+          setExecMessage(`Disk ${p.diskNumber}: ${p.stageLabel} — ${p.message}`);
+        }
       }
     }).then((fn) => {
       if (disposed) {
@@ -143,6 +173,16 @@ export function CloneMigrateView() {
     void listen<DeploymentProgressEvent>("deployment-progress", (event) => {
       if (!disposed && event.payload.jobId.includes("raw-clone-")) {
         setRawProgress(event.payload);
+        if (event.payload.error) {
+          setExecPhase("error");
+          setExecMessage(event.payload.error);
+        } else if (event.payload.done) {
+          setExecPhase("done");
+          setExecMessage(event.payload.message);
+        } else {
+          setExecPhase("running");
+          setExecMessage(event.payload.message);
+        }
       }
     }).then((fn) => {
       if (disposed) {
@@ -278,6 +318,13 @@ export function CloneMigrateView() {
     setError(null);
     setRawReport(null);
     setRawProgress(null);
+    setExecElapsed(0);
+    setExecPhase(dryRun ? "running" : "approving");
+    setExecMessage(
+      dryRun
+        ? "Running raw sector clone simulation…"
+        : `Issuing single-use approval for Disk ${rawPlan.targetFingerprint.diskNumber}…`
+    );
     setBusy(true);
     if (!dryRun) {
       setIsDeploying(true);
@@ -303,6 +350,10 @@ export function CloneMigrateView() {
           externalCaveatAck: externalAck,
         });
         approvalId = issued.approvalId;
+        setExecPhase("launching");
+        setExecMessage(
+          "Verifying signed worker & awaiting UAC elevation (approve prompt if shown)…"
+        );
       }
 
       const res = await runRawDiskClone({
@@ -315,6 +366,12 @@ export function CloneMigrateView() {
         approvalId,
       });
       setRawReport(res);
+      setExecPhase("done");
+      setExecMessage(
+        dryRun
+          ? "Raw clone dry-run completed successfully."
+          : `Raw clone completed (${formatBytesGiB(res.bytesCopied)} copied).`
+      );
       void refreshAuditData();
       if (!dryRun) {
         void showDeploySuccessAlert(
@@ -325,6 +382,8 @@ export function CloneMigrateView() {
     } catch (err) {
       const msg = formatIpcError(err);
       setError(msg);
+      setExecPhase("error");
+      setExecMessage(msg);
       if (!dryRun) {
         void showErrorAlert("Raw Disk Clone Failed", msg);
       }
@@ -341,7 +400,32 @@ export function CloneMigrateView() {
     if (!plan) return;
     setError(null);
     setReport(null);
-    setPerTargetProgress({});
+    setExecElapsed(0);
+    setExecPhase(dryRun ? "running" : "approving");
+    setExecMessage(
+      dryRun
+        ? `Running multi-disk dry-run across ${plan.targets.length} target(s)…`
+        : `Issuing single-use batch approval bound to ${plan.targets.length} target fingerprint(s)…`
+    );
+    const seeded: Record<string, MultiCloneProgressEvent> = {};
+    for (const tp of plan.targets) {
+      seeded[tp.planId] = {
+        batchId: plan.batchId,
+        planId: tp.planId,
+        diskNumber: tp.targetFingerprint.diskNumber,
+        stage: dryRun ? "queued" : "approving",
+        stageLabel: dryRun ? "Queued" : "Authorizing",
+        percent: dryRun ? 2 : 1,
+        activeProgram: dryRun ? "simulator" : "security-guard",
+        message: dryRun
+          ? "Waiting for dry-run worker…"
+          : "Issuing approval bound to target fingerprint…",
+        elapsedSeconds: 0,
+        done: false,
+        error: null,
+      };
+    }
+    setPerTargetProgress(seeded);
     setBusy(true);
     if (!dryRun) {
       setIsDeploying(true);
@@ -367,6 +451,27 @@ export function CloneMigrateView() {
           externalCaveatAck: externalAck,
         });
         approvalId = issued.approvalId;
+        setExecPhase("launching");
+        setExecMessage(
+          "Verifying signed worker & awaiting UAC elevation (approve prompt if shown)…"
+        );
+        setPerTargetProgress((prev) => {
+          const next = { ...prev };
+          for (const key of Object.keys(next)) {
+            const cur = next[key];
+            if (cur) {
+              next[key] = {
+                ...cur,
+                stage: "launching",
+                stageLabel: "Launching Worker",
+                percent: 4,
+                activeProgram: "worker",
+                message: "Verifying worker signature & awaiting UAC elevation…",
+              };
+            }
+          }
+          return next;
+        });
       }
 
       const res = await runMultiCloneMigration({
@@ -379,6 +484,10 @@ export function CloneMigrateView() {
         approvalId,
       });
       setReport(res);
+      setExecPhase(res.failedCount > 0 ? "error" : "done");
+      setExecMessage(
+        `${res.dryRun ? "Dry-run" : "Batch"} finished: ${res.completedCount} completed, ${res.failedCount} failed.`
+      );
       void refreshAuditData();
       if (!dryRun) {
         if (res.failedCount === 0) {
@@ -396,6 +505,26 @@ export function CloneMigrateView() {
     } catch (err) {
       const msg = formatIpcError(err);
       setError(msg);
+      setExecPhase("error");
+      setExecMessage(msg);
+      setPerTargetProgress((prev) => {
+        const next = { ...prev };
+        for (const key of Object.keys(next)) {
+          const cur = next[key];
+          if (cur && !cur.done) {
+            next[key] = {
+              ...cur,
+              stage: "failed",
+              stageLabel: "Stopped",
+              activeProgram: "security-guard",
+              message: msg,
+              done: true,
+              error: msg,
+            };
+          }
+        }
+        return next;
+      });
       if (!dryRun) {
         void showErrorAlert("Multi-Disk Operation Stopped", msg);
       }
@@ -1331,6 +1460,166 @@ export function CloneMigrateView() {
           </div>
         </div>
       )}
+
+      {execPhase !== "idle" && (() => {
+        const targets = Object.values(perTargetProgress);
+        const total = targets.length;
+        const doneCount = targets.filter((t) => t.done && !t.error).length;
+        const errCount = targets.filter((t) => Boolean(t.error)).length;
+        const avgPct =
+          execPhase === "done"
+            ? 100
+            : total > 0
+              ? targets.reduce((sum, t) => sum + (t.done && !t.error ? 100 : t.percent), 0) /
+                total
+              : rawProgress
+                ? rawProgress.percent
+                : execPhase === "approving"
+                  ? 3
+                  : execPhase === "launching"
+                    ? 8
+                    : 5;
+        const clampedPct = Math.max(2, Math.min(100, Math.round(avgPct)));
+        const isErr = execPhase === "error";
+        const isDone = execPhase === "done";
+        const phaseLabel =
+          execPhase === "approving"
+            ? "Authorizing"
+            : execPhase === "launching"
+              ? "Launching Worker"
+              : execPhase === "running"
+                ? "Running"
+                : execPhase === "done"
+                  ? "Completed"
+                  : "Stopped";
+        const anyPartitioned = targets.some(
+          (t) =>
+            t.stage === "mirror-os-files" ||
+            t.stage === "configure-bootloader" ||
+            t.stage === "complete"
+        );
+        const anyPartitioning = targets.some(
+          (t) => t.stage === "revalidate-disk-identity" || t.stage === "partition-target"
+        );
+        const step1State = isErr
+          ? execPhase === "error" && !anyPartitioning && !anyPartitioned
+            ? "error"
+            : "done"
+          : execPhase === "approving" || execPhase === "launching"
+            ? "active"
+            : "done";
+        const step2State = isDone || anyPartitioned
+          ? "done"
+          : anyPartitioning
+            ? "active"
+            : "";
+        const step3State = isDone
+          ? "done"
+          : anyPartitioned
+            ? "active"
+            : "";
+
+        return (
+          <div
+            className={`xv-transfer-card d-flex flex-column gap-2 ${
+              isErr
+                ? "xv-transfer-card--error"
+                : isDone
+                  ? "xv-transfer-card--done"
+                  : ""
+            }`}
+            role="status"
+            aria-live="polite"
+          >
+            <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+              <div className="d-flex align-items-center gap-2 min-w-0">
+                <span
+                  className={`xv-elite-dot ${
+                    isErr
+                      ? "xv-elite-dot--error"
+                      : isDone
+                        ? "xv-elite-dot--done"
+                        : "xv-elite-dot--running"
+                  }`}
+                  aria-hidden="true"
+                />
+                <span
+                  className={`xv-dt-pill flex-shrink-0 ${
+                    isErr
+                      ? "xv-dt-pill--danger"
+                      : isDone
+                        ? "xv-dt-pill--safe"
+                        : "xv-dt-pill--info"
+                  }`}
+                >
+                  {phaseLabel}
+                </span>
+                <span className="fw-semibold small xv-text-primary text-truncate">
+                  {mode === "disk-clone" ? "Raw Physical Disk Clone" : "Multi-Disk OS Migration"}
+                </span>
+                {total > 0 && (
+                  <span className="xv-tele-chip">
+                    {doneCount}/{total} done
+                    {errCount > 0 ? ` · ${errCount} failed` : ""}
+                  </span>
+                )}
+              </div>
+              <div className="d-flex align-items-center gap-1 flex-shrink-0">
+                <span className="xv-tele-chip">{formatTimer(execElapsed)}</span>
+                <span
+                  className={`xv-elite-pct ms-1 ${
+                    isErr ? "xv-elite-pct--error" : isDone ? "xv-elite-pct--done" : ""
+                  }`}
+                >
+                  {isErr ? "ERR" : `${clampedPct}%`}
+                </span>
+              </div>
+            </div>
+
+            <div className="xv-elite-track">
+              <div
+                className={`xv-elite-fill ${
+                  isErr
+                    ? "xv-elite-fill--error"
+                    : isDone
+                      ? "xv-elite-fill--done"
+                      : "xv-elite-fill--running"
+                }`}
+                style={{ width: `${clampedPct}%` }}
+              />
+            </div>
+
+            <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+              <div className="xv-cm-phase-rail">
+                <span
+                  className={`xv-cm-phase-step ${step1State ? `xv-cm-phase-step--${step1State}` : ""}`}
+                >
+                  {step1State === "done" ? "✓" : "1"} Approve &amp; Verify Worker
+                </span>
+                <span
+                  className={`xv-cm-phase-step ${step2State ? `xv-cm-phase-step--${step2State}` : ""}`}
+                >
+                  {step2State === "done" ? "✓" : "2"}{" "}
+                  {mode === "disk-clone" ? "Clean & Copy Sectors" : "Partition (Sequential)"}
+                </span>
+                <span
+                  className={`xv-cm-phase-step ${step3State ? `xv-cm-phase-step--${step3State}` : ""}`}
+                >
+                  {step3State === "done" ? "✓" : "3"}{" "}
+                  {mode === "disk-clone" ? "GPT & SHA-256 Verify" : "Mirror & Boot (Parallel)"}
+                </span>
+              </div>
+              <span
+                className="small xv-text-secondary font-monospace text-truncate"
+                style={{ fontSize: "0.72rem", maxWidth: "100%" }}
+                title={execMessage}
+              >
+                {execMessage}
+              </span>
+            </div>
+          </div>
+        );
+      })()}
 
       {Object.keys(perTargetProgress).length > 0 && (
         <div className="xv-panel p-3 d-flex flex-column gap-2">

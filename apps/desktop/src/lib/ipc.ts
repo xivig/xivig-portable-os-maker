@@ -639,7 +639,7 @@ export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
       name: "Xivig OS Studio",
-      version: "1.3.5",
+      version: "1.3.6",
       backendMode: "mock",
       platform: "browser-preview",
       tauriAvailable: false,

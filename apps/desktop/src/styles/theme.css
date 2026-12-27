@@ -2903,9 +2903,51 @@ pre,
 .btn.xv-btn-execute-safe:disabled,
 .xv-btn-execute-danger:disabled,
 .btn.xv-btn-execute-danger:disabled {
-  opacity: 0.5;
+  --bs-btn-disabled-color: rgba(255, 255, 255, 0.92);
+  --bs-btn-disabled-opacity: 0.62;
+  color: rgba(255, 255, 255, 0.92);
+  opacity: 0.62;
   box-shadow: none;
   cursor: not-allowed;
+}
+
+.xv-cm-phase-rail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.xv-cm-phase-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.2rem 0.6rem;
+  border-radius: var(--xv-radius-pill);
+  font-size: 0.7rem;
+  font-weight: 600;
+  border: 1px solid var(--xv-border-subtle);
+  background: var(--xv-surface-subtle);
+  color: var(--xv-text-muted);
+  white-space: nowrap;
+}
+
+.xv-cm-phase-step--active {
+  border-color: var(--xv-accent);
+  background: var(--xv-accent-soft);
+  color: var(--xv-accent-bright);
+}
+
+.xv-cm-phase-step--done {
+  border-color: var(--xv-success-border);
+  background: var(--xv-success-soft);
+  color: var(--xv-success-bright);
+}
+
+.xv-cm-phase-step--error {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--xv-danger);
 }
 
 .xv-cm-details > summary {

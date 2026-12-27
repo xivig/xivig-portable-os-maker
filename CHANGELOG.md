@@ -3,6 +3,15 @@
 All notable changes to Xivig PortableOS are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.3.6] - 2026-12-27
+### Added
+- **XIVIG Data Partition Labeling on Fresh Multiboot Prepare:** Automatically labels partition 1 as `XIVIG` (instead of `Ventoy`) on fresh Ventoy installs via `label.exe` (with `Set-Volume` fallback, 3× retry settle delay, `vol` read-back verification, and strict `A:`–`C:` hard-blocking), while preserving `VTOYEFI` for Ventoy 1.1.19 UEFI/Secure Boot/update compatibility.
+- **Instant Live Progress Status for Clone & Migration:** Added an immediate execution status card with a ticking `MM:SS` timer, overall shimmer progress bar, 3-step phase rail, immediate `"launching"` pipe events, and pre-seeded per-target queued cards the moment Execute is clicked.
+
+### Fixed
+- **Pinned Self-Signed Worker `UnknownError` (`CERT_E_UNTRUSTEDROOT`):** Allows `UnknownError` in `worker_client.rs` strictly when `XIVIG_WORKER_CERT_THUMBPRINT` is pinned, matches in constant time, the certificate is currently time-valid, and the chain error is solely an untrusted root — while continuing to fail closed on unsigned, tampered, revoked, expired, unpinned, or wrong-thumbprint binaries.
+- **Disabled Execute Button Contrast:** Fixed washed-out text contrast on disabled `.xv-btn-execute-danger` / `.xv-btn-execute-safe` buttons.
+
 ## [1.3.5] - 2026-12-27
 ### Fixed
 - **OS Migration Canonical Plan Digest Drift:** Normalized volatile live `C:` NTFS byte counts (`source_used_bytes` and `required_target_bytes`) via `normalize_clone_plan_for_digest()` and `canonical_multi_clone_plan_json()` across approval issuance, consumption, and elevated worker verification so active Windows disk writes no longer trigger `disk-identity-mismatch`. All disk fingerprints, drive letters, scripts, commands, and confirmation phrases remain locked under SHA-256.
