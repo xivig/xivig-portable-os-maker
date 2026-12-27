@@ -1782,7 +1782,7 @@ pre,
   background: var(--xv-surface-card);
   border: 1px solid var(--xv-border-subtle);
   border-radius: 12px;
-  padding: 1.25rem 1.35rem 1.25rem 1.55rem;
+  padding: 0.9rem 1.05rem 0.9rem 1.2rem;
   box-shadow: var(--xv-shadow-card);
 }
 
@@ -1798,21 +1798,21 @@ pre,
 
 .xv-mb-step {
   display: flex;
-  align-items: flex-start;
-  gap: 0.85rem;
-  padding: 0.8rem 0.95rem;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.48rem 0.7rem;
   border-radius: 8px;
   background: var(--xv-surface-subtle);
   border: 1px solid var(--xv-border-subtle);
 }
 
 .xv-mb-step-num {
-  width: 30px;
-  height: 30px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   display: grid;
   place-items: center;
-  font-size: 0.84rem;
+  font-size: 0.76rem;
   font-weight: 800;
   flex-shrink: 0;
   background: var(--xv-surface-card);
@@ -1838,9 +1838,9 @@ pre,
   background: rgba(245, 158, 11, 0.14);
   color: var(--xv-text-primary);
   border-radius: 6px;
-  padding: 0.7rem 0.9rem;
-  font-size: 0.82rem;
-  line-height: 1.45;
+  padding: 0.48rem 0.72rem;
+  font-size: 0.78rem;
+  line-height: 1.35;
 }
 
 .xv-drive-spec-card {

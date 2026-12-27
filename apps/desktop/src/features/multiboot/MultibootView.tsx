@@ -926,113 +926,102 @@ export function MultibootView() {
 
           {needsSetup && (
             <div className={selectedDriveInfo ? "col-12 col-lg-7" : "col-12"}>
-              <div className="xv-mb-onboard h-100">
-                <span className="xv-dt-pill xv-dt-pill--info mb-2">GET STARTED</span>
-                <h2 className="h5 fw-bold xv-text-primary mb-1">
-                  {selectedDriveInfo
-                    ? "This drive isn't currently set up for XIVIG MULTIBOOT INSTALLER"
-                    : "Choose a USB drive to get started"}
-          </h2>
-          <p className="small xv-text-secondary mb-3">
-            Follow the steps below to set it up. If this isn&apos;t the drive you want to use,
-            choose another one in Step 1.
-          </p>
-
-          <div className="d-flex flex-column gap-2 mb-3">
-            {/* Step 1 */}
-            <div className="xv-mb-step">
-              <div
-                className={`xv-mb-step-num ${
-                  selectedDriveInfo ? "xv-mb-step-num--done" : "xv-mb-step-num--active"
-                }`}
-              >
-                {selectedDriveInfo ? "✓" : "1"}
-              </div>
-              <div className="flex-grow-1 min-w-0">
-                <div className="fw-bold small xv-text-primary">Choose a drive</div>
-                <div className="small xv-text-secondary mb-2">
-                  Pick your USB drive (system drives A–C are hard-blocked).
+              <div className="xv-mb-onboard">
+                <div className="d-flex flex-wrap align-items-center gap-2 mb-2">
+                  <span className="xv-dt-pill xv-dt-pill--info">GET STARTED</span>
+                  <h2 className="h6 fw-bold xv-text-primary mb-0">
+                    {selectedDriveInfo
+                      ? "Drive not set up for XIVIG MULTIBOOT"
+                      : "Choose a USB drive to get started"}
+                  </h2>
                 </div>
-                <select
-                  className="form-select form-select-sm xv-select"
-                  style={{ maxWidth: 460 }}
-                  value={selectedRoot}
-                  onChange={(e) => setSelectedRoot(e.target.value)}
-                  disabled={busy}
-                >
-                  {mountedDrives.length === 0 && (
-                    <option value="">No mounted non-system volumes detected</option>
-                  )}
-                  {mountedDrives.map((d) => (
-                    <option key={d.root} value={d.root}>
-                      Disk {d.diskNumber} ({d.root.slice(0, 2)}) — {d.label} (
-                      {formatBytesGiB(d.sizeBytes)}, {d.filesystem})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
 
-            {/* Step 2 */}
-            <div className="xv-mb-step">
-              <div
-                className={`xv-mb-step-num ${
-                  selectedDriveInfo ? "xv-mb-step-num--active" : ""
-                }`}
-              >
-                2
-              </div>
-              <div>
-                <div className="fw-bold small xv-text-primary">Prepare it</div>
-                <div className="small xv-text-secondary">
-                  Click <strong>Prepare Selected Drive…</strong> below. It sets up the
-                  XIVIG multiboot folders &amp; config (Secure Boot support defaults to OFF
-                  to avoid <code>0x1A</code> MOK errors) — you&apos;ll confirm first.
+                <div className="d-flex flex-column gap-1 mb-2">
+                  {/* Step 1 */}
+                  <div className="xv-mb-step">
+                    <div
+                      className={`xv-mb-step-num ${
+                        selectedDriveInfo ? "xv-mb-step-num--done" : "xv-mb-step-num--active"
+                      }`}
+                    >
+                      {selectedDriveInfo ? "✓" : "1"}
+                    </div>
+                    <div className="flex-grow-1 min-w-0 d-flex flex-wrap align-items-center gap-2">
+                      <span className="fw-bold small xv-text-primary text-nowrap">
+                        Choose drive
+                      </span>
+                      <select
+                        className="form-select form-select-sm xv-select flex-grow-1"
+                        style={{ minWidth: 200, maxWidth: 420 }}
+                        value={selectedRoot}
+                        onChange={(e) => setSelectedRoot(e.target.value)}
+                        disabled={busy}
+                      >
+                        {mountedDrives.length === 0 && (
+                          <option value="">No mounted non-system volumes detected</option>
+                        )}
+                        {mountedDrives.map((d) => (
+                          <option key={d.root} value={d.root}>
+                            Disk {d.diskNumber} ({d.root.slice(0, 2)}) — {d.label} (
+                            {formatBytesGiB(d.sizeBytes)}, {d.filesystem})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Step 2 */}
+                  <div className="xv-mb-step">
+                    <div
+                      className={`xv-mb-step-num ${
+                        selectedDriveInfo ? "xv-mb-step-num--active" : ""
+                      }`}
+                    >
+                      2
+                    </div>
+                    <div className="small xv-text-secondary">
+                      <strong className="xv-text-primary">Prepare it:</strong> Click{" "}
+                      <strong>Prepare Selected Drive…</strong> to install Ventoy (<code>/NOSB</code>{" "}
+                      default) &amp; XIVIG folders after confirmation.
+                    </div>
+                  </div>
+
+                  {/* Step 3 */}
+                  <div className="xv-mb-step">
+                    <div className="xv-mb-step-num">3</div>
+                    <div className="small xv-text-secondary">
+                      <strong className="xv-text-primary">Add distros:</strong> Pick from the
+                      132-distro list or drag &amp; drop ISO files onto the drive.
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
 
-            {/* Step 3 */}
-            <div className="xv-mb-step">
-              <div className="xv-mb-step-num">3</div>
-              <div>
-                <div className="fw-bold small xv-text-primary">Add distros</div>
-                <div className="small xv-text-secondary">
-                  Pick one from the 132-distro list below and browse for its ISO, drag &amp; drop
-                  ISO files, or queue several at once.
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="xv-mb-warn-bar mb-3">
-            {selectedDriveInfo ? (
-              hasBootloader ? (
-                <>
-                  Bootloader <code>VTOYEFI</code> is present on{" "}
-                  <strong>
-                    Disk {selectedDriveInfo.diskNumber} ({selectedDriveInfo.root.slice(0, 2)})
-                  </strong>
-                  . Click <strong>Prepare Selected Drive…</strong> to finish creating the{" "}
-                  <code>XIVIG/</code> folders and config (existing ISOs are preserved).
-                </>
-              ) : (
-                <>
-                  <strong>No bootloader detected (<code>VTOYEFI</code> missing)</strong> on{" "}
-                  <strong>
-                    Disk {selectedDriveInfo.diskNumber} ({selectedDriveInfo.root.slice(0, 2)})
-                  </strong>
-                  . Clicking <strong>Prepare Selected Drive…</strong> runs official{" "}
-                  <code>Ventoy2Disk.exe</code> (Secure Boot OFF <code>/NOSB</code> by default) to
-                  install the real MBR/EFI bootloader and <strong>erases all data</strong> on this
-                  drive. Back up any ISO you want to keep first!
-                </>
-              )
-            ) : (
-              <>
-                Plug in a USB flash drive or external SSD/HDD with a drive letter to enable{" "}
-                <strong>Prepare Selected Drive…</strong>. Nothing changes until you confirm.
-              </>
+                <div className="xv-mb-warn-bar mb-2">
+                  {selectedDriveInfo ? (
+                    hasBootloader ? (
+                      <>
+                        <code>VTOYEFI</code> present on{" "}
+                        <strong>
+                          Disk {selectedDriveInfo.diskNumber} ({selectedDriveInfo.root.slice(0, 2)})
+                        </strong>
+                        . Click <strong>Prepare Selected Drive…</strong> to add <code>XIVIG/</code>{" "}
+                        folders (ISOs preserved).
+                      </>
+                    ) : (
+                      <>
+                        <strong><code>VTOYEFI</code> missing</strong> on{" "}
+                        <strong>
+                          Disk {selectedDriveInfo.diskNumber} ({selectedDriveInfo.root.slice(0, 2)})
+                        </strong>
+                        . Runs verified <code>Ventoy2Disk.exe</code> (<code>/NOSB</code>) and{" "}
+                        <strong>erases all data</strong> — back up first.
+                      </>
+                    )
+                  ) : (
+                    <>
+                      Plug in a USB drive with a drive letter to enable{" "}
+                      <strong>Prepare Selected Drive…</strong> (system drives A–C blocked).
+                    </>
             )}
           </div>
 
