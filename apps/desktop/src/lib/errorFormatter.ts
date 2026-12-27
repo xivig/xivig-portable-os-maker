@@ -177,7 +177,7 @@ export function formatErrorDetails(raw: string): FormattedError {
       summary:
         "Windows DiskPart reported a stale Virtual Disk Service cache after recent disk changes (no partition layout was corrupted).",
       recommendation:
-        "Click Refresh Disks and retry (v1.3.20+ automatically runs a read-only diskpart RESCAN and retries once). If it persists, restart the Virtual Disk service or reboot.",
+        "Click Refresh Disks and retry (v1.3.21+ auto-runs RESCAN, and restarts the Virtual Disk Service if needed). If it still persists, reboot the PC and retry.",
       pills,
       details: trimmed,
     };

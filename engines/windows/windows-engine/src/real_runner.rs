@@ -1056,10 +1056,24 @@ impl RealWindowsCommandRunner {
         self.execute_streaming_cancellable(cmd, None, &mut on_progress)
     }
 
+    fn staged_script_has_clean(&self) -> bool {
+        let Some(ref path) = self.temp_script_path else {
+            return false;
+        };
+        let Ok(text) = fs::read_to_string(path) else {
+            return false;
+        };
+        text.lines().any(|l| l.trim().eq_ignore_ascii_case("clean"))
+    }
+
     /// Cancellable variant allowing immediate user abort via `ActiveJobCancel`.
-    /// Automatically refreshes a stale Windows Virtual Disk Service (VDS) cache with a read-only
-    /// `diskpart RESCAN` and retries **once** if `diskpart.exe` fails with `VDS_E_OBJECT_OUT_OF_DATE`
-    /// (`-2147211946` / `0x80042556`) **before** any mutating directive has completed.
+    /// When `diskpart.exe` fails with `VDS_E_OBJECT_OUT_OF_DATE` (`-2147211946` / `0x80042556`),
+    /// performs up to two targeted recovery attempts on the exact hash-verified script:
+    /// 1. Read-only `diskpart RESCAN` + retry.
+    /// 2. `Restart-Service vds -Force` + read-only `diskpart RESCAN` + retry.
+    ///
+    /// Retries are allowed only if no disk mutation completed yet, OR if the approved script
+    /// itself is a full-disk `clean` layout script (making a re-run idempotent on the approved disk).
     pub fn execute_streaming_cancellable<F>(
         &mut self,
         cmd: &PlannedCommand,
@@ -1069,43 +1083,74 @@ impl RealWindowsCommandRunner {
     where
         F: FnMut(ProgressUpdate),
     {
-        match self.execute_streaming_cancellable_once(cmd, cancel, on_progress) {
-            Ok(out) => Ok(out),
-            Err(err) => {
-                let msg = err.to_string();
-                let is_diskpart = cmd.program.eq_ignore_ascii_case("diskpart.exe");
-                if is_diskpart
-                    && !cancel.is_some_and(|c| c.is_cancelled())
-                    && is_diskpart_stale_vds_cache_text(&msg)
-                    && !diskpart_already_mutated_disk(&msg)
-                {
-                    tracing::warn!(
-                        stage = %cmd.stage,
-                        "DiskPart reported stale VDS cache (0x80042556); running read-only RESCAN and retrying once"
-                    );
-                    on_progress(ProgressUpdate {
-                        stage: cmd.stage.clone(),
-                        program: cmd.program.clone(),
-                        stage_percent: Some(25.0),
-                        message: "Windows VDS cache was out of date — running diskpart RESCAN and retrying once…".to_string(),
-                    });
-                    if let Err(rescan_err) = run_diskpart_rescan() {
-                        return Err(PortableOsError::StorageReadError(format!(
-                            "{msg} (Auto-RESCAN failed: {rescan_err})"
-                        )));
-                    }
-                    // Retry the exact same approved, hash-verified script once.
-                    return self
-                        .execute_streaming_cancellable_once(cmd, cancel, on_progress)
-                        .map_err(|retry_err| {
-                            PortableOsError::StorageReadError(format!(
-                                "{retry_err} (Hint: VDS cache remained stale after auto-RESCAN. Click Refresh Disks, restart the Virtual Disk service, or reboot and retry.)"
-                            ))
-                        });
+        let mut last_err = match self.execute_streaming_cancellable_once(cmd, cancel, on_progress) {
+            Ok(out) => return Ok(out),
+            Err(err) => err,
+        };
+        let is_diskpart = cmd.program.eq_ignore_ascii_case("diskpart.exe");
+        if !is_diskpart {
+            return Err(last_err);
+        }
+
+        let script_idempotent_clean = self.staged_script_has_clean();
+        for attempt in 1..=2u8 {
+            let msg = last_err.to_string();
+            let cancelled = cancel.is_some_and(|c| c.is_cancelled());
+            let stale_vds = is_diskpart_stale_vds_cache_text(&msg);
+            let safe_to_retry = !diskpart_already_mutated_disk(&msg) || script_idempotent_clean;
+            if cancelled || !stale_vds || !safe_to_retry {
+                return Err(last_err);
+            }
+
+            if attempt == 1 {
+                tracing::warn!(
+                    stage = %cmd.stage,
+                    "DiskPart reported stale VDS cache (0x80042556); running read-only RESCAN and retrying (attempt 1/2)"
+                );
+                on_progress(ProgressUpdate {
+                    stage: cmd.stage.clone(),
+                    program: cmd.program.clone(),
+                    stage_percent: Some(25.0),
+                    message: "Windows VDS cache was out of date (0x80042556) — running diskpart RESCAN and retrying…"
+                        .to_string(),
+                });
+                if let Err(rescan_err) = run_diskpart_rescan() {
+                    tracing::warn!(error = %rescan_err, "Auto-RESCAN failed; will try VDS restart");
                 }
-                Err(err)
+            } else {
+                tracing::warn!(
+                    stage = %cmd.stage,
+                    "DiskPart VDS cache remained corrupt after RESCAN; restarting Virtual Disk Service (vds) and retrying (attempt 2/2)"
+                );
+                on_progress(ProgressUpdate {
+                    stage: cmd.stage.clone(),
+                    program: cmd.program.clone(),
+                    stage_percent: Some(30.0),
+                    message: "VDS cache stayed corrupt after RESCAN — restarting Windows Virtual Disk Service (vds) + RESCAN and retrying…"
+                        .to_string(),
+                });
+                if let Err(vds_err) = restart_vds_service() {
+                    return Err(PortableOsError::StorageReadError(format!(
+                        "{msg} (Auto VDS restart failed: {vds_err})"
+                    )));
+                }
+                if let Err(rescan_err) = run_diskpart_rescan() {
+                    return Err(PortableOsError::StorageReadError(format!(
+                        "{msg} (Post-VDS-restart RESCAN failed: {rescan_err})"
+                    )));
+                }
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            match self.execute_streaming_cancellable_once(cmd, cancel, on_progress) {
+                Ok(out) => return Ok(out),
+                Err(err) => last_err = err,
             }
         }
+
+        Err(PortableOsError::StorageReadError(format!(
+            "{last_err} (Hint: VDS cache stayed out of date even after auto-RESCAN and restarting Virtual Disk Service. Reboot the PC and retry.)"
+        )))
     }
 
     fn execute_streaming_cancellable_once<F>(
@@ -1475,6 +1520,32 @@ fn diskpart_already_mutated_disk(text: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+}
+
+fn restart_vds_service() -> Result<(), String> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Restart-Service -Name vds -Force -ErrorAction Stop",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed launching PowerShell to restart vds: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "Restart-Service vds failed (exit {}): {err}",
+            out.status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(())
 }
 
 fn run_diskpart_rescan() -> Result<(), String> {
