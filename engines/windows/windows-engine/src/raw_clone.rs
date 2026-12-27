@@ -55,6 +55,21 @@ pub struct DiskSectorGeometry {
     pub physical_sector_size: u64,
 }
 
+fn parse_gpt_guid_from_unique_id(unique_id: &str) -> Option<String> {
+    let s = unique_id.trim();
+    let zero_guid = "{00000000-0000-0000-0000-000000000000}";
+    if s.len() == 38
+        && s.starts_with('{')
+        && s.ends_with('}')
+        && s[1..37].chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && !s.eq_ignore_ascii_case(zero_guid)
+    {
+        Some(s.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 fn parse_mbr_signature_from_unique_id(unique_id: &str) -> Option<u32> {
     let raw = unique_id.trim();
     let hex = raw
@@ -64,31 +79,40 @@ fn parse_mbr_signature_from_unique_id(unique_id: &str) -> Option<u32> {
         .or_else(|| raw.strip_prefix("0X"))
         .unwrap_or(raw);
     if hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        u32::from_str_radix(hex, 16).ok()
+        u32::from_str_radix(hex, 16).ok().filter(|&v| v != 0)
     } else {
         None
     }
 }
 
+fn is_usable_serial(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty() && !t.chars().all(|c| c == '0')
+}
+
 /// Strictly verifies that hardware identity and authoritative geometry read **directly from an
-/// already-opened Win32 handle** match the approved disk fingerprint, sector geometry, and
-/// partition style.
+/// already-opened Win32 handle** match the approved disk fingerprint, sector geometry, partition
+/// style, and explicit typed GPT GUID / MBR signature from `RawDiskClonePlan`.
 ///
-/// Fail-closed rules (Revision 13):
+/// Fail-closed rules (Revision 14):
 /// - `device_number` is checked, **never** accepted as sufficient identity on its own.
 /// - `physical_sector_size` must be authoritatively reported (`Some(n)` with `n > 0`) — never
 ///   inferred from `logical_sector_size`.
-/// - When `approved_fp.serial` is non-empty, the opened handle **must** report a matching serial.
-/// - GPT disks require a non-zero `gpt_disk_id` (and exact match when `unique_id` is a GUID).
-/// - MBR disks require a non-zero `mbr_signature` (and exact match when `unique_id` encodes one).
-/// - At least one strong stable identity anchor (serial, GPT GUID, or non-zero MBR signature)
-///   must be positively verified before any destructive write proceeds.
+/// - When `approved_fp.serial` is usable (non-empty, non-zero-only), the opened handle **must**
+///   report a matching serial.
+/// - GPT disks **must** supply both a valid approved `expected_gpt_guid` and a matching live
+///   `gpt_disk_id` (missing or unparseable approved GUID fails closed).
+/// - MBR disks **must** supply both a non-zero approved `expected_mbr_signature` and a matching
+///   live `mbr_signature` (missing, zero, or unparseable approved signature fails closed).
+/// - At least one strong stable identity anchor must be positively verified before writing.
 pub fn verify_opened_handle_identity(
     role: &str,
     opened: &portableos_win_raw_handle_id::OpenedDiskIdentity,
     approved_fp: &DiskFingerprint,
     approved_geom: DiskSectorGeometry,
     approved_style: PartitionStyle,
+    expected_gpt_guid: Option<&str>,
+    expected_mbr_signature: Option<u32>,
 ) -> Result<(), PortableOsError> {
     if opened.device_number != approved_fp.disk_number {
         return Err(PortableOsError::DiskIdentityMismatch(format!(
@@ -129,21 +153,22 @@ pub fn verify_opened_handle_identity(
 
     let mut verified_anchors = 0usize;
 
-    // 1. Serial check: mandatory whenever the approved fingerprint carries a non-empty serial!
+    // 1. Serial check: mandatory whenever the approved fingerprint carries a usable serial.
+    //    Empty, whitespace-only, or zero-only serials are never accepted as identity anchors.
     if let Some(approved_sn) = approved_fp
         .serial
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_usable_serial(s))
     {
         let live_sn = opened
             .serial_number
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_usable_serial(s))
             .ok_or_else(|| {
                 PortableOsError::DiskIdentityMismatch(format!(
-                    "Opened {role} handle did not report a serial number, but approved fingerprint requires `{approved_sn}`. Refusing silent bypass."
+                    "Opened {role} handle did not report a usable serial number, but approved fingerprint requires `{approved_sn}`. Refusing silent bypass."
                 ))
             })?;
         let a = live_sn.to_ascii_uppercase();
@@ -158,66 +183,64 @@ pub fn verify_opened_handle_identity(
         verified_anchors += 1;
     }
 
-    // 2. Partition-style-specific layout identity verification (GPT GUID / MBR signature).
-    let approved_uid = approved_fp.unique_id.trim();
-    let zero_guid = "{00000000-0000-0000-0000-000000000000}";
+    // 2. Partition-style-specific layout identity verification against explicit typed plan fields.
     match approved_style {
         PartitionStyle::Gpt => {
+            let expected = expected_gpt_guid
+                .and_then(parse_gpt_guid_from_unique_id)
+                .ok_or_else(|| {
+                    PortableOsError::DiskIdentityMismatch(format!(
+                        "Approved {role} GPT plan is missing a valid expected GPT Disk GUID. Refusing destructive clone without exact approved layout identity."
+                    ))
+                })?;
             let live_guid = opened
                 .gpt_disk_id
                 .as_deref()
-                .map(str::trim)
+                .and_then(parse_gpt_guid_from_unique_id)
                 .ok_or_else(|| {
                     PortableOsError::DiskIdentityMismatch(format!(
-                        "Opened {role} GPT handle did not report a GPT Disk GUID. Refusing destructive clone without layout identity."
+                        "Opened {role} GPT handle did not report a valid non-zero GPT Disk GUID."
                     ))
                 })?;
-            if live_guid.eq_ignore_ascii_case(zero_guid) || !live_guid.starts_with('{') {
+            if !live_guid.eq_ignore_ascii_case(&expected) {
                 return Err(PortableOsError::DiskIdentityMismatch(format!(
-                    "Opened {role} GPT handle reported an invalid/zero Disk GUID (`{live_guid}`)."
-                )));
-            }
-            if approved_uid.starts_with('{') && !live_guid.eq_ignore_ascii_case(approved_uid) {
-                return Err(PortableOsError::DiskIdentityMismatch(format!(
-                    "Opened {role} handle GPT Disk ID (`{live_guid}`) does not match approved unique ID (`{approved_uid}`)."
+                    "Opened {role} handle GPT Disk ID (`{live_guid}`) does not match approved GPT Disk ID (`{expected}`)."
                 )));
             }
             verified_anchors += 1;
         }
         PartitionStyle::Mbr => {
-            let live_sig = opened.mbr_signature.ok_or_else(|| {
+            let expected_sig = expected_mbr_signature.filter(|&v| v != 0).ok_or_else(|| {
                 PortableOsError::DiskIdentityMismatch(format!(
-                    "Opened {role} MBR handle did not report an MBR disk signature. Refusing destructive clone without layout identity."
+                    "Approved {role} MBR plan is missing a valid non-zero expected MBR signature. Refusing destructive clone without exact approved layout identity."
                 ))
             })?;
-            if live_sig == 0 {
+            let live_sig = opened.mbr_signature.filter(|&v| v != 0).ok_or_else(|| {
+                PortableOsError::DiskIdentityMismatch(format!(
+                    "Opened {role} MBR handle did not report a valid non-zero MBR disk signature."
+                ))
+            })?;
+            if live_sig != expected_sig {
                 return Err(PortableOsError::DiskIdentityMismatch(format!(
-                    "Opened {role} MBR handle reported a zero MBR signature (uninitialized or ambiguous)."
+                    "Opened {role} handle MBR signature (0x{live_sig:08x}) does not match approved signature (0x{expected_sig:08x})."
                 )));
-            }
-            if let Some(expected_sig) = parse_mbr_signature_from_unique_id(approved_uid) {
-                if live_sig != expected_sig {
-                    return Err(PortableOsError::DiskIdentityMismatch(format!(
-                        "Opened {role} handle MBR signature (0x{live_sig:08x}) does not match approved signature (0x{expected_sig:08x})."
-                    )));
-                }
             }
             verified_anchors += 1;
         }
         PartitionStyle::Uninitialized | PartitionStyle::Unknown => {
-            if approved_uid.starts_with('{') {
+            if let Some(expected) = expected_gpt_guid.and_then(parse_gpt_guid_from_unique_id) {
                 let live_guid = opened
                     .gpt_disk_id
                     .as_deref()
-                    .map(str::trim)
+                    .and_then(parse_gpt_guid_from_unique_id)
                     .ok_or_else(|| {
                         PortableOsError::DiskIdentityMismatch(format!(
-                            "Opened {role} handle missing GPT Disk ID required by approved unique ID (`{approved_uid}`)."
+                            "Opened {role} handle missing GPT Disk ID required by approved plan (`{expected}`)."
                         ))
                     })?;
-                if !live_guid.eq_ignore_ascii_case(approved_uid) {
+                if !live_guid.eq_ignore_ascii_case(&expected) {
                     return Err(PortableOsError::DiskIdentityMismatch(format!(
-                        "Opened {role} handle GPT Disk ID (`{live_guid}`) does not match approved unique ID (`{approved_uid}`)."
+                        "Opened {role} handle GPT Disk ID (`{live_guid}`) does not match approved GPT Disk ID (`{expected}`)."
                     )));
                 }
                 verified_anchors += 1;
@@ -343,6 +366,14 @@ pub struct RawDiskClonePlan {
     pub plan_digest: Option<String>,
     pub source_fingerprint: DiskFingerprint,
     pub target_fingerprint: DiskFingerprint,
+    #[serde(default)]
+    pub source_expected_gpt_guid: Option<String>,
+    #[serde(default)]
+    pub target_expected_gpt_guid: Option<String>,
+    #[serde(default)]
+    pub source_expected_mbr_signature: Option<u32>,
+    #[serde(default)]
+    pub target_expected_mbr_signature: Option<u32>,
     pub source_partition_style: PartitionStyle,
     pub source_partition_count: usize,
     pub source_capacity_bytes: u64,
@@ -569,13 +600,20 @@ pub fn build_raw_disk_clone_plan(
         );
     }
 
-    // P1-4: Derive a full 64-hex SHA-256 digest covering source/target identities, protection
-    // & external flags, capacities, partition style, sector geometry, verification flags,
-    // environment, and confirmation phrase. Keep a short 8-hex suffix in `plan_id` for display.
+    let source_expected_gpt_guid = parse_gpt_guid_from_unique_id(&source.fingerprint.unique_id);
+    let target_expected_gpt_guid = parse_gpt_guid_from_unique_id(&target.fingerprint.unique_id);
+    let source_expected_mbr_signature =
+        parse_mbr_signature_from_unique_id(&source.fingerprint.unique_id);
+    let target_expected_mbr_signature =
+        parse_mbr_signature_from_unique_id(&target.fingerprint.unique_id);
+
+    // P1-4: Derive a full 64-hex SHA-256 digest covering source/target identities, explicit
+    // GPT GUID / MBR signature expectations, protection & external flags, capacities, partition
+    // style, sector geometry, verification flags, environment, and confirmation phrase.
     let confirmation_phrase = format!("RAW CLONE DISK {}", target.fingerprint.disk_number);
     let mut id_hasher = Sha256::new();
     let id_material = format!(
-        "xv-raw-plan-v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}",
+        "xv-raw-plan-v3|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
         source.fingerprint.disk_number,
         source.fingerprint.device_id,
         source.fingerprint.unique_id,
@@ -597,6 +635,10 @@ pub fn build_raw_disk_clone_plan(
         verify_readback,
         env.is_winpe,
         confirmation_phrase,
+        source_expected_gpt_guid,
+        target_expected_gpt_guid,
+        source_expected_mbr_signature,
+        target_expected_mbr_signature,
     );
     id_hasher.update(id_material.as_bytes());
     let plan_hash_hex = hex_digest(&id_hasher.finalize());
@@ -618,6 +660,10 @@ pub fn build_raw_disk_clone_plan(
         plan_digest: Some(plan_hash_hex),
         source_fingerprint: source.fingerprint.clone(),
         target_fingerprint: target.fingerprint.clone(),
+        source_expected_gpt_guid,
+        target_expected_gpt_guid,
+        source_expected_mbr_signature,
+        target_expected_mbr_signature,
         source_partition_style: source.partition_style,
         source_partition_count: source.partitions.len(),
         source_capacity_bytes: source.fingerprint.capacity_bytes,
@@ -1573,6 +1619,8 @@ where
             &src_final.fingerprint,
             approved_src,
             src_final.partition_style,
+            plan.source_expected_gpt_guid.as_deref(),
+            plan.source_expected_mbr_signature,
         )?;
         verify_opened_handle_identity(
             "target",
@@ -1580,6 +1628,8 @@ where
             &dst_final.fingerprint,
             approved_dst,
             dst_final.partition_style,
+            plan.target_expected_gpt_guid.as_deref(),
+            plan.target_expected_mbr_signature,
         )?;
         if src_opened.device_number == dst_opened.device_number {
             return Err(PortableOsError::SafetyViolation(
@@ -2202,6 +2252,7 @@ mod tests {
         .fingerprint;
         fp.serial = Some("SN-ABC123".to_string());
 
+        let g = Some("{12345678-1234-5678-9abc-def011223344}");
         let valid = portableos_win_raw_handle_id::OpenedDiskIdentity {
             device_number: 2,
             capacity_bytes: cap,
@@ -2211,120 +2262,187 @@ mod tests {
             gpt_disk_id: Some("{12345678-1234-5678-9abc-def011223344}".to_string()),
             mbr_signature: None,
         };
-        // Exact match (incl. leading-zero normalized serial) must pass.
-        assert!(
-            verify_opened_handle_identity("target", &valid, &fp, geom, PartitionStyle::Gpt).is_ok()
-        );
-
-        // Device number reassignment race.
-        let mut wrong_dev = valid.clone();
-        wrong_dev.device_number = 3;
         assert!(verify_opened_handle_identity(
             "target",
-            &wrong_dev,
+            &valid,
             &fp,
             geom,
-            PartitionStyle::Gpt
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_ok());
+        // Case & whitespace normalization for serials.
+        let mut ws = valid.clone();
+        ws.serial_number = Some("  00sn-abc123  ".to_string());
+        assert!(verify_opened_handle_identity(
+            "target",
+            &ws,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_ok());
+        // Zero-only serial MUST NOT count as a valid anchor match.
+        let mut zfp = fp.clone();
+        zfp.serial = Some("0000".to_string());
+        let mut zlive = valid.clone();
+        zlive.serial_number = Some("0000".to_string());
+        assert!(verify_opened_handle_identity(
+            "target",
+            &zlive,
+            &zfp,
+            geom,
+            PartitionStyle::Gpt,
+            None,
+            None
+        )
+        .is_err());
+        // Missing or unparseable approved GPT GUID MUST fail closed even when live GUID is valid!
+        assert!(verify_opened_handle_identity(
+            "target",
+            &valid,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            None,
+            None
+        )
+        .is_err());
+        assert!(verify_opened_handle_identity(
+            "target",
+            &valid,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            Some("not-a-guid"),
+            None
         )
         .is_err());
 
-        // Capacity drift.
-        let mut wrong_cap = valid.clone();
-        wrong_cap.capacity_bytes = cap + 512;
+        let mut d = valid.clone();
+        d.device_number = 3;
         assert!(verify_opened_handle_identity(
             "target",
-            &wrong_cap,
+            &d,
             &fp,
             geom,
-            PartitionStyle::Gpt
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_err());
+        let mut c = valid.clone();
+        c.capacity_bytes = cap + 512;
+        assert!(verify_opened_handle_identity(
+            "target",
+            &c,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_err());
+        let mut l = valid.clone();
+        l.logical_sector_size = 4096;
+        assert!(verify_opened_handle_identity(
+            "target",
+            &l,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_err());
+        let mut p = valid.clone();
+        p.physical_sector_size = Some(512);
+        assert!(verify_opened_handle_identity(
+            "target",
+            &p,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_err());
+        let mut mp = valid.clone();
+        mp.physical_sector_size = None;
+        assert!(verify_opened_handle_identity(
+            "target",
+            &mp,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_err());
+        let mut ws_sn = valid.clone();
+        ws_sn.serial_number = Some("DIFFERENT-SN".to_string());
+        assert!(verify_opened_handle_identity(
+            "target",
+            &ws_sn,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_err());
+        let mut msn = valid.clone();
+        msn.serial_number = None;
+        assert!(verify_opened_handle_identity(
+            "target",
+            &msn,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_err());
+        let mut wg = valid.clone();
+        wg.gpt_disk_id = Some("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".to_string());
+        assert!(verify_opened_handle_identity(
+            "target",
+            &wg,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_err());
+        let mut mg = valid.clone();
+        mg.gpt_disk_id = None;
+        assert!(verify_opened_handle_identity(
+            "target",
+            &mg,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            g,
+            None
+        )
+        .is_err());
+        let mut zg = valid;
+        zg.gpt_disk_id = Some("{00000000-0000-0000-0000-000000000000}".to_string());
+        assert!(verify_opened_handle_identity(
+            "target",
+            &zg,
+            &fp,
+            geom,
+            PartitionStyle::Gpt,
+            g,
+            None
         )
         .is_err());
 
-        // Logical sector size drift (512 -> 4096).
-        let mut wrong_log = valid.clone();
-        wrong_log.logical_sector_size = 4096;
-        assert!(verify_opened_handle_identity(
-            "target",
-            &wrong_log,
-            &fp,
-            geom,
-            PartitionStyle::Gpt
-        )
-        .is_err());
-
-        // Physical sector size drift (4096 -> 512) and missing authoritative physical sector size.
-        let mut wrong_phys = valid.clone();
-        wrong_phys.physical_sector_size = Some(512);
-        assert!(verify_opened_handle_identity(
-            "target",
-            &wrong_phys,
-            &fp,
-            geom,
-            PartitionStyle::Gpt
-        )
-        .is_err());
-        let mut missing_phys = valid.clone();
-        missing_phys.physical_sector_size = None;
-        assert!(verify_opened_handle_identity(
-            "target",
-            &missing_phys,
-            &fp,
-            geom,
-            PartitionStyle::Gpt
-        )
-        .is_err());
-
-        // Serial mismatch AND missing live serial when approved has serial MUST fail closed!
-        let mut wrong_sn = valid.clone();
-        wrong_sn.serial_number = Some("DIFFERENT-SN".to_string());
-        assert!(
-            verify_opened_handle_identity("target", &wrong_sn, &fp, geom, PartitionStyle::Gpt)
-                .is_err()
-        );
-        let mut missing_sn = valid.clone();
-        missing_sn.serial_number = None;
-        assert!(verify_opened_handle_identity(
-            "target",
-            &missing_sn,
-            &fp,
-            geom,
-            PartitionStyle::Gpt
-        )
-        .is_err());
-
-        // GPT Disk GUID mismatch, missing GUID, and zero GUID MUST fail closed!
-        let mut wrong_guid = valid.clone();
-        wrong_guid.gpt_disk_id = Some("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".to_string());
-        assert!(verify_opened_handle_identity(
-            "target",
-            &wrong_guid,
-            &fp,
-            geom,
-            PartitionStyle::Gpt
-        )
-        .is_err());
-        let mut missing_guid = valid.clone();
-        missing_guid.gpt_disk_id = None;
-        assert!(verify_opened_handle_identity(
-            "target",
-            &missing_guid,
-            &fp,
-            geom,
-            PartitionStyle::Gpt
-        )
-        .is_err());
-        let mut zero_guid = valid.clone();
-        zero_guid.gpt_disk_id = Some("{00000000-0000-0000-0000-000000000000}".to_string());
-        assert!(verify_opened_handle_identity(
-            "target",
-            &zero_guid,
-            &fp,
-            geom,
-            PartitionStyle::Gpt
-        )
-        .is_err());
-
-        // MBR signature checks: valid non-zero passes; missing, zero, or mismatched rejected!
         let mut mbr_fp =
             mk_disk(4, "0x1A2B3C4D", cap, PartitionStyle::Mbr, false, false).fingerprint;
         mbr_fp.serial = Some("USB-MBR-1".to_string());
@@ -2342,44 +2460,68 @@ mod tests {
             &mbr_valid,
             &mbr_fp,
             geom,
-            PartitionStyle::Mbr
+            PartitionStyle::Mbr,
+            None,
+            Some(0x1A2B_3C4D)
         )
         .is_ok());
-
-        let mut mbr_missing = mbr_valid.clone();
-        mbr_missing.mbr_signature = None;
         assert!(verify_opened_handle_identity(
             "target",
-            &mbr_missing,
+            &mbr_valid,
             &mbr_fp,
             geom,
-            PartitionStyle::Mbr
+            PartitionStyle::Mbr,
+            None,
+            None
+        )
+        .is_err());
+        assert!(verify_opened_handle_identity(
+            "target",
+            &mbr_valid,
+            &mbr_fp,
+            geom,
+            PartitionStyle::Mbr,
+            None,
+            Some(0)
+        )
+        .is_err());
+        let mut mm = mbr_valid.clone();
+        mm.mbr_signature = None;
+        assert!(verify_opened_handle_identity(
+            "target",
+            &mm,
+            &mbr_fp,
+            geom,
+            PartitionStyle::Mbr,
+            None,
+            Some(0x1A2B_3C4D)
+        )
+        .is_err());
+        let mut mz = mbr_valid.clone();
+        mz.mbr_signature = Some(0);
+        assert!(verify_opened_handle_identity(
+            "target",
+            &mz,
+            &mbr_fp,
+            geom,
+            PartitionStyle::Mbr,
+            None,
+            Some(0x1A2B_3C4D)
+        )
+        .is_err());
+        let mut mx = mbr_valid;
+        mx.mbr_signature = Some(0xDEAD_BEEF);
+        assert!(verify_opened_handle_identity(
+            "target",
+            &mx,
+            &mbr_fp,
+            geom,
+            PartitionStyle::Mbr,
+            None,
+            Some(0x1A2B_3C4D)
         )
         .is_err());
 
-        let mut mbr_zero = mbr_valid.clone();
-        mbr_zero.mbr_signature = Some(0);
-        assert!(verify_opened_handle_identity(
-            "target",
-            &mbr_zero,
-            &mbr_fp,
-            geom,
-            PartitionStyle::Mbr
-        )
-        .is_err());
-
-        let mut mbr_mismatch = mbr_valid;
-        mbr_mismatch.mbr_signature = Some(0xDEAD_BEEF);
-        assert!(verify_opened_handle_identity(
-            "target",
-            &mbr_mismatch,
-            &mbr_fp,
-            geom,
-            PartitionStyle::Mbr
-        )
-        .is_err());
-
-        // Raw/Unknown disk with no serial and no GUID MUST be rejected (device number alone insufficient).
         let bare_fp = mk_disk(
             5,
             "USBSTOR-NO-GUID",
@@ -2389,7 +2531,7 @@ mod tests {
             false,
         )
         .fingerprint;
-        let bare_opened = portableos_win_raw_handle_id::OpenedDiskIdentity {
+        let bare = portableos_win_raw_handle_id::OpenedDiskIdentity {
             device_number: 5,
             capacity_bytes: cap,
             logical_sector_size: 512,
@@ -2400,10 +2542,12 @@ mod tests {
         };
         assert!(verify_opened_handle_identity(
             "target",
-            &bare_opened,
+            &bare,
             &bare_fp,
             geom,
-            PartitionStyle::Unknown
+            PartitionStyle::Unknown,
+            None,
+            None
         )
         .is_err());
     }

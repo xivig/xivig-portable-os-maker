@@ -88,6 +88,8 @@ pub struct CloneExecutionReport {
     pub identity_revalidated: bool,
     pub commands_run: Vec<PlannedCommand>,
     pub outputs: Vec<String>,
+    #[serde(default)]
+    pub used_vss_snapshot: bool,
 }
 
 /// Multi-target immutable batch plan for cloning/migrating 1 source disk to N target disks.
@@ -148,6 +150,8 @@ pub struct MultiCloneExecutionReport {
     pub completed_count: usize,
     pub failed_count: usize,
     pub skipped_count: usize,
+    #[serde(default)]
+    pub used_vss_snapshot: bool,
     pub outcomes: Vec<MultiTargetOutcome>,
 }
 
@@ -656,6 +660,7 @@ pub fn run_clone_migration_dry_run<S: StorageProvider>(
         identity_revalidated: true,
         commands_run: runner.into_commands(),
         outputs,
+        used_vss_snapshot: false,
     })
 }
 
@@ -824,6 +829,7 @@ where
         completed_count,
         failed_count,
         skipped_count,
+        used_vss_snapshot: false,
         outcomes: final_outcomes,
     }
 }
@@ -888,6 +894,7 @@ pub fn execute_clone_migration_real<S: StorageProvider, R: CommandRunner>(
         identity_revalidated: true,
         commands_run,
         outputs,
+        used_vss_snapshot: false,
     })
 }
 
@@ -933,16 +940,103 @@ fn rewrite_robocopy_source(cmd: &mut PlannedCommand, vss_mount_path: &str) {
     }
 }
 
+/// Durable ownership record persisted before mounting a Xivig-owned VSS shadow copy so
+/// stale snapshots can be safely reconciled after crash, forced kill, or power loss without
+/// ever touching arbitrary system shadow copies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VssOwnershipRecord {
+    operation_id: String,
+    shadow_id: String,
+    source_volume: String,
+    mount_path: String,
+    created_unix_secs: u64,
+    worker_pid: u32,
+}
+
+fn vss_records_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("xivig-vss-records")
+}
+
+fn is_valid_vss_mount_path(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("xivig-vss-"))
+}
+
+fn verify_critical_windows_hives(os_letter: char) -> Result<(), PortableOsError> {
+    let config_dir = std::path::PathBuf::from(format!(r"{os_letter}:\Windows\System32\config"));
+    let required = ["SYSTEM", "SOFTWARE", "SAM", "SECURITY", "DEFAULT"];
+    let mut missing = Vec::new();
+    for hive in required {
+        let p = config_dir.join(hive);
+        let ok = std::fs::metadata(&p)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if !ok {
+            missing.push(hive);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(PortableOsError::SafetyViolation(format!(
+            "OS Migration verification failed on {os_letter}:\\: missing or empty critical Windows Registry hive(s): {}. Target volume is not bootable.",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Safely reconciles orphaned Xivig-owned VSS snapshots left behind by a previous crashed worker.
+/// Never touches arbitrary system snapshots — strictly checks record schema, GUID format,
+/// `xivig-vss-` mount basename, and `worker_pid != current_pid`.
+#[cfg(windows)]
+fn reconcile_stale_vss_snapshots() {
+    let dir = vss_records_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let my_pid = std::process::id();
+    for entry in entries.flatten() {
+        let rec_path = entry.path();
+        if rec_path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&rec_path) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_str::<VssOwnershipRecord>(&raw) else {
+            tracing::warn!(path = %rec_path.display(), "Skipping malformed VSS ownership record during reconciliation");
+            continue;
+        };
+        if rec.worker_pid == my_pid {
+            continue;
+        }
+        let Some(valid_id) = validate_vss_shadow_id(&rec.shadow_id) else {
+            continue;
+        };
+        let mount = std::path::PathBuf::from(&rec.mount_path);
+        if is_valid_vss_mount_path(&mount) && mount.exists() {
+            if let Err(e) = std::fs::remove_dir(&mount) {
+                tracing::warn!(path = %mount.display(), error = %e, "Failed removing stale VSS mount symlink");
+            }
+        }
+        VssSnapshotGuard::delete_shadow(&valid_id);
+        let _ = std::fs::remove_file(&rec_path);
+    }
+}
+
 /// RAII guard owning a temporary read-only Windows Volume Shadow Copy (VSS) and directory
 /// symlink so live-OS `robocopy.exe` can mirror locked Registry hives (`SYSTEM`, `SOFTWARE`,
 /// `SAM`, `SECURITY`, `DEFAULT`), user profiles (`NTUSER.DAT`), and open app files without
 /// `ERROR 32 (being used by another process)` or `ERROR: RETRY LIMIT EXCEEDED`.
 ///
 /// Always removes ONLY the symlink via `fs::remove_dir` (never `remove_dir_all`!) and deletes
-/// the exact validated `ShadowID` on drop.
+/// the exact validated `ShadowID` on drop. Also persists a durable `VssOwnershipRecord` for
+/// crash-resilient stale-snapshot reconciliation on next run.
 struct VssSnapshotGuard {
     shadow_id: String,
     link_path: std::path::PathBuf,
+    record_path: std::path::PathBuf,
 }
 
 impl VssSnapshotGuard {
@@ -951,12 +1045,16 @@ impl VssSnapshotGuard {
     }
 
     #[cfg(windows)]
-    fn try_create_for_live_drive(source_os_drive: &str) -> Result<Option<Self>, String> {
+    fn try_create_for_live_drive(
+        operation_id: &str,
+        source_os_drive: &str,
+    ) -> Result<Option<Self>, String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if !is_live_host_system_drive(source_os_drive) {
             return Ok(None);
         }
+        reconcile_stale_vss_snapshots();
         let drive = source_os_drive
             .trim()
             .trim_end_matches('\\')
@@ -995,15 +1093,33 @@ impl VssSnapshotGuard {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let link_path = std::env::temp_dir().join(format!("xivig-vss-{nanos}"));
+        let rec_dir = vss_records_dir();
+        let _ = std::fs::create_dir_all(&rec_dir);
+        let record_path = rec_dir.join(format!("{nanos}.json"));
+        let ownership = VssOwnershipRecord {
+            operation_id: operation_id.to_string(),
+            shadow_id: shadow_id.clone(),
+            source_volume: drive,
+            mount_path: link_path.to_string_lossy().to_string(),
+            created_unix_secs: (nanos / 1_000_000_000) as u64,
+            worker_pid: std::process::id(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&ownership) {
+            if let Err(e) = std::fs::write(&record_path, json) {
+                tracing::warn!(path = %record_path.display(), error = %e, "Failed persisting VSS ownership record");
+            }
+        }
         let target_with_slash = format!(r"{device_obj}\");
         let mk = std::os::windows::fs::symlink_dir(&target_with_slash, &link_path);
         match mk {
             Ok(()) => Ok(Some(Self {
                 shadow_id,
                 link_path,
+                record_path,
             })),
             Err(e) => {
                 Self::delete_shadow(&shadow_id);
+                let _ = std::fs::remove_file(&record_path);
                 Err(format!(
                     "Failed mounting VSS symlink `{}`: {e}",
                     link_path.display()
@@ -1013,7 +1129,10 @@ impl VssSnapshotGuard {
     }
 
     #[cfg(not(windows))]
-    fn try_create_for_live_drive(_source_os_drive: &str) -> Result<Option<Self>, String> {
+    fn try_create_for_live_drive(
+        _operation_id: &str,
+        _source_os_drive: &str,
+    ) -> Result<Option<Self>, String> {
         Ok(None)
     }
 
@@ -1043,9 +1162,27 @@ impl Drop for VssSnapshotGuard {
     fn drop(&mut self) {
         // SAFETY: `remove_dir` removes ONLY the directory symlink itself without recursing into
         // the snapshotted C:\ volume.
-        let _ = std::fs::remove_dir(&self.link_path);
+        if let Err(e) = std::fs::remove_dir(&self.link_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %self.link_path.display(),
+                    shadow_id = %self.shadow_id,
+                    error = %e,
+                    "Failed removing temporary VSS mount symlink during cleanup"
+                );
+            }
+        }
         #[cfg(windows)]
         Self::delete_shadow(&self.shadow_id);
+        if let Err(e) = std::fs::remove_file(&self.record_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %self.record_path.display(),
+                    error = %e,
+                    "Failed removing VSS ownership record during cleanup"
+                );
+            }
+        }
     }
 }
 
@@ -1112,7 +1249,7 @@ where
     let vss_guard = if plan.commands.iter().any(|c| c.stage == "mirror-os-files")
         && is_live_host_system_drive(&plan.source_os_drive)
     {
-        match VssSnapshotGuard::try_create_for_live_drive(&plan.source_os_drive) {
+        match VssSnapshotGuard::try_create_for_live_drive(&plan.plan_id, &plan.source_os_drive) {
             Ok(Some(g)) => {
                 on_progress(crate::ProgressUpdate {
                     stage: "mirror-os-files".to_string(),
@@ -1188,9 +1325,19 @@ where
             }
             Err(err) => return Err(err),
         };
-        commands_run.push(cmd_to_run);
+        commands_run.push(cmd_to_run.clone());
         outputs.push(out);
+        if cmd_to_run.stage == "mirror-os-files" {
+            verify_critical_windows_hives(os_letter)?;
+        }
     }
+
+    let used_vss_snapshot = vss_guard.is_some();
+    outputs.push(if used_vss_snapshot {
+        "Snapshot-backed migration: mirrored from temporary read-only Windows VSS snapshot; critical Registry hives verified.".to_string()
+    } else {
+        "Direct Robocopy fallback (NO VSS snapshot): critical Registry hives verified on target, but open application files may not be application-consistent. Use WinPE for strict offline migration.".to_string()
+    });
 
     Ok(CloneExecutionReport {
         plan_id: plan.plan_id.clone(),
@@ -1200,6 +1347,7 @@ where
         identity_revalidated: true,
         commands_run,
         outputs,
+        used_vss_snapshot,
     })
 }
 
@@ -1361,7 +1509,7 @@ where
     let shared_vss: Option<VssSnapshotGuard> = if !copy_queue.is_empty()
         && is_live_host_system_drive(&plan.source_os_drive)
     {
-        match VssSnapshotGuard::try_create_for_live_drive(&plan.source_os_drive) {
+        match VssSnapshotGuard::try_create_for_live_drive(&plan.batch_id, &plan.source_os_drive) {
             Ok(Some(g)) => {
                 on_progress(MultiProgressUpdate {
                     batch_id: plan.batch_id.clone(),
@@ -1488,8 +1636,11 @@ where
                                 }
                                 Err(err) => return Err(err),
                             };
-                        cmds_run.push(cmd_to_run);
+                        cmds_run.push(cmd_to_run.clone());
                         outs.push(out_text);
+                        if cmd_to_run.stage == "mirror-os-files" {
+                            verify_critical_windows_hives(os_letter)?;
+                        }
                     }
                     Ok(())
                 })();
@@ -1576,6 +1727,7 @@ where
         .len()
         .saturating_sub(completed_count + failed_count);
 
+    let used_vss_snapshot = shared_vss.is_some();
     Ok(MultiCloneExecutionReport {
         batch_id,
         mode: plan.mode,
@@ -1584,6 +1736,7 @@ where
         completed_count,
         failed_count,
         skipped_count,
+        used_vss_snapshot,
         outcomes: final_outcomes,
     })
 }
