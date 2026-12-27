@@ -223,7 +223,7 @@ export function DeployView() {
     }
 
     return (
-      <div className="d-flex flex-column gap-4">
+      <div className="d-flex flex-column gap-3">
         <div>
           <div className="xv-eyebrow">Deployment Studio</div>
           <h1 className="xv-page-title">OS Deployment Planner</h1>
@@ -425,7 +425,7 @@ export function DeployView() {
   const efiPartition = plan.afterPartitions.find((p) => p.role === "efi");
 
   return (
-    <div className="d-flex flex-column gap-4">
+    <div className="d-flex flex-column gap-3">
       <div className="d-flex flex-wrap align-items-end justify-content-between gap-3">
         <div>
           <div className="xv-eyebrow">Deployment Studio</div>
@@ -1130,9 +1130,9 @@ export function DeployView() {
             </div>
           </div>
 
-          <div className="row g-3">
+          <div className="row g-3 align-items-start">
             <div className="col-lg-6" style={{ minWidth: 0 }}>
-              <div className="xv-card h-100" style={{ minWidth: 0, overflow: "hidden" }}>
+              <div className="xv-card" style={{ minWidth: 0, overflow: "hidden" }}>
                 <div className="small fw-semibold mb-2">
                   Allowlisted Command Queue ({dryRunReport.commands.length})
                 </div>
@@ -1168,7 +1168,7 @@ export function DeployView() {
             </div>
 
             <div className="col-lg-6" style={{ minWidth: 0 }}>
-              <div className="xv-card h-100 d-flex flex-column gap-3" style={{ minWidth: 0, overflow: "hidden" }}>
+              <div className="xv-card d-flex flex-column gap-3" style={{ minWidth: 0, overflow: "hidden" }}>
                 <div>
                   <div className="d-flex justify-content-between align-items-center gap-2 mb-2">
                     <div className="small fw-semibold mb-0">

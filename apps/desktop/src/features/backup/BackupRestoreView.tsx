@@ -768,7 +768,7 @@ export function BackupRestoreView() {
   }, [jobHistory]);
 
   return (
-    <div className="d-flex flex-column gap-3 pb-2">
+    <div className="d-flex flex-column gap-2 pb-1">
       {/* Page Title */}
       <div className="d-flex align-items-center justify-content-between">
         <h2 className="h5 mb-0 fw-bold xv-text-primary">Drive Tools</h2>
@@ -917,8 +917,8 @@ export function BackupRestoreView() {
 
       {/* Quick Operations (2x2 grid) + Dry Run Preview */}
       {backupSubTab === "overview" && (
-      <div className="xv-card p-3">
-        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+      <div className="xv-card p-2 px-3">
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
           <h3 className="h6 mb-0 fw-bold xv-text-primary">Quick Operations</h3>
           <label className="form-check d-flex align-items-center gap-2 mb-0 small fw-bold" style={{ color: "var(--xv-accent-bright)", cursor: "pointer" }}>
             <input
@@ -1033,128 +1033,122 @@ export function BackupRestoreView() {
 
       {/* Card 1: Save a copy of this drive */}
       {backupSubTab === "backup" && (
-      <div ref={saveCardRef} className="xv-card p-3">
+      <div ref={saveCardRef} className="xv-card p-2 px-3">
         <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
           <h3 className="h6 mb-0 fw-bold xv-text-primary">Save a copy of this drive</h3>
           <span className="xv-dt-pill xv-dt-pill--safe">SAFE · READ-ONLY</span>
         </div>
-        <p className="small xv-text-secondary mb-1">
-          Saves files &amp; folders as a compact .zip backup (fast), or a full sector-by-sector .img
-          copy you can restore later.
-        </p>
-        {selectedDrive && (
-          <p className="small xv-text-secondary mb-2">
-            {fastBackup
-              ? `Fast Backup (.zip): files & folders only (skips empty ${formatGb(selectedDrive.sizeBytes)} volume space).`
-              : `Full raw image (.img): ~${formatGb(selectedDrive.sizeBytes)} — whole drive size, not just used data.`}
-          </p>
-        )}
-
-        <div className="d-flex flex-column gap-1 mb-3">
-          <label className="form-check small xv-text-primary mb-0">
-            <input
-              type="checkbox"
-              className="form-check-input"
-              checked={fastBackup}
-              onChange={(e) => setFastBackup(e.target.checked)}
-              disabled={busy}
-            />
-            <span className="form-check-label">
-              Fast backup — save files &amp; folders only as .zip (skips empty disk space)
-            </span>
-          </label>
-          <label className="form-check small xv-text-primary mb-0">
-            <input
-              type="checkbox"
-              className="form-check-input"
-              checked={verifyBackup}
-              onChange={(e) => setVerifyBackup(e.target.checked)}
-              disabled={busy}
-            />
-            <span className="form-check-label">
-              Check the saved file afterwards (verifies files or full image)
-            </span>
-          </label>
+        <div className="d-flex flex-wrap align-items-end justify-content-between gap-3">
+          <div className="min-w-0 flex-grow-1">
+            <p className="small xv-text-secondary mb-1">
+              {selectedDrive
+                ? fastBackup
+                  ? `Fast Backup (.zip): files & folders only (skips empty ${formatGb(selectedDrive.sizeBytes)} space).`
+                  : `Full raw image (.img): ~${formatGb(selectedDrive.sizeBytes)} whole drive.`
+                : "Saves files as compact .zip (fast) or full sector-by-sector .img."}
+            </p>
+            <div className="d-flex flex-column gap-1">
+              <label className="form-check small xv-text-primary mb-0">
+                <input
+                  type="checkbox"
+                  className="form-check-input"
+                  checked={fastBackup}
+                  onChange={(e) => setFastBackup(e.target.checked)}
+                  disabled={busy}
+                />
+                <span className="form-check-label">
+                  Fast backup — files &amp; folders only as .zip (skips empty space)
+                </span>
+              </label>
+              <label className="form-check small xv-text-primary mb-0">
+                <input
+                  type="checkbox"
+                  className="form-check-input"
+                  checked={verifyBackup}
+                  onChange={(e) => setVerifyBackup(e.target.checked)}
+                  disabled={busy}
+                />
+                <span className="form-check-label">
+                  Verify SHA-256 payload after saving
+                </span>
+              </label>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="xv-dt-btn-primary text-nowrap"
+            onClick={handleSaveCopy}
+            disabled={busy || !selectedDrive}
+          >
+            <span>↓</span> {dryRun ? "Preview Backup..." : "Save Copy..."}
+          </button>
         </div>
-
-        <button
-          type="button"
-          className="xv-dt-btn-primary"
-          onClick={handleSaveCopy}
-          disabled={busy || !selectedDrive}
-        >
-          <span>↓</span> {dryRun ? "Preview Backup..." : "Save Copy..."}
-        </button>
       </div>
       )}
 
       {/* Card 2: Write an image or restore backup */}
       {backupSubTab === "restore" && (
-      <div ref={restoreCardRef} className="xv-card p-3">
+      <div ref={restoreCardRef} className="xv-card p-2 px-3">
         <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
           <h3 className="h6 mb-0 fw-bold xv-text-primary">Write an image or restore backup</h3>
           <span className="xv-dt-pill xv-dt-pill--danger">ERASES THE WHOLE DISK</span>
         </div>
-        <p className="small xv-text-secondary mb-2">
-          Writes an .iso/.img disk image, or restores a .zip file backup saved above onto this drive.
-        </p>
-
-        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
-          <span className="small xv-text-secondary">
-            Want to keep your XIVIG drive and add an ISO alongside the others instead?
-          </span>
+        <div className="d-flex flex-wrap align-items-end justify-content-between gap-3">
+          <div className="min-w-0 flex-grow-1">
+            <div className="d-flex flex-wrap align-items-center gap-2 mb-1">
+              <span className="small xv-text-secondary">
+                Restores .zip backups or writes .iso/.img images.
+              </span>
+              <button
+                type="button"
+                className="xv-dt-btn-soft py-0 px-2"
+                style={{ fontSize: "0.72rem" }}
+                onClick={() => setActiveSection("multiboot")}
+              >
+                → Add ISO in Create instead
+              </button>
+            </div>
+            <div className="d-flex flex-column gap-1">
+              <label className="form-check small xv-text-primary mb-0">
+                <input
+                  type="checkbox"
+                  className="form-check-input"
+                  checked={verifyWrite}
+                  onChange={(e) => setVerifyWrite(e.target.checked)}
+                  disabled={busy}
+                />
+                <span className="form-check-label">Verify SHA-256 checksums before commit (recommended)</span>
+              </label>
+              <label className="form-check small xv-text-primary mb-0">
+                <input
+                  type="checkbox"
+                  className="form-check-input"
+                  checked={newDiskId}
+                  onChange={(e) => setNewDiskId(e.target.checked)}
+                  disabled={busy}
+                />
+                <span className="form-check-label">
+                  Assign new disk ID afterwards (when original drive stays plugged in)
+                </span>
+              </label>
+            </div>
+            {lastArchive && (
+              <div className="small xv-text-secondary font-monospace mt-1">
+                Last: {lastArchive.format} · {lastArchive.fileCount} files (
+                {formatBytesGiB(lastArchive.totalBytes)})
+                {lastArchive.hasXivig ? " · XIVIG" : ""}
+                {lastArchive.hasVentoy ? " · Ventoy" : ""}
+              </div>
+            )}
+          </div>
           <button
             type="button"
-            className="xv-dt-btn-soft"
-            onClick={() => setActiveSection("multiboot")}
-          >
-            → Go to Create
-          </button>
-        </div>
-
-        <div className="d-flex flex-column gap-1 mb-3">
-          <label className="form-check small xv-text-primary mb-0">
-            <input
-              type="checkbox"
-              className="form-check-input"
-              checked={verifyWrite}
-              onChange={(e) => setVerifyWrite(e.target.checked)}
-              disabled={busy}
-            />
-            <span className="form-check-label">Check the drive afterwards (recommended)</span>
-          </label>
-          <label className="form-check small xv-text-primary mb-0">
-            <input
-              type="checkbox"
-              className="form-check-input"
-              checked={newDiskId}
-              onChange={(e) => setNewDiskId(e.target.checked)}
-              disabled={busy}
-            />
-            <span className="form-check-label">
-              Give the drive a new disk ID afterwards (only when restoring a copy while the original
-              drive is still plugged in)
-            </span>
-          </label>
-        </div>
-
-        <div className="d-flex flex-wrap align-items-center gap-2">
-          <button
-            type="button"
-            className="xv-dt-btn-outline"
+            className="xv-dt-btn-outline text-nowrap"
             onClick={handleChooseImageRestore}
             disabled={busy || !selectedDrive}
           >
             <span>↑</span> Choose Image...
           </button>
-          {lastArchive && (
-            <span className="small xv-text-secondary font-monospace">
-              Last inspected: {lastArchive.format} · {lastArchive.fileCount} files (
-              {formatBytesGiB(lastArchive.totalBytes)})
-              {lastArchive.hasXivig ? " · XIVIG" : ""}
-              {lastArchive.hasVentoy ? " · Ventoy" : ""}
-            </span>
-          )}
         </div>
       </div>
       )}
@@ -1162,102 +1156,102 @@ export function BackupRestoreView() {
       {/* Card 3: Copy this drive to another drive */}
       {backupSubTab === "tools" && (
       <>
-      <div ref={cloneCardRef} className="xv-card p-3">
+      <div ref={cloneCardRef} className="xv-card p-2 px-3">
         <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
           <h3 className="h6 mb-0 fw-bold xv-text-primary">Copy this drive to another drive</h3>
           <span className="xv-dt-pill xv-dt-pill--danger">ERASES THE OTHER DISK</span>
         </div>
-        <p className="small xv-text-secondary mb-2">
-          Copies this drive straight onto a second drive, with no file in between.
-        </p>
-
-        <div className="d-flex flex-column gap-1 mb-3">
-          <label className="form-check small xv-text-primary mb-0">
-            <input
-              type="checkbox"
-              className="form-check-input"
-              checked={fastClone}
-              onChange={(e) => setFastClone(e.target.checked)}
-              disabled={busy}
-            />
-            <span className="form-check-label">
-              Fast clone — format &amp; copy used files only (skips empty disk space)
-            </span>
-          </label>
-          <label className="form-check small xv-text-primary mb-0">
-            <input
-              type="checkbox"
-              className="form-check-input"
-              checked={verifyClone}
-              onChange={(e) => setVerifyClone(e.target.checked)}
-              disabled={busy}
-            />
-            <span className="form-check-label">
-              Check the copy afterwards (verifies files or full sectors)
-            </span>
-          </label>
+        <div className="d-flex flex-wrap align-items-end justify-content-between gap-3">
+          <div className="min-w-0 flex-grow-1">
+            <div className="d-flex flex-column gap-1">
+              <label className="form-check small xv-text-primary mb-0">
+                <input
+                  type="checkbox"
+                  className="form-check-input"
+                  checked={fastClone}
+                  onChange={(e) => setFastClone(e.target.checked)}
+                  disabled={busy}
+                />
+                <span className="form-check-label">
+                  Fast clone — copy used files only (skips empty space)
+                </span>
+              </label>
+              <label className="form-check small xv-text-primary mb-0">
+                <input
+                  type="checkbox"
+                  className="form-check-input"
+                  checked={verifyClone}
+                  onChange={(e) => setVerifyClone(e.target.checked)}
+                  disabled={busy}
+                />
+                <span className="form-check-label">
+                  Verify copy afterwards (SHA-256)
+                </span>
+              </label>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="xv-dt-btn-outline text-nowrap"
+            onClick={handleCloneDrive}
+            disabled={busy || !selectedDrive}
+          >
+            <span>⧉</span> Choose Other Drive...
+          </button>
         </div>
-
-        <button
-          type="button"
-          className="xv-dt-btn-outline"
-          onClick={handleCloneDrive}
-          disabled={busy || !selectedDrive}
-        >
-          <span>⧉</span> Choose Other Drive...
-        </button>
       </div>
 
       {/* Card 4: Wipe and reformat this drive */}
-      <div className="xv-card p-3">
+      <div className="xv-card p-2 px-3">
         <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
           <h3 className="h6 mb-0 fw-bold xv-text-primary">Wipe and reformat this drive</h3>
           <span className="xv-dt-pill xv-dt-pill--danger">ERASES THE WHOLE DISK</span>
         </div>
-        <p className="small xv-text-secondary mb-3">
-          Erases the whole disk — any other volumes or partitions on it too — and formats it from
-          scratch as one plain drive (no XIVIG). Use it when a drive is corrupted or won&apos;t
-          prepare, or you want a clean start.
-        </p>
-        <button
-          type="button"
-          className="xv-dt-btn-danger"
-          onClick={handleWipeAndFormat}
-          disabled={busy || !selectedDrive}
-        >
-          <span>🗑</span> {dryRun ? "Preview Wipe & Format" : "Wipe & Format"}
-        </button>
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-3">
+          <p className="small xv-text-secondary mb-0 flex-grow-1 min-w-0">
+            Erases all volumes on this disk and formats it as one clean plain drive (no XIVIG).
+          </p>
+          <button
+            type="button"
+            className="xv-dt-btn-danger text-nowrap"
+            onClick={handleWipeAndFormat}
+            disabled={busy || !selectedDrive}
+          >
+            <span>🗑</span> {dryRun ? "Preview Wipe & Format" : "Wipe & Format"}
+          </button>
+        </div>
       </div>
 
       {/* Card 5: Backup & Operation Audit History */}
-      <div className="xv-card p-3">
-        <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
-          <h3 className="h6 mb-0 fw-bold xv-text-primary">Backup &amp; Operation Audit History</h3>
-          <span className="xv-dt-pill xv-dt-pill--info">AUDIT TRAIL</span>
+      <div className="xv-card p-2 px-3">
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-1">
+          <div className="d-flex align-items-center gap-2">
+            <h3 className="h6 mb-0 fw-bold xv-text-primary">Backup &amp; Operation Audit History</h3>
+            <span className="xv-dt-pill xv-dt-pill--info">AUDIT TRAIL</span>
+          </div>
+          <div className="d-flex align-items-center gap-2">
+            <button
+              type="button"
+              className="xv-dt-btn-outline py-1 px-2"
+              style={{ fontSize: "0.75rem" }}
+              onClick={() => void refreshAuditData()}
+            >
+              <span>↻</span> Refresh
+            </button>
+            <button
+              type="button"
+              className="xv-dt-btn-primary py-1 px-3"
+              style={{ fontSize: "0.75rem" }}
+              onClick={() => setActiveSection("history")}
+            >
+              <span>∿</span> Diagnostics Explorer
+            </button>
+          </div>
         </div>
-        <p className="small xv-text-secondary mb-2">
-          Recent backups, restores, wipes, and verification digests recorded cleanly on disk.
-        </p>
-        <div className="xv-dt-audit-log mb-3">
+        <div className="xv-dt-audit-log">
           {recentAuditLines.length > 0
             ? recentAuditLines.join("\n")
             : "No recorded disk operations yet."}
-        </div>
-        <div className="d-flex flex-wrap gap-2">
-          <button
-            type="button"
-            className="xv-dt-btn-outline"
-            onClick={() => void refreshAuditData()}
-          >
-            <span>↻</span> Refresh History
-          </button>
-          <button
-            type="button"
-            className="xv-dt-btn-primary"
-            onClick={() => setActiveSection("history")}
-          >
-            <span>∿</span> Open Diagnostics Explorer...
-          </button>
         </div>
       </div>
       </>

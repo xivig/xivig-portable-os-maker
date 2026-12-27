@@ -12,7 +12,7 @@ export function SettingsView() {
   const setSoundEnabled = useAppStore((s) => s.setSoundEnabled);
 
   return (
-    <div className="d-flex flex-column gap-4">
+    <div className="d-flex flex-column gap-3">
       <div>
         <div className="xv-eyebrow">Preferences</div>
         <h1 className="xv-page-title">Settings</h1>

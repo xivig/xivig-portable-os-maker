@@ -269,7 +269,7 @@ export function CloneMigrateView() {
         (!plan.requiresExternalCaveatAck || externalAck)));
 
   return (
-    <div className="d-flex flex-column gap-4">
+    <div className="d-flex flex-column gap-3">
       <div className="d-flex flex-wrap justify-content-between align-items-end gap-3">
         <div>
           <div className="xv-eyebrow">Migration Studio · Multi-Disk</div>
@@ -322,7 +322,7 @@ export function CloneMigrateView() {
         </div>
       )}
 
-      <div className="xv-panel d-flex flex-column gap-4">
+      <div className="xv-panel d-flex flex-column gap-3">
         <div>
           <div className="xv-section-label">Operation Mode</div>
           <div className="row g-3">

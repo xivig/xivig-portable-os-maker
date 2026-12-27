@@ -15,7 +15,7 @@ export function HistoryView() {
   }, [refreshAuditData]);
 
   return (
-    <div className="d-flex flex-column gap-4">
+    <div className="d-flex flex-column gap-3">
       <div className="d-flex flex-wrap justify-content-between align-items-end gap-3">
         <div>
           <div className="xv-eyebrow">Audit Trail</div>

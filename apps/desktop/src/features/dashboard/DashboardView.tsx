@@ -119,7 +119,7 @@ export function DashboardView() {
     history.length > 0 ? Math.round((passedJobs / history.length) * 100) : 0;
 
   return (
-    <div className="d-flex flex-column gap-4">
+    <div className="d-flex flex-column gap-3">
       {/* Steady, non-shifting Host Cockpit Banner */}
       <div className="xv-hero-card">
         <div className="d-flex flex-wrap flex-md-nowrap justify-content-between align-items-center gap-3">
