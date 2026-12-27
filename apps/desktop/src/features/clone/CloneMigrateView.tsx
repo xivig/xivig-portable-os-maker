@@ -1,5 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useState } from "react";
+import { FormattedErrorCard } from "../../components/FormattedErrorCard";
 import { showDeploySuccessAlert, showErrorAlert } from "../../lib/alerts";
 import {
   formatBusLabel,
@@ -888,14 +889,7 @@ export function CloneMigrateView() {
         </div>
       </div>
 
-      {error && (
-        <div className="xv-cm-callout xv-cm-callout--danger" role="alert">
-          <span className="xv-cm-callout-icon" aria-hidden="true">⚠</span>
-          <div className="font-monospace small" style={{ overflowWrap: "anywhere" }}>
-            {error}
-          </div>
-        </div>
-      )}
+      {error && <FormattedErrorCard raw={error} />}
 
       {rawPlan && (
         <div className="xv-panel p-3 d-flex flex-column gap-3">
@@ -1796,14 +1790,7 @@ export function CloneMigrateView() {
                     </span>
                   </div>
 
-                  {o.error && (
-                    <div
-                      className="small text-danger font-monospace"
-                      style={{ overflowWrap: "anywhere" }}
-                    >
-                      {o.error}
-                    </div>
-                  )}
+                  {o.error && <FormattedErrorCard raw={o.error} compact />}
 
                   {!o.error && o.outputs.length > 0 && (
                     <div className="xv-cm-result-summary">

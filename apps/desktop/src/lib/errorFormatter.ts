@@ -1,0 +1,195 @@
+export interface ErrorStatPill {
+  label: string;
+  tone: "danger" | "warn" | "info" | "neutral";
+}
+
+export interface FormattedError {
+  title: string;
+  summary: string;
+  recommendation: string | null;
+  pills: ErrorStatPill[];
+  details: string;
+}
+
+function cleanPrefix(raw: string): { recoveryRequired: boolean; body: string } {
+  let body = raw.trim();
+  let recoveryRequired = false;
+  if (/^RecoveryRequired:\s*/i.test(body)) {
+    recoveryRequired = true;
+    body = body.replace(/^RecoveryRequired:\s*/i, "").trim();
+  }
+  body = body
+    .replace(/^Operation blocked by safety policy:\s*/i, "")
+    .replace(/^Failed to read storage metadata:\s*/i, "")
+    .replace(/^storage-read-error:\s*/i, "")
+    .replace(/^safety-violation:\s*/i, "")
+    .trim();
+  return { recoveryRequired, body };
+}
+
+function extractRobocopyStats(body: string): {
+  filesCopied?: string;
+  filesTotal?: string;
+  filesFailed?: string;
+  bytesCopied?: string;
+  speed?: string;
+} {
+  const stats: {
+    filesCopied?: string;
+    filesTotal?: string;
+    filesFailed?: string;
+    bytesCopied?: string;
+    speed?: string;
+  } = {};
+  const filesMatch = /Files\s*:\s*([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)/i.exec(body);
+  if (filesMatch) {
+    stats.filesTotal = filesMatch[1];
+    stats.filesCopied = filesMatch[2];
+    stats.filesFailed = filesMatch[5];
+  }
+  const bytesMatch =
+    /Bytes\s*:\s*([\d.]+\s*[tgmk]?b?)\s+([\d.]+\s*[tgmk]?b?)/i.exec(body);
+  if (bytesMatch) {
+    stats.bytesCopied = bytesMatch[2]?.trim();
+  }
+  const speedMatch = /Speed\s*:\s*([\d.]+\s*MegaBytes\/min)/i.exec(body);
+  if (speedMatch) {
+    stats.speed = speedMatch[1]?.trim();
+  }
+  return stats;
+}
+
+export function formatErrorDetails(raw: string): FormattedError {
+  const trimmed = raw.trim();
+  const { recoveryRequired, body } = cleanPrefix(trimmed);
+  const pills: ErrorStatPill[] = [];
+
+  if (recoveryRequired) {
+    pills.push({ label: "Recovery Required", tone: "danger" });
+  }
+
+  // 1. Critical Windows Registry hive verification failure
+  const hiveMatch = /critical Windows Registry hive[^:]*:\s*([^.]+)\./i.exec(body);
+  if (hiveMatch || /missing or empty critical Windows Registry hive/i.test(body)) {
+    const driveMatch = /\bon\s+([A-Z]:\\)/i.exec(body);
+    const listText = hiveMatch?.[1]?.trim() ?? "SYSTEM, SOFTWARE, SAM, SECURITY, DEFAULT";
+    const hiveCount = listText.split(",").filter((s) => s.trim().length > 0).length;
+    pills.push({ label: `${hiveCount} hive${hiveCount === 1 ? "" : "s"}`, tone: "danger" });
+    if (driveMatch?.[1]) {
+      pills.push({ label: driveMatch[1], tone: "neutral" });
+    }
+    const hasAccessDenied = /access denied/i.test(body);
+    return {
+      title: "Registry Hive Verification Failed",
+      summary: driveMatch?.[1]
+        ? `Could not verify ${hiveCount} required Windows Registry hive(s) on ${driveMatch[1]}: ${listText}.`
+        : `Could not verify required Windows Registry hive(s): ${listText}.`,
+      recommendation: hasAccessDenied
+        ? "Ensure the privileged worker is elevated (v1.3.15+ probes SYSTEM-ACL hives via read-only backup listing)."
+        : "Update to the latest Xivig OS Studio release and re-run OS Migration, or verify the target disk is healthy and connected.",
+      pills,
+      details: trimmed,
+    };
+  }
+
+  // 2. Robocopy file mirror failure
+  const roboMatch = /`?robocopy\.exe`?\s+failed\s*\(exit\s*(-?\d+)\)/i.exec(body);
+  if (roboMatch) {
+    const exitCode = roboMatch[1] ?? "?";
+    pills.push({ label: `Exit ${exitCode}`, tone: "danger" });
+    const stats = extractRobocopyStats(body);
+    if (stats.filesFailed && stats.filesFailed !== "0") {
+      pills.push({ label: `${stats.filesFailed} failed`, tone: "warn" });
+    }
+    if (stats.bytesCopied) {
+      pills.push({ label: `${stats.bytesCopied} copied`, tone: "info" });
+    }
+    const has1920 = /ERROR\s+1920|0x00000780/i.test(body);
+    const has32 = /ERROR\s+32|being used by another process/i.test(body);
+    const isWinApps = /WindowsApps/i.test(body);
+
+    if (has1920 && isWinApps) {
+      pills.push({ label: "ERROR 1920", tone: "warn" });
+      return {
+        title: "AppX Stub Files Skipped by Windows",
+        summary:
+          stats.filesCopied && stats.filesTotal && stats.filesFailed
+            ? `${stats.filesCopied} of ${stats.filesTotal} files copied, but ${stats.filesFailed} WindowsApps execution-alias stub(s) returned ERROR 1920.`
+            : "Windows returned ERROR 1920 on AppData\\Local\\Microsoft\\WindowsApps reparse stubs during copy.",
+        recommendation:
+          "Install Xivig OS Studio v1.3.15+ — it safely recognizes these 0-byte AppExecLink stubs while keeping all real apps intact.",
+        pills,
+        details: trimmed,
+      };
+    }
+
+    if (has32) {
+      pills.push({ label: "ERROR 32", tone: "warn" });
+      return {
+        title: "Locked Live-OS Files Interrupted Copy",
+        summary:
+          stats.filesCopied && stats.filesTotal && stats.filesFailed
+            ? `${stats.filesCopied} of ${stats.filesTotal} files copied, but ${stats.filesFailed} file(s) were locked by running processes.`
+            : "One or more source files were exclusively locked by Windows or a running app.",
+        recommendation:
+          "Verify the Volume Shadow Copy (VSS) service is enabled, close apps holding locks, or run OS Migration from WinPE.",
+        pills,
+        details: trimmed,
+      };
+    }
+
+    return {
+      title: `File Mirror Stopped (Exit ${exitCode})`,
+      summary:
+        stats.filesCopied && stats.filesTotal
+          ? `Copied ${stats.filesCopied} of ${stats.filesTotal} files before Robocopy exited with code ${exitCode}.`
+          : `Robocopy exited with code ${exitCode} before completing the OS file mirror.`,
+      recommendation:
+        "Inspect Technical Details below for the exact first failing path, check target disk health/space, and retry.",
+      pills,
+      details: trimmed,
+    };
+  }
+
+  // 3. Disk identity / plan digest mismatch
+  if (/identity mismatch|drifted since approval|does not match approved/i.test(body)) {
+    pills.push({ label: "Safety Guard", tone: "warn" });
+    return {
+      title: "Disk Identity Verification Stopped",
+      summary: body.length > 200 ? `${body.slice(0, 200)}…` : body,
+      recommendation:
+        "Click Refresh Disks, review the updated target plan, and re-confirm before executing.",
+      pills,
+      details: trimmed,
+    };
+  }
+
+  // 4. Generic BCDBoot / DiskPart / worker errors
+  const toolMatch = /`?([a-z0-9_-]+\.exe)`?\s+failed\s*\(exit\s*(-?\d+)\)/i.exec(body);
+  if (toolMatch) {
+    const tool = toolMatch[1] ?? "Process";
+    const exitCode = toolMatch[2] ?? "?";
+    pills.push({ label: `Exit ${exitCode}`, tone: "danger" });
+    const afterColon = body.slice(toolMatch.index + toolMatch[0].length).replace(/^:\s*/, "").trim();
+    const firstSentence = afterColon.split(/\r?\n/)[0]?.trim() || afterColon;
+    return {
+      title: `${tool} Failed (Exit ${exitCode})`,
+      summary: firstSentence.length > 180 ? `${firstSentence.slice(0, 180)}…` : firstSentence || "Command returned a non-zero exit code.",
+      recommendation: "Expand Technical Details for the exact command output and retry after resolving the cause.",
+      pills,
+      details: trimmed,
+    };
+  }
+
+  // 5. Fallback — clean, readable, never raw monospace wall
+  const cleanSummary = body.split(/\r?\n/)[0]?.trim() || body;
+  return {
+    title: recoveryRequired ? "Operation Requires Recovery" : "Operation Stopped",
+    summary: cleanSummary.length > 200 ? `${cleanSummary.slice(0, 200)}…` : cleanSummary,
+    recommendation: body.length > 200 || body.includes("\n")
+      ? "Expand Technical Details below to inspect the full diagnostic message."
+      : null,
+    pills,
+    details: trimmed,
+  };
+}

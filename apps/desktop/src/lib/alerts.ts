@@ -1,5 +1,6 @@
 import Swal from "sweetalert2";
 import type { DiskInfo, ImageMetadata, PartitionOperationPlan } from "../types";
+import { formatErrorDetails, type ErrorStatPill } from "./errorFormatter";
 import { formatBusLabel, formatBytesGiB, formatDiskSerial } from "./format";
 import { playErrorSound, playSuccessSound, playWarningSound } from "./sound";
 
@@ -140,16 +141,49 @@ export async function showDeploySuccessAlert(
   });
 }
 
+function errPillToneClass(tone: ErrorStatPill["tone"]): string {
+  switch (tone) {
+    case "danger":
+      return "xv-err-pill xv-err-pill--danger";
+    case "warn":
+      return "xv-err-pill xv-err-pill--warn";
+    case "info":
+      return "xv-err-pill xv-err-pill--info";
+    default:
+      return "xv-err-pill xv-err-pill--neutral";
+  }
+}
+
 export async function showErrorAlert(
   title: string,
   message: string
 ): Promise<void> {
   playErrorSound();
+  const parsed = formatErrorDetails(message);
+  const showTechnical =
+    parsed.details.length > 100 ||
+    parsed.details.includes("\n") ||
+    parsed.pills.length > 0;
+  const pillsHtml = parsed.pills.length
+    ? `<div class="xv-err-pills">${parsed.pills
+        .map(
+          (p) =>
+            `<span class="${errPillToneClass(p.tone)}">${escapeHtml(p.label)}</span>`
+        )
+        .join("")}</div>`
+    : "";
+  const tipHtml = parsed.recommendation
+    ? `<div class="xv-err-tip"><span class="xv-err-tip-label">Next step</span><span>${escapeHtml(parsed.recommendation)}</span></div>`
+    : "";
+  const detailsHtml = showTechnical
+    ? `<details class="xv-err-details"><summary class="xv-err-details-summary"><span>Technical details</span></summary><pre class="xv-err-pre">${escapeHtml(parsed.details)}</pre></details>`
+    : "";
+
   await Swal.fire({
     icon: "error",
     iconColor: "#ef4444",
     title,
-    html: `<div class="xv-swal-error-box"><code>${escapeHtml(message)}</code></div>`,
+    html: `<div class="xv-err-card">${pillsHtml}<div class="xv-err-summary">${escapeHtml(parsed.summary)}</div>${tipHtml}${detailsHtml}</div>`,
     confirmButtonText: "Close",
     buttonsStyling: false,
     customClass: {
