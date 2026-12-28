@@ -1,0 +1,606 @@
+import { useState } from "react";
+import { formatBusLabel, formatDiskSerial, isSelectableTarget } from "../../lib/format";
+import type { DiskInfo, PartitionInfo, PartitionRole } from "../../types";
+
+export type PartitionWorkspaceAction =
+  | "create-partition"
+  | "format-partition"
+  | "resize-partition"
+  | "delete-partition"
+  | "convert-style"
+  | "assign-drive-letter"
+  | "remove-drive-letter"
+  | "clean-disk";
+
+interface PartitionsWorkspaceLayoutProps {
+  disks: DiskInfo[];
+  selectedDisk: DiskInfo | undefined;
+  selectedPartNum: number;
+  activeTab: PartitionWorkspaceAction;
+  onSelectDisk: (deviceId: string) => void;
+  onSelectPartition: (deviceId: string, partitionNumber: number, letter?: string | null) => void;
+  onChooseAction: (action: PartitionWorkspaceAction) => void;
+  onOpenClone: () => void;
+}
+
+function formatCompactSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const tb = bytes / 1024 ** 4;
+  if (tb >= 1) return `${tb.toFixed(2)} TB`;
+  const gb = bytes / 1024 ** 3;
+  if (gb >= 1) return `${gb.toFixed(gb >= 100 ? 1 : 2)} GB`;
+  const mb = bytes / 1024 ** 2;
+  return `${mb.toFixed(0)} MB`;
+}
+
+function formatDiskBadge(disk: DiskInfo): { tag: string; tone: "hdd" | "ssd" | "nvme" | "usb" } {
+  if (disk.fingerprint.busType === "nvme") return { tag: "NVMe", tone: "nvme" };
+  if (disk.fingerprint.busType === "usb" || disk.isRemovable) return { tag: "USB", tone: "usb" };
+  if (disk.mediaType === "ssd") return { tag: "SSD", tone: "ssd" };
+  return { tag: "HDD", tone: "hdd" };
+}
+
+function formatStyleLabel(disk: DiskInfo): string {
+  switch (disk.partitionStyle) {
+    case "GPT":
+      return "Basic GPT";
+    case "MBR":
+      return "Basic MBR";
+    case "UNINITIALIZED":
+      return "Uninitialized";
+    default:
+      return "Unknown";
+  }
+}
+
+function formatRoleLabel(role: PartitionRole): string {
+  switch (role) {
+    case "efi":
+      return "EFI";
+    case "msr":
+      return "MSR";
+    case "os":
+      return "Primary / OS";
+    case "recovery":
+      return "Recovery";
+    case "swap":
+      return "Swap";
+    case "unallocated":
+      return "Unallocated";
+    default:
+      return "Primary";
+  }
+}
+
+function partitionStatusFlags(p: PartitionInfo): string {
+  if (p.isSystem && p.isBoot) return "System, Boot";
+  if (p.isSystem) return "System";
+  if (p.isBoot) return "Boot";
+  return "None";
+}
+
+function freeBytes(p: PartitionInfo): number | null {
+  if (p.usedBytes <= 0 && p.filesystem === "RAW") return null;
+  if (p.usedBytes < 0 || p.usedBytes > p.sizeBytes) return null;
+  return Math.max(0, p.sizeBytes - p.usedBytes);
+}
+
+function DriveGlyph({ badge }: { badge: { tag: string; tone: "hdd" | "ssd" | "nvme" | "usb" } }) {
+  return (
+    <span className={`xv-pm-drive-glyph xv-pm-drive-glyph--${badge.tone}`} aria-hidden="true">
+      <svg width="20" height="16" viewBox="0 0 20 16" fill="none">
+        <rect x="1.5" y="2.5" width="17" height="11" rx="2.5" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" />
+        <path d="M1.5 9.5h17" stroke="currentColor" strokeWidth="1.1" strokeOpacity="0.55" />
+        <circle cx="5" cy="11.5" r="1" fill="currentColor" />
+      </svg>
+      <span className="xv-pm-drive-tag">{badge.tag}</span>
+    </span>
+  );
+}
+
+function DriveGlyphLarge({ badge }: { badge: { tag: string; tone: "hdd" | "ssd" | "nvme" | "usb" } }) {
+  return (
+    <span className={`xv-pm-drive-hero xv-pm-drive-glyph--${badge.tone}`} aria-hidden="true">
+      <svg width="56" height="42" viewBox="0 0 56 42" fill="none">
+        <path d="M11 6h34l6 18H5L11 6Z" fill="currentColor" fillOpacity="0.14" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+        <rect x="5" y="24" width="46" height="13" rx="3" fill="currentColor" fillOpacity="0.22" stroke="currentColor" strokeWidth="1.8" />
+        <circle cx="14" cy="30.5" r="2.2" fill="currentColor" />
+        <path d="M24 30.5h19" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeOpacity="0.5" />
+      </svg>
+      <span className="xv-pm-drive-hero-tag">{badge.tag}</span>
+    </span>
+  );
+}
+
+export function PartitionsWorkspaceLayout({
+  disks,
+  selectedDisk,
+  selectedPartNum,
+  activeTab,
+  onSelectDisk,
+  onSelectPartition,
+  onChooseAction,
+  onOpenClone,
+}: PartitionsWorkspaceLayoutProps) {
+  const [showProps, setShowProps] = useState(false);
+
+  const selectedBadge = selectedDisk ? formatDiskBadge(selectedDisk) : null;
+  const selectedIsLocked = selectedDisk ? !isSelectableTarget(selectedDisk) : true;
+  const selectedPart = selectedDisk?.partitions.find(
+    (p) => (p.index ?? 1) === selectedPartNum
+  );
+
+  const sidebarActions: {
+    id: PartitionWorkspaceAction | "clone-disk";
+    label: string;
+    destructive?: boolean;
+    requiresWritable?: boolean;
+    icon: React.ReactNode;
+  }[] = [
+    {
+      id: "clone-disk",
+      label: "Clone Disk",
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="2" y="2" width="7" height="7" rx="1.5" />
+          <rect x="7" y="7" width="7" height="7" rx="1.5" />
+        </svg>
+      ),
+    },
+    {
+      id: "create-partition",
+      label: "Quick Create",
+      requiresWritable: true,
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M9.5 1.8 4.2 8.7h4l-1.7 5.5 5.3-6.9h-4l1.7-5.5Z" />
+        </svg>
+      ),
+    },
+    {
+      id: "format-partition",
+      label: "Format Partition",
+      requiresWritable: true,
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="2.5" y="2.5" width="11" height="11" rx="2" />
+          <path d="M2.5 6.5h11M6.5 6.5v7" />
+        </svg>
+      ),
+    },
+    {
+      id: "resize-partition",
+      label: "Resize Partition",
+      requiresWritable: true,
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.5 8h11M5 5.5 2.5 8 5 10.5M11 5.5 13.5 8 11 10.5" />
+        </svg>
+      ),
+    },
+    {
+      id: "convert-style",
+      label: "Convert GPT / MBR",
+      requiresWritable: true,
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M13 6A5 5 0 0 0 4.3 4.3L3 5.5M3 2.5v3h3" />
+          <path d="M3 10a5 5 0 0 0 8.7 1.7l1.3-1.2M13 13.5v-3h-3" />
+        </svg>
+      ),
+    },
+    {
+      id: "assign-drive-letter",
+      label: "Change Drive Letter",
+      requiresWritable: true,
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.5 4h11v8h-11z" />
+          <path d="M5.5 9.5 7.5 6l2 3.5M6.2 8.4h2.6" />
+        </svg>
+      ),
+    },
+    {
+      id: "delete-partition",
+      label: "Delete Partition",
+      destructive: true,
+      requiresWritable: true,
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.8 4.3h10.4M6 4.3V2.8h4v1.5M4.5 4.3l.6 8.8h5.8l.6-8.8" />
+        </svg>
+      ),
+    },
+    {
+      id: "clean-disk",
+      label: "Clean / Wipe Disk",
+      destructive: true,
+      requiresWritable: true,
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M9.7 2.8 13.2 6.3 6.8 12.7H3.3V9.2L9.7 2.8Z" />
+          <path d="M2.5 13.7h11" />
+        </svg>
+      ),
+    },
+  ];
+
+  return (
+    <div className="xv-pm-shell">
+      {/* Main column: hierarchical table + visual disk map */}
+      <div className="xv-pm-main">
+        {/* Top Table */}
+        <div className="xv-pm-table-card">
+          <div className="xv-pm-table-scroll">
+            <table className="xv-pm-table" aria-label="Disk and partition inventory">
+              <thead>
+                <tr>
+                  <th>Disk / Volume</th>
+                  <th>Filesystem</th>
+                  <th>Capacity</th>
+                  <th>Free Space</th>
+                  <th>Style</th>
+                  <th>Status</th>
+                  <th>Bus</th>
+                </tr>
+              </thead>
+              <tbody>
+                {disks.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="xv-pm-empty">
+                      No disks detected. Click <strong>Refresh Disks</strong> above.
+                    </td>
+                  </tr>
+                ) : (
+                  disks.flatMap((disk) => {
+                    const badge = formatDiskBadge(disk);
+                    const isDiskSelected =
+                      selectedDisk?.fingerprint.deviceId === disk.fingerprint.deviceId;
+                    const locked = !isSelectableTarget(disk);
+                    const diskRow = (
+                      <tr
+                        key={`disk-${disk.fingerprint.uniqueId}`}
+                        className={`xv-pm-row-disk ${
+                          isDiskSelected ? "xv-pm-row-disk--selected" : ""
+                        }`}
+                        onClick={() => onSelectDisk(disk.fingerprint.deviceId)}
+                      >
+                        <td>
+                          <div className="xv-pm-disk-cell">
+                            <DriveGlyph badge={badge} />
+                            <span className="fw-semibold">
+                              Disk {disk.fingerprint.diskNumber}
+                            </span>
+                            {locked && (
+                              <span className="xv-pm-lock-pill">LOCKED</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="xv-text-secondary">{formatStyleLabel(disk)}</td>
+                        <td className="font-monospace">
+                          {formatCompactSize(disk.fingerprint.capacityBytes)}
+                        </td>
+                        <td className="xv-text-secondary">—</td>
+                        <td className="xv-text-secondary">{disk.partitionStyle}</td>
+                        <td className="xv-text-secondary">
+                          {disk.isSystemDisk ? "System" : disk.isReadOnly ? "Read-Only" : "Healthy"}
+                        </td>
+                        <td className="xv-text-secondary font-monospace">
+                          {formatBusLabel(disk.fingerprint.busType)}
+                        </td>
+                      </tr>
+                    );
+
+                    const partRows =
+                      disk.partitions.length === 0
+                        ? [
+                            <tr
+                              key={`unalloc-${disk.fingerprint.uniqueId}`}
+                              className="xv-pm-row-part"
+                              onClick={() => onSelectDisk(disk.fingerprint.deviceId)}
+                            >
+                              <td className="xv-pm-part-indent xv-text-secondary">
+                                Unallocated
+                              </td>
+                              <td className="xv-text-secondary">—</td>
+                              <td className="font-monospace">
+                                {formatCompactSize(disk.fingerprint.capacityBytes)}
+                              </td>
+                              <td className="font-monospace">
+                                {formatCompactSize(disk.fingerprint.capacityBytes)}
+                              </td>
+                              <td className="xv-text-secondary">{disk.partitionStyle}</td>
+                              <td className="xv-text-secondary">Empty</td>
+                              <td className="xv-text-secondary">—</td>
+                            </tr>,
+                          ]
+                        : disk.partitions.map((p) => {
+                            const idx = p.index ?? 1;
+                            const isPartSelected =
+                              isDiskSelected && idx === selectedPartNum;
+                            const free = freeBytes(p);
+                            const letterPrefix = p.driveLetter
+                              ? `${p.driveLetter.replace(":", "")} : `
+                              : `#${idx} `;
+                            const title = p.label
+                              ? `${letterPrefix}${p.label}`
+                              : `${letterPrefix}${formatRoleLabel(p.role)}`;
+                            return (
+                              <tr
+                                key={`part-${disk.fingerprint.uniqueId}-${p.id}`}
+                                className={`xv-pm-row-part ${
+                                  isPartSelected ? "xv-pm-row-part--selected" : ""
+                                }`}
+                                onClick={() =>
+                                  onSelectPartition(
+                                    disk.fingerprint.deviceId,
+                                    idx,
+                                    p.driveLetter
+                                  )
+                                }
+                              >
+                                <td className="xv-pm-part-indent" title={title}>
+                                  <span className="xv-pm-part-title">{title}</span>
+                                </td>
+                                <td className="font-monospace">{p.filesystem}</td>
+                                <td className="font-monospace">
+                                  {formatCompactSize(p.sizeBytes)}
+                                </td>
+                                <td className="font-monospace">
+                                  {free !== null ? formatCompactSize(free) : "—"}
+                                </td>
+                                <td className="xv-text-secondary">{disk.partitionStyle}</td>
+                                <td className="xv-text-secondary">
+                                  {partitionStatusFlags(p)}
+                                </td>
+                                <td className="xv-text-secondary">
+                                  {formatRoleLabel(p.role)}
+                                </td>
+                              </tr>
+                            );
+                          });
+
+                    return [diskRow, ...partRows];
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Bottom Visual Disk Map */}
+        <div className="xv-pm-map-list" aria-label="Visual disk partition map">
+          {disks.map((disk) => {
+            const badge = formatDiskBadge(disk);
+            const isDiskSelected =
+              selectedDisk?.fingerprint.deviceId === disk.fingerprint.deviceId;
+            const totalBytes = Math.max(disk.fingerprint.capacityBytes, 1);
+            return (
+              <div
+                key={`map-${disk.fingerprint.uniqueId}`}
+                className={`xv-pm-map-card ${
+                  isDiskSelected ? "xv-pm-map-card--selected" : ""
+                }`}
+              >
+                <button
+                  type="button"
+                  className="xv-pm-map-head"
+                  onClick={() => onSelectDisk(disk.fingerprint.deviceId)}
+                >
+                  <DriveGlyph badge={badge} />
+                  <div className="xv-pm-map-disk-name">
+                    Disk {disk.fingerprint.diskNumber}
+                  </div>
+                  <div className="xv-pm-map-disk-meta">
+                    {formatCompactSize(disk.fingerprint.capacityBytes)}
+                  </div>
+                  <div className="xv-pm-map-disk-meta">
+                    {formatStyleLabel(disk)}
+                  </div>
+                </button>
+
+                <div className="xv-pm-map-segs">
+                  {disk.partitions.length === 0 ? (
+                    <button
+                      type="button"
+                      className="xv-pm-seg xv-pm-seg--unalloc"
+                      style={{ flex: "1 1 100%" }}
+                      onClick={() => onSelectDisk(disk.fingerprint.deviceId)}
+                    >
+                      <div className="xv-pm-seg-bar" />
+                      <div className="xv-pm-seg-title">Unallocated</div>
+                      <div className="xv-pm-seg-meta">
+                        {formatCompactSize(disk.fingerprint.capacityBytes)} (100% free)
+                      </div>
+                      <div className="xv-pm-seg-sub">Uninitialized / Empty</div>
+                    </button>
+                  ) : (
+                    disk.partitions.map((p) => {
+                      const idx = p.index ?? 1;
+                      const isPartSelected =
+                        isDiskSelected && idx === selectedPartNum;
+                      const pct = Math.max(
+                        6,
+                        Math.round((p.sizeBytes / totalBytes) * 100)
+                      );
+                      const free = freeBytes(p);
+                      const freePct =
+                        free !== null && p.sizeBytes > 0
+                          ? Math.round((free / p.sizeBytes) * 100)
+                          : null;
+                      const usedPct =
+                        freePct !== null ? Math.max(0, Math.min(100, 100 - freePct)) : 0;
+                      const letterPrefix = p.driveLetter
+                        ? `${p.driveLetter.replace(":", "")} : `
+                        : `#${idx} `;
+                      const heading = p.label
+                        ? `${letterPrefix}${p.label}`
+                        : `${letterPrefix}${formatRoleLabel(p.role)}`;
+                      return (
+                        <button
+                          key={`seg-${disk.fingerprint.uniqueId}-${p.id}`}
+                          type="button"
+                          className={`xv-pm-seg ${
+                            isPartSelected ? "xv-pm-seg--selected" : ""
+                          } ${p.role === "unallocated" ? "xv-pm-seg--unalloc" : ""}`}
+                          style={{ flex: `${pct} 1 110px` }}
+                          onClick={() =>
+                            onSelectPartition(
+                              disk.fingerprint.deviceId,
+                              idx,
+                              p.driveLetter
+                            )
+                          }
+                          title={`${heading} · ${formatCompactSize(p.sizeBytes)} · ${p.filesystem}`}
+                        >
+                          <div className="xv-pm-seg-bar">
+                            <span
+                              className={`xv-pm-seg-fill ${
+                                isPartSelected
+                                  ? "xv-pm-seg-fill--active"
+                                  : p.isSystem
+                                    ? "xv-pm-seg-fill--system"
+                                    : ""
+                              }`}
+                              style={{ width: `${usedPct}%` }}
+                            />
+                          </div>
+                          <div className="xv-pm-seg-title">{heading}</div>
+                          <div className="xv-pm-seg-meta">
+                            {formatCompactSize(p.sizeBytes)}
+                            {freePct !== null ? ` (${freePct}% free)` : ""}
+                          </div>
+                          <div className="xv-pm-seg-sub">
+                            {p.filesystem}, {formatRoleLabel(p.role)}
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Right Contextual Sidebar */}
+      <aside className="xv-pm-sidebar" aria-label="Selected disk inspector and actions">
+        {selectedDisk && selectedBadge ? (
+          <>
+            <div className="xv-pm-hero">
+              <DriveGlyphLarge badge={selectedBadge} />
+              <div className="xv-pm-hero-title">
+                Disk {selectedDisk.fingerprint.diskNumber}
+              </div>
+              <div className="xv-pm-hero-sub">
+                {formatCompactSize(selectedDisk.fingerprint.capacityBytes)},{" "}
+                {formatStyleLabel(selectedDisk)}
+              </div>
+              <div className="xv-pm-hero-model" title={selectedDisk.fingerprint.model}>
+                {selectedDisk.fingerprint.model}
+              </div>
+              <button
+                type="button"
+                className="xv-pm-props-btn"
+                aria-expanded={showProps}
+                onClick={() => setShowProps((prev) => !prev)}
+              >
+                <span aria-hidden="true">i</span>
+                <span>{showProps ? "Hide Properties" : "Properties & Health"}</span>
+              </button>
+            </div>
+
+            {showProps && (
+              <div className="xv-pm-props-panel">
+                <div className="xv-pm-prop-row">
+                  <span>Serial</span>
+                  <code title={selectedDisk.fingerprint.serial ?? ""}>
+                    {formatDiskSerial(selectedDisk.fingerprint.serial)}
+                  </code>
+                </div>
+                <div className="xv-pm-prop-row">
+                  <span>Bus / Media</span>
+                  <code>
+                    {formatBusLabel(selectedDisk.fingerprint.busType)} ·{" "}
+                    {selectedDisk.mediaType.toUpperCase()}
+                  </code>
+                </div>
+                <div className="xv-pm-prop-row">
+                  <span>Health</span>
+                  <code>{selectedDisk.healthStatus}</code>
+                </div>
+                {selectedDisk.tempCelsius !== null && (
+                  <div className="xv-pm-prop-row">
+                    <span>Temperature</span>
+                    <code>{selectedDisk.tempCelsius} °C</code>
+                  </div>
+                )}
+                {selectedDisk.wearPercent !== null && (
+                  <div className="xv-pm-prop-row">
+                    <span>Wear</span>
+                    <code>{selectedDisk.wearPercent}%</code>
+                  </div>
+                )}
+                <div className="xv-pm-prop-row">
+                  <span>Flags</span>
+                  <code>
+                    {[
+                      selectedDisk.isSystemDisk ? "System" : null,
+                      selectedDisk.isBootDisk ? "Boot" : null,
+                      selectedDisk.isRemovable ? "Removable" : null,
+                      selectedDisk.isExternal ? "External" : null,
+                      selectedDisk.isReadOnly ? "Read-Only" : null,
+                    ]
+                      .filter(Boolean)
+                      .join(", ") || "Fixed / Writable"}
+                  </code>
+                </div>
+                {selectedPart && (
+                  <div className="xv-pm-prop-row">
+                    <span>Selected Part</span>
+                    <code>
+                      #{selectedPart.index ?? 1} · {selectedPart.filesystem} ·{" "}
+                      {formatCompactSize(selectedPart.sizeBytes)}
+                    </code>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="xv-pm-action-list" role="menu" aria-label="Quick disk actions">
+              {sidebarActions.map((act) => {
+                const disabled = Boolean(act.requiresWritable && selectedIsLocked);
+                const isActive = act.id !== "clone-disk" && activeTab === act.id;
+                return (
+                  <button
+                    key={act.id}
+                    type="button"
+                    role="menuitem"
+                    disabled={disabled}
+                    className={`xv-pm-action-item ${
+                      isActive ? "xv-pm-action-item--active" : ""
+                    } ${act.destructive ? "xv-pm-action-item--danger" : ""}`}
+                    onClick={() => {
+                      if (act.id === "clone-disk") {
+                        onOpenClone();
+                      } else {
+                        onChooseAction(act.id);
+                      }
+                    }}
+                  >
+                    <span className="xv-pm-action-icon">{act.icon}</span>
+                    <span className="flex-grow-1 text-start">{act.label}</span>
+                    {disabled && <span className="xv-pm-lock-pill">LOCK</span>}
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        ) : (
+          <div className="xv-pm-empty">Select a disk to inspect its health and actions.</div>
+        )}
+      </aside>
+    </div>
+  );
+}

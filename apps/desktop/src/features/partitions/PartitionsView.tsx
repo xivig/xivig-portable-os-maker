@@ -1,16 +1,13 @@
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { DeploymentProgressCard } from "../../components/DeploymentProgressCard";
+import { PartitionsWorkspaceLayout } from "./PartitionsWorkspaceLayout";
 import {
   confirmPartitionActionAlert,
   showDeploySuccessAlert,
   showErrorAlert,
 } from "../../lib/alerts";
-import {
-  formatBusLabel,
-  formatBytesGiB,
-  isSelectableTarget,
-} from "../../lib/format";
+import { isSelectableTarget } from "../../lib/format";
 import {
   cancelActiveJob,
   executePartitionAction,
@@ -28,7 +25,6 @@ import type {
   PartitionFs,
   PartitionOperationPlan,
   PartitionOperationResult,
-  PartitionRole,
   PartitionStyle,
 } from "../../types";
 
@@ -53,28 +49,10 @@ const ACTION_TABS: { id: ActionTab; label: string }[] = [
   { id: "clean-disk", label: "Clean Disk" },
 ];
 
-function partitionColor(role: PartitionRole): string {
-  switch (role) {
-    case "efi":
-      return "#f59e0b";
-    case "msr":
-      return "#6366f1";
-    case "os":
-      return "#10b981";
-    case "recovery":
-      return "#38bdf8";
-    case "data":
-      return "#6366f1";
-    case "swap":
-      return "#a855f7";
-    case "unallocated":
-      return "#64748b";
-  }
-}
-
 export function PartitionsView() {
-  const { disks, telemetry, refreshDisks, refreshAuditData, setIsDeploying } =
+  const { disks, telemetry, refreshDisks, refreshAuditData, setIsDeploying, setActiveSection } =
     useAppStore();
+  const actionPanelRef = useRef<HTMLDivElement | null>(null);
   const safeDisks = disks.filter((d) => isSelectableTarget(d));
 
   const [deviceId, setDeviceId] = useState(
@@ -445,150 +423,40 @@ export function PartitionsView() {
         </div>
       )}
 
-      {/* Disk Selector & Visual Partition Map */}
-      <div className="xv-panel d-flex flex-column gap-3">
-        <div className="d-flex flex-wrap align-items-end gap-3">
-          <div style={{ flex: "1 1 320px", minWidth: 0 }}>
-            <label htmlFor="part-disk-select" className="xv-section-label mb-2 d-block">
-              Target Physical Disk (System Disks Hard-Blocked)
-            </label>
-            <select
-              id="part-disk-select"
-              className="form-select xv-select"
-              value={selectedDisk?.fingerprint.deviceId ?? ""}
-              onChange={(e) => {
-                setDeviceId(e.target.value);
-                setPlan(null);
-                setResult(null);
-              }}
-            >
-              {disks.map((d) => {
-                const selectable = isSelectableTarget(d);
-                return (
-                  <option
-                    key={d.fingerprint.uniqueId}
-                    value={d.fingerprint.deviceId}
-                    disabled={!selectable}
-                  >
-                    Disk {d.fingerprint.diskNumber}: {d.fingerprint.model} —{" "}
-                    {formatBytesGiB(d.fingerprint.capacityBytes)} (
-                    {formatBusLabel(d.fingerprint.busType)}, {d.partitionStyle})
-                    {d.isSystemDisk ? " [LOCKED: System Disk]" : ""}
-                  </option>
-                );
-              })}
-            </select>
-          </div>
-
-          {selectedDisk && (
-            <div style={{ flex: "0 0 auto" }}>
-              <div className="xv-section-label mb-2">Disk Summary</div>
-              <div className="xv-info-field px-3" style={{ gap: "0.75rem" }}>
-                <span className="fw-semibold small font-monospace text-nowrap">
-                  {formatBytesGiB(selectedDisk.fingerprint.capacityBytes)} (
-                  {(selectedDisk.fingerprint.capacityBytes / 1e9).toFixed(1)} GB)
-                </span>
-                <span
-                  className={`xv-badge ${
-                    selectedDisk.partitionStyle === "MBR"
-                      ? "xv-badge--warn"
-                      : "xv-badge--safe"
-                  }`}
-                >
-                  {selectedDisk.partitionStyle}
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {selectedDisk && (
-          <>
-            <div className="xv-partition-bar" role="group" aria-label="Disk partitions">
-              {selectedDisk.partitions.length === 0 ? (
-                <div
-                  className="xv-partition-seg"
-                  style={{ width: "100%", backgroundColor: "#64748b", cursor: "default" }}
-                  title="Unallocated (empty disk)"
-                />
-              ) : (
-                selectedDisk.partitions.map((p) => {
-                  const pct = Math.max(
-                    5,
-                    (p.sizeBytes / Math.max(selectedDisk.fingerprint.capacityBytes, 1)) *
-                      100
-                  );
-                  const idx = p.index ?? 1;
-                  const active = idx === selectedPartNum;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedPartNum(idx);
-                        if (p.driveLetter) {
-                          setDriveLetter(p.driveLetter.replace(":", ""));
-                        }
-                        setPlan(null);
-                      }}
-                      className={`xv-partition-seg ${active ? "xv-partition-seg--selected" : ""}`}
-                      style={{
-                        width: `${pct}%`,
-                        backgroundColor: partitionColor(p.role),
-                      }}
-                      title={`#${idx} ${p.label} (${p.filesystem}) — ${formatBytesGiB(p.sizeBytes)}`}
-                    />
-                  );
-                })
-              )}
-            </div>
-
-            <div className="d-flex flex-wrap gap-2">
-              {selectedDisk.partitions.length === 0 ? (
-                <span className="xv-badge">Unallocated — 0 partitions</span>
-              ) : (
-                selectedDisk.partitions.map((p) => {
-                  const idx = p.index ?? 1;
-                  const active = idx === selectedPartNum;
-                  return (
-                    <button
-                      key={`chip-${p.id}`}
-                      type="button"
-                      onClick={() => {
-                        setSelectedPartNum(idx);
-                        if (p.driveLetter) {
-                          setDriveLetter(p.driveLetter.replace(":", ""));
-                        }
-                        setPlan(null);
-                      }}
-                      className={`xv-part-chip ${active ? "xv-part-chip--active" : ""}`}
-                    >
-                      <span
-                        className="xv-part-dot"
-                        style={{ backgroundColor: partitionColor(p.role) }}
-                      />
-                      <span className="font-monospace xv-text-secondary">#{idx}</span>
-                      <span className="fw-semibold">{p.label}</span>
-                      <span className="xv-text-secondary font-monospace">
-                        {p.filesystem}
-                      </span>
-                      <span className="fw-bold font-monospace">
-                        {formatBytesGiB(p.sizeBytes)}
-                      </span>
-                      {p.driveLetter && (
-                        <span className="xv-badge xv-badge--info">{p.driveLetter}</span>
-                      )}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </>
-        )}
-      </div>
+      {/* Pro Disk Manager Layout: Inventory Table + Visual Disk Map + Contextual Sidebar */}
+      <PartitionsWorkspaceLayout
+        disks={disks}
+        selectedDisk={selectedDisk}
+        selectedPartNum={selectedPartNum}
+        activeTab={tab}
+        onSelectDisk={(id) => {
+          setDeviceId(id);
+          setPlan(null);
+          setResult(null);
+          setError(null);
+        }}
+        onSelectPartition={(id, partNum, letter) => {
+          setDeviceId(id);
+          setSelectedPartNum(partNum);
+          if (letter) {
+            setDriveLetter(letter.replace(":", ""));
+          }
+          setPlan(null);
+          setResult(null);
+          setError(null);
+        }}
+        onChooseAction={(nextTab) => {
+          setTab(nextTab);
+          setPlan(null);
+          setResult(null);
+          setError(null);
+          actionPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }}
+        onOpenClone={() => setActiveSection("clone")}
+      />
 
       {/* Action Selector + Parameters */}
-      <div className="xv-panel d-flex flex-column gap-3">
+      <div ref={actionPanelRef} className="xv-panel d-flex flex-column gap-3">
         <div
           className="xv-segmented xv-segmented--wrap gap-1"
           role="tablist"
