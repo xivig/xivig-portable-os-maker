@@ -638,7 +638,7 @@ export function PartitionsView() {
               )}
               {createKind !== "msr" && !NATIVE_WINDOWS_FS.has(filesystem) && (
                 <div className="col-12">
-                  <div className="small px-2 py-1" style={{ background: "rgba(245, 158, 11, 0.1)", border: "1px solid rgba(245, 158, 11, 0.3)", borderRadius: "6px", color: "var(--xv-text-primary)" }}>
+                  <div className="small px-2 py-1" style={{ background: "rgba(245, 158, 11, 0.1)", border: "1px solid rgba(245, 158, 11, 0.3)", borderRadius: "2px", color: "var(--xv-text-primary)" }}>
                     <strong>Cross-Platform Note:</strong> {FS_TOOL_HINTS[filesystem]} Choose{" "}
                     <strong>exFAT</strong> or <strong>FAT32</strong> for universal read/write across Windows, macOS, Linux, and ARM.
                   </div>
@@ -685,7 +685,7 @@ export function PartitionsView() {
               </div>
               {!NATIVE_WINDOWS_FS.has(filesystem) && (
                 <div className="col-12">
-                  <div className="small px-2 py-1" style={{ background: "rgba(245, 158, 11, 0.1)", border: "1px solid rgba(245, 158, 11, 0.3)", borderRadius: "6px", color: "var(--xv-text-primary)" }}>
+                  <div className="small px-2 py-1" style={{ background: "rgba(245, 158, 11, 0.1)", border: "1px solid rgba(245, 158, 11, 0.3)", borderRadius: "2px", color: "var(--xv-text-primary)" }}>
                     <strong>Cross-Platform Note:</strong> {FS_TOOL_HINTS[filesystem]} Choose{" "}
                     <strong>exFAT</strong> or <strong>FAT32</strong> for universal read/write across Windows, macOS, Linux, and ARM.
                   </div>
