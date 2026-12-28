@@ -1396,6 +1396,20 @@ where
                 )));
             }
             if err_lower.contains("non-empty removable disk") {
+                if plan.plan_id.ends_with("-clean")
+                    && plan.risk_level == PartitionRiskLevel::DataDestructive
+                {
+                    storage.revalidate_identity(&plan.target_fingerprint)?;
+                    on_progress(ProgressUpdate {
+                        stage: "partition-utility".to_string(),
+                        program: "powershell.exe".to_string(),
+                        stage_percent: Some(60.0),
+                        message: "Windows VDS blocked DiskPart clean on removable MBR/logical layout — clearing via identity-verified Storage WMI (Clear-Disk)…"
+                            .to_string(),
+                    });
+                    clear_disk_via_storage_wmi(&plan.target_fingerprint)?;
+                    return finish_clean_fallback(storage, plan, on_progress);
+                }
                 return Err(PortableOsError::StorageReadError(format!(
                     "Disk {} ({}) is a removable drive with existing partitions (`VDS_E_DISK_NOT_EMPTY_REMOVABLE`). Windows blocks this operation until the drive is empty — run 'Clean Disk' on Disk {} first (erases all data on that drive), click 'Refresh Disks', then retry. Original error: {err_text}",
                     plan.target_fingerprint.disk_number,
@@ -1486,6 +1500,115 @@ where
         dry_run: false,
         summary: plan.summary.clone(),
         output,
+        diskpart_script: plan.diskpart_script.clone(),
+        verified,
+        verification_note,
+    })
+}
+
+/// Clears a removable disk via Windows Storage WMI (`Clear-Disk`) when legacy `diskpart.exe`
+/// rejects `clean` with `VDS_E_DISK_NOT_EMPTY_REMOVABLE` (`0x8004255B`, common on removable MBR
+/// flash drives carrying Logical partitions).
+///
+/// Target fields are passed strictly via environment variables (no script interpolation) and
+/// re-verified against live `Get-Disk` state (`Number`, `FriendlyName`, `Size`, `SerialNumber`,
+/// `!IsSystem`, `!IsBoot`) before clearing a single byte.
+fn clear_disk_via_storage_wmi(fp: &DiskFingerprint) -> Result<(), PortableOsError> {
+    #[cfg(not(windows))]
+    {
+        let _ = fp;
+        Err(PortableOsError::SafetyViolation(
+            "Storage WMI Clear-Disk fallback is supported only on Windows.".to_string(),
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$n = [uint32]$env:XIVIG_CLEAR_DISK_NUM
+$expectedModel = $env:XIVIG_CLEAR_MODEL.Trim()
+$expectedSerial = $env:XIVIG_CLEAR_SERIAL.Trim()
+$expectedSize = [uint64]$env:XIVIG_CLEAR_SIZE
+$d = Get-Disk -Number $n
+if ($d.IsSystem -or $d.IsBoot) {
+    throw "Refusing Clear-Disk on system/boot disk $n"
+}
+if ($d.FriendlyName.Trim() -ne $expectedModel) {
+    throw "Disk model mismatch on Disk $n (expected '$expectedModel', got '$($d.FriendlyName)')"
+}
+if ([uint64]$d.Size -ne $expectedSize) {
+    throw "Disk capacity mismatch on Disk $n (expected $expectedSize, got $($d.Size))"
+}
+if ($expectedSerial -ne '' -and $d.SerialNumber.Trim() -ne $expectedSerial) {
+    throw "Disk serial mismatch on Disk $n (expected '$expectedSerial', got '$($d.SerialNumber)')"
+}
+Clear-Disk -Number $n -RemoveData -RemoveOEM -Confirm:$false
+"#;
+        let serial_val = fp.serial.as_deref().unwrap_or("");
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("XIVIG_CLEAR_DISK_NUM", fp.disk_number.to_string())
+            .env("XIVIG_CLEAR_MODEL", &fp.model)
+            .env("XIVIG_CLEAR_SERIAL", serial_val)
+            .env("XIVIG_CLEAR_SIZE", fp.capacity_bytes.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| {
+                PortableOsError::StorageReadError(format!(
+                    "Failed launching PowerShell for Storage WMI Clear-Disk fallback: {e}"
+                ))
+            })?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(PortableOsError::StorageReadError(format!(
+                "Storage WMI Clear-Disk fallback failed on Disk {} (exit {}): {err}",
+                fp.disk_number,
+                out.status.code().unwrap_or(-1)
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn finish_clean_fallback<S: StorageProvider, F: FnMut(ProgressUpdate)>(
+    storage: &S,
+    plan: &PartitionOperationPlan,
+    mut on_progress: F,
+) -> Result<PartitionOperationResult, PortableOsError> {
+    let (verified, verification_note) =
+        match storage.inspect_disk(&plan.target_fingerprint.device_id) {
+            Ok(post_disk) if post_disk.partitions.is_empty() => (
+                true,
+                "Verified live disk state after Storage WMI Clear-Disk: 0 partitions remain."
+                    .to_string(),
+            ),
+            Ok(post_disk) => (
+                false,
+                format!(
+                    "Post-op mismatch after Clear-Disk: expected 0 partitions, found {}.",
+                    post_disk.partitions.len()
+                ),
+            ),
+            Err(e) => (false, format!("Post-op disk re-inspection warning: {e}")),
+        };
+    on_progress(ProgressUpdate {
+        stage: "complete".to_string(),
+        program: "powershell.exe".to_string(),
+        stage_percent: Some(100.0),
+        message: verification_note.clone(),
+    });
+    Ok(PartitionOperationResult {
+        plan_id: plan.plan_id.clone(),
+        dry_run: false,
+        summary: plan.summary.clone(),
+        output: format!(
+            "DiskPart returned VDS_E_DISK_NOT_EMPTY_REMOVABLE (0x8004255B); cleared via identity-verified Storage WMI Clear-Disk. {verification_note}"
+        ),
         diskpart_script: plan.diskpart_script.clone(),
         verified,
         verification_note,
