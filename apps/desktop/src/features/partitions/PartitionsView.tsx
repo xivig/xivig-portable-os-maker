@@ -50,6 +50,52 @@ const ACTION_TABS: { id: ActionTab; label: string }[] = [
   { id: "clean-disk", label: "Clean Disk" },
 ];
 
+const NATIVE_WINDOWS_FS = new Set<PartitionFs>(["ntfs", "fat32", "exfat", "refs"]);
+
+const FS_TOOL_HINTS: Partial<Record<PartitionFs, string>> = {
+  apfs: "APFS (macOS) is detected on Windows; formatting requires macOS Disk Utility or `diskutil apfs create`.",
+  "hfs-plus": "HFS+ (macOS) is detected on Windows; formatting requires macOS Disk Utility or `diskutil eraseVolume JHFS+`.",
+  ext2: "ext2 (Linux) is detected on Windows; formatting requires Linux/WSL2 `mkfs.ext2`.",
+  ext3: "ext3 (Linux) is detected on Windows; formatting requires Linux/WSL2 `mkfs.ext3`.",
+  ext4: "ext4 (Linux / ARM SBC) is detected on Windows; formatting requires Linux/WSL2 `mkfs.ext4`.",
+  btrfs: "Btrfs (Linux) is detected on Windows; formatting requires Linux/WSL2 `mkfs.btrfs`.",
+  xfs: "XFS (Linux) is detected on Windows; formatting requires Linux/WSL2 `mkfs.xfs`.",
+  zfs: "ZFS (Linux / BSD) is detected on Windows; formatting requires OpenZFS (`zpool create`).",
+  swap: "Linux Swap is detected on Windows; formatting requires Linux/WSL2 `mkswap`.",
+  f2fs: "F2FS (ARM / Android / SBC flash) is detected on Windows; formatting requires Linux/WSL2 `mkfs.f2fs`.",
+  squashfs: "SquashFS (ARM / embedded read-only) is detected on Windows; building images requires Linux/WSL2 `mksquashfs`.",
+};
+
+function FilesystemSelectOptions() {
+  return (
+    <>
+      <optgroup label="Windows (Native Format)">
+        <option value="exfat">exFAT — Universal (Win / Mac / Linux / ARM)</option>
+        <option value="ntfs">NTFS — Windows</option>
+        <option value="fat32">FAT32 — Boot / EFI / ARM (≤ 32 GiB)</option>
+        <option value="refs">ReFS — Windows Resilient</option>
+      </optgroup>
+      <optgroup label="macOS (Detect Only on Windows)">
+        <option value="apfs">APFS — Apple File System</option>
+        <option value="hfs-plus">HFS+ — Mac OS Extended</option>
+      </optgroup>
+      <optgroup label="Linux (Detect Only on Windows)">
+        <option value="ext4">ext4 — Linux / Raspberry Pi / ARM</option>
+        <option value="ext3">ext3 — Linux Legacy</option>
+        <option value="ext2">ext2 — Linux / Boot</option>
+        <option value="btrfs">Btrfs — Linux CoW</option>
+        <option value="xfs">XFS — Linux Enterprise</option>
+        <option value="zfs">ZFS — OpenZFS</option>
+        <option value="swap">Linux Swap</option>
+      </optgroup>
+      <optgroup label="ARM / Embedded (Detect Only on Windows)">
+        <option value="f2fs">F2FS — Android / SBC Flash</option>
+        <option value="squashfs">SquashFS — Embedded Read-Only</option>
+      </optgroup>
+    </>
+  );
+}
+
 export function PartitionsView() {
   const { disks, telemetry, refreshDisks, refreshAuditData, setIsDeploying, setActiveSection } =
     useAppStore();
@@ -556,18 +602,16 @@ export function PartitionsView() {
                       value={filesystem}
                       onChange={(e) => setFilesystem(e.target.value as PartitionFs)}
                     >
-                      <option value="exfat">exFAT</option>
-                      <option value="ntfs">NTFS</option>
-                      <option value="fat32">FAT32 (≤ 32 GiB)</option>
+                      <FilesystemSelectOptions />
                     </select>
                   </div>
                   <div className="col-md-3">
                     <label className="form-label small xv-text-secondary">
-                      Label ({filesystem === "ntfs" ? "max 32" : "max 11"})
+                      Label ({filesystem === "ntfs" || filesystem === "refs" ? "max 32" : "max 11"})
                     </label>
                     <input
                       type="text"
-                      maxLength={filesystem === "ntfs" ? 32 : 11}
+                      maxLength={filesystem === "ntfs" || filesystem === "refs" ? 32 : 11}
                       className="form-control form-control-sm"
                       placeholder="e.g. Data"
                       value={label}
@@ -592,6 +636,14 @@ export function PartitionsView() {
                   </div>
                 </>
               )}
+              {createKind !== "msr" && !NATIVE_WINDOWS_FS.has(filesystem) && (
+                <div className="col-12">
+                  <div className="small px-2 py-1" style={{ background: "rgba(245, 158, 11, 0.1)", border: "1px solid rgba(245, 158, 11, 0.3)", borderRadius: "2px", color: "var(--xv-text-primary)" }}>
+                    <strong>Cross-Platform Note:</strong> {FS_TOOL_HINTS[filesystem]} Choose{" "}
+                    <strong>exFAT</strong> or <strong>FAT32</strong> for universal read/write across Windows, macOS, Linux, and ARM.
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -609,30 +661,36 @@ export function PartitionsView() {
                   onChange={(e) => setSelectedPartNum(Number(e.target.value))}
                 />
               </div>
-              <div className="col-md-3">
+              <div className="col-md-4">
                 <label className="form-label small xv-text-secondary">Filesystem</label>
                 <select
                   className="form-select xv-select"
                   value={filesystem}
                   onChange={(e) => setFilesystem(e.target.value as PartitionFs)}
                 >
-                  <option value="ntfs">NTFS</option>
-                  <option value="exfat">exFAT</option>
-                  <option value="fat32">FAT32 (≤ 32 GiB)</option>
+                  <FilesystemSelectOptions />
                 </select>
               </div>
               <div className="col-md-4">
                 <label className="form-label small xv-text-secondary">
-                  Label ({filesystem === "ntfs" ? "max 32" : "max 11"})
+                  Label ({filesystem === "ntfs" || filesystem === "refs" ? "max 32" : "max 11"})
                 </label>
                 <input
                   type="text"
-                  maxLength={filesystem === "ntfs" ? 32 : 11}
+                  maxLength={filesystem === "ntfs" || filesystem === "refs" ? 32 : 11}
                   className="form-control form-control-sm"
                   value={label}
                   onChange={(e) => setLabel(e.target.value)}
                 />
               </div>
+              {!NATIVE_WINDOWS_FS.has(filesystem) && (
+                <div className="col-12">
+                  <div className="small px-2 py-1" style={{ background: "rgba(245, 158, 11, 0.1)", border: "1px solid rgba(245, 158, 11, 0.3)", borderRadius: "2px", color: "var(--xv-text-primary)" }}>
+                    <strong>Cross-Platform Note:</strong> {FS_TOOL_HINTS[filesystem]} Choose{" "}
+                    <strong>exFAT</strong> or <strong>FAT32</strong> for universal read/write across Windows, macOS, Linux, and ARM.
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

@@ -27,16 +27,25 @@ pub fn detect_partition_style(lba0: &[u8], lba1: &[u8]) -> PartitionStyle {
     PartitionStyle::Unknown
 }
 
-/// Normalizes Windows/Linux filesystem strings into strongly typed `FilesystemType`.
+/// Normalizes Windows, macOS, Linux, and ARM/embedded filesystem strings into `FilesystemType`.
 pub fn parse_filesystem(raw: &str) -> FilesystemType {
     match raw.trim().to_ascii_lowercase().as_str() {
         "fat" | "fat16" | "fat12" => FilesystemType::Fat,
         "fat32" | "vfat" => FilesystemType::Fat32,
         "ntfs" => FilesystemType::Ntfs,
         "exfat" => FilesystemType::ExFat,
+        "refs" => FilesystemType::Refs,
+        "apfs" => FilesystemType::Apfs,
+        "hfs+" | "hfsplus" | "hfs_plus" | "hfs" | "mac os extended" => FilesystemType::HfsPlus,
+        "ext2" => FilesystemType::Ext2,
+        "ext3" => FilesystemType::Ext3,
         "ext4" => FilesystemType::Ext4,
         "btrfs" => FilesystemType::Btrfs,
-        "swap" | "linux-swap" => FilesystemType::Swap,
+        "xfs" => FilesystemType::Xfs,
+        "zfs" => FilesystemType::Zfs,
+        "swap" | "linux-swap" | "linux_swap" => FilesystemType::Swap,
+        "f2fs" => FilesystemType::F2fs,
+        "squashfs" => FilesystemType::SquashFs,
         "raw" => FilesystemType::Raw,
         "none" | "unallocated" | "" => FilesystemType::Unallocated,
         _ => FilesystemType::Unknown,
@@ -94,8 +103,18 @@ mod tests {
         assert_eq!(parse_filesystem("fat12"), FilesystemType::Fat);
         assert_eq!(parse_filesystem("FAT32"), FilesystemType::Fat32);
         assert_eq!(parse_filesystem("ntfs"), FilesystemType::Ntfs);
+        assert_eq!(parse_filesystem("ReFS"), FilesystemType::Refs);
+        assert_eq!(parse_filesystem("APFS"), FilesystemType::Apfs);
+        assert_eq!(parse_filesystem("HFS+"), FilesystemType::HfsPlus);
+        assert_eq!(parse_filesystem("ext2"), FilesystemType::Ext2);
+        assert_eq!(parse_filesystem("ext3"), FilesystemType::Ext3);
         assert_eq!(parse_filesystem("ext4"), FilesystemType::Ext4);
+        assert_eq!(parse_filesystem("btrfs"), FilesystemType::Btrfs);
+        assert_eq!(parse_filesystem("XFS"), FilesystemType::Xfs);
+        assert_eq!(parse_filesystem("ZFS"), FilesystemType::Zfs);
         assert_eq!(parse_filesystem("linux-swap"), FilesystemType::Swap);
+        assert_eq!(parse_filesystem("F2FS"), FilesystemType::F2fs);
+        assert_eq!(parse_filesystem("squashfs"), FilesystemType::SquashFs);
         assert_eq!(parse_filesystem(""), FilesystemType::Unallocated);
         assert!(is_mib_aligned(1024 * 1024));
         assert!(!is_mib_aligned(512));

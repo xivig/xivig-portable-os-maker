@@ -34,9 +34,18 @@ export type FilesystemType =
   | "FAT32"
   | "NTFS"
   | "EXFAT"
+  | "REFS"
+  | "APFS"
+  | "HFS_PLUS"
+  | "EXT2"
+  | "EXT3"
   | "EXT4"
   | "BTRFS"
+  | "XFS"
+  | "ZFS"
   | "SWAP"
+  | "F2FS"
+  | "SQUASHFS"
   | "RAW"
   | "UNALLOCATED"
   | "UNKNOWN";
@@ -402,7 +411,22 @@ export interface DeploymentProgressEvent {
   error: string | null;
 }
 
-export type PartitionFs = "ntfs" | "fat32" | "exfat";
+export type PartitionFs =
+  | "ntfs"
+  | "fat32"
+  | "exfat"
+  | "refs"
+  | "apfs"
+  | "hfs-plus"
+  | "ext2"
+  | "ext3"
+  | "ext4"
+  | "btrfs"
+  | "xfs"
+  | "zfs"
+  | "swap"
+  | "f2fs"
+  | "squashfs";
 export type PartitionCreateKind = "primary" | "efi" | "msr" | "recovery";
 
 export type PartitionAction =

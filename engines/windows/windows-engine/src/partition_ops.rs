@@ -28,17 +28,102 @@ const MIB: u64 = 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PartitionFs {
+    // Windows native (DiskPart format supported)
     Ntfs,
     Fat32,
     Exfat,
+    Refs,
+    // macOS (detected on Windows; requires macOS diskutil to format)
+    Apfs,
+    #[serde(rename = "hfs-plus")]
+    HfsPlus,
+    // Linux (detected on Windows; requires Linux/WSL2 mkfs.* to format)
+    Ext2,
+    Ext3,
+    Ext4,
+    Btrfs,
+    Xfs,
+    Zfs,
+    Swap,
+    // ARM / Embedded / SBC (detected on Windows; requires Linux mkfs.f2fs / mksquashfs)
+    F2fs,
+    SquashFs,
 }
 
 impl PartitionFs {
-    fn as_diskpart(self) -> &'static str {
+    fn as_diskpart(self) -> Result<&'static str, PortableOsError> {
         match self {
-            PartitionFs::Ntfs => "ntfs",
-            PartitionFs::Fat32 => "fat32",
-            PartitionFs::Exfat => "exfat",
+            PartitionFs::Ntfs => Ok("ntfs"),
+            PartitionFs::Fat32 => Ok("fat32"),
+            PartitionFs::Exfat => Ok("exfat"),
+            PartitionFs::Refs => Ok("refs"),
+            other => Err(PortableOsError::InvalidInput(format!(
+                "Windows DiskPart cannot natively format {} (`{}`). {}; for universal read/write across Windows, macOS, Linux, and ARM, choose exFAT or FAT32.",
+                other.display_name(),
+                other.display_name().to_ascii_lowercase(),
+                other.native_tool_hint()
+            ))),
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            PartitionFs::Ntfs => "NTFS",
+            PartitionFs::Fat32 => "FAT32",
+            PartitionFs::Exfat => "exFAT",
+            PartitionFs::Refs => "ReFS",
+            PartitionFs::Apfs => "APFS",
+            PartitionFs::HfsPlus => "HFS+",
+            PartitionFs::Ext2 => "ext2",
+            PartitionFs::Ext3 => "ext3",
+            PartitionFs::Ext4 => "ext4",
+            PartitionFs::Btrfs => "Btrfs",
+            PartitionFs::Xfs => "XFS",
+            PartitionFs::Zfs => "ZFS",
+            PartitionFs::Swap => "Linux Swap",
+            PartitionFs::F2fs => "F2FS",
+            PartitionFs::SquashFs => "SquashFS",
+        }
+    }
+
+    pub fn native_tool_hint(self) -> &'static str {
+        match self {
+            PartitionFs::Ntfs | PartitionFs::Fat32 | PartitionFs::Exfat | PartitionFs::Refs => {
+                "Supported natively on Windows via DiskPart"
+            }
+            PartitionFs::Apfs => "Use macOS Disk Utility or `diskutil apfs create`",
+            PartitionFs::HfsPlus => "Use macOS Disk Utility or `diskutil eraseVolume JHFS+`",
+            PartitionFs::Ext2 => "Use Linux/WSL2 `mkfs.ext2`",
+            PartitionFs::Ext3 => "Use Linux/WSL2 `mkfs.ext3`",
+            PartitionFs::Ext4 => "Use Linux/WSL2 `mkfs.ext4`",
+            PartitionFs::Btrfs => "Use Linux/WSL2 `mkfs.btrfs`",
+            PartitionFs::Xfs => "Use Linux/WSL2 `mkfs.xfs`",
+            PartitionFs::Zfs => "Use OpenZFS (`zpool create` / `zfs create`)",
+            PartitionFs::Swap => "Use Linux/WSL2 `mkswap`",
+            PartitionFs::F2fs => "Use Linux/WSL2 `mkfs.f2fs` (common on ARM/Android/SBC flash)",
+            PartitionFs::SquashFs => {
+                "Use Linux/WSL2 `mksquashfs` (read-only ARM/embedded image FS)"
+            }
+        }
+    }
+
+    fn to_filesystem_type(self) -> portableos_models::FilesystemType {
+        match self {
+            PartitionFs::Ntfs => portableos_models::FilesystemType::Ntfs,
+            PartitionFs::Fat32 => portableos_models::FilesystemType::Fat32,
+            PartitionFs::Exfat => portableos_models::FilesystemType::ExFat,
+            PartitionFs::Refs => portableos_models::FilesystemType::Refs,
+            PartitionFs::Apfs => portableos_models::FilesystemType::Apfs,
+            PartitionFs::HfsPlus => portableos_models::FilesystemType::HfsPlus,
+            PartitionFs::Ext2 => portableos_models::FilesystemType::Ext2,
+            PartitionFs::Ext3 => portableos_models::FilesystemType::Ext3,
+            PartitionFs::Ext4 => portableos_models::FilesystemType::Ext4,
+            PartitionFs::Btrfs => portableos_models::FilesystemType::Btrfs,
+            PartitionFs::Xfs => portableos_models::FilesystemType::Xfs,
+            PartitionFs::Zfs => portableos_models::FilesystemType::Zfs,
+            PartitionFs::Swap => portableos_models::FilesystemType::Swap,
+            PartitionFs::F2fs => portableos_models::FilesystemType::F2fs,
+            PartitionFs::SquashFs => portableos_models::FilesystemType::SquashFs,
         }
     }
 }
@@ -141,7 +226,8 @@ fn sanitize_label(
     let (max_len, fs_name) = match fs {
         Some(PartitionFs::Fat32) => (11usize, "FAT32"),
         Some(PartitionFs::Exfat) => (11usize, "exFAT"),
-        Some(PartitionFs::Ntfs) | None => (32usize, "NTFS"),
+        Some(PartitionFs::Refs) => (32usize, "ReFS"),
+        Some(PartitionFs::Ntfs) | Some(_) | None => (32usize, "NTFS"),
     };
     if text.len() > max_len
         || !text
@@ -322,7 +408,8 @@ pub fn build_partition_operation_plan(
                     }
                 }
                 if let Some(fs) = filesystem {
-                    let mut fmt_line = format!("format quick fs={}", fs.as_diskpart());
+                    let dp_fs = fs.as_diskpart()?;
+                    let mut fmt_line = format!("format quick fs={dp_fs}");
                     if let Some(lbl) = &safe_label {
                         fmt_line.push_str(&format!(" label={lbl}"));
                     }
@@ -378,12 +465,13 @@ pub fn build_partition_operation_plan(
                     }
                 }
             }
+            let dp_fs = filesystem.as_diskpart()?;
             let safe_label = sanitize_label(label.as_deref(), Some(*filesystem))?;
             lines.push(format!("select partition {partition_number}"));
             let mut fmt_line = if *quick {
-                format!("format quick fs={}", filesystem.as_diskpart())
+                format!("format quick fs={dp_fs}")
             } else {
-                format!("format fs={}", filesystem.as_diskpart())
+                format!("format fs={dp_fs}")
             };
             if let Some(lbl) = &safe_label {
                 fmt_line.push_str(&format!(" label={lbl}"));
@@ -395,7 +483,7 @@ pub fn build_partition_operation_plan(
             (
                 format!(
                     "Format Disk {disk_num} Partition {partition_number} as {}",
-                    filesystem.as_diskpart().to_uppercase()
+                    dp_fs.to_uppercase()
                 ),
                 true,
                 "MODIFY",
@@ -775,11 +863,7 @@ pub fn verify_partition_operation_against_pre(
                 },
                 size_bytes: Some(derived_size_bytes),
                 partition_type: Some(format!("{kind:?}")),
-                filesystem: filesystem.map(|fs_req| match fs_req {
-                    PartitionFs::Ntfs => portableos_models::FilesystemType::Ntfs,
-                    PartitionFs::Fat32 => portableos_models::FilesystemType::Fat32,
-                    PartitionFs::Exfat => portableos_models::FilesystemType::ExFat,
-                }),
+                filesystem: filesystem.map(|fs_req| fs_req.to_filesystem_type()),
                 drive_letter: *drive_letter,
             };
             // Reject overlapping byte ranges against pre-existing partitions.
@@ -1240,11 +1324,7 @@ pub fn verify_partition_operation_result(
             filesystem,
             ..
         } => {
-            let expected_fs = match filesystem {
-                PartitionFs::Ntfs => portableos_models::FilesystemType::Ntfs,
-                PartitionFs::Fat32 => portableos_models::FilesystemType::Fat32,
-                PartitionFs::Exfat => portableos_models::FilesystemType::ExFat,
-            };
+            let expected_fs = filesystem.to_filesystem_type();
             match disk
                 .partitions
                 .iter()
@@ -2269,5 +2349,53 @@ mod tests {
             },
         );
         assert!(ok_renum);
+    }
+
+    #[test]
+    fn supports_refs_natively_and_refuses_non_windows_format_explicitly() {
+        let usb = sample_usb();
+        let refs_plan = build_partition_operation_plan(
+            &usb,
+            &PartitionAction::FormatPartition {
+                partition_number: 1,
+                filesystem: PartitionFs::Refs,
+                label: Some("Resilient".to_string()),
+                quick: true,
+            },
+        )
+        .unwrap();
+        assert!(refs_plan
+            .diskpart_script
+            .contains("format quick fs=refs label=Resilient"));
+
+        for foreign in [
+            PartitionFs::Apfs,
+            PartitionFs::HfsPlus,
+            PartitionFs::Ext2,
+            PartitionFs::Ext3,
+            PartitionFs::Ext4,
+            PartitionFs::Btrfs,
+            PartitionFs::Xfs,
+            PartitionFs::Zfs,
+            PartitionFs::Swap,
+            PartitionFs::F2fs,
+            PartitionFs::SquashFs,
+        ] {
+            let err = build_partition_operation_plan(
+                &usb,
+                &PartitionAction::FormatPartition {
+                    partition_number: 1,
+                    filesystem: foreign,
+                    label: None,
+                    quick: true,
+                },
+            )
+            .unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("cannot natively format") && text.contains("exFAT"),
+                "expected honest refusal for {foreign:?}, got: {text}"
+            );
+        }
     }
 }

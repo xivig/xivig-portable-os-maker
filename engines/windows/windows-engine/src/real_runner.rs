@@ -75,7 +75,7 @@ fn is_allowlisted_diskpart_line(raw: &str) -> bool {
         let Some(fs_tok) = parts.next() else {
             return false;
         };
-        if !matches!(fs_tok, "fs=fat32" | "fs=ntfs" | "fs=exfat") {
+        if !matches!(fs_tok, "fs=fat32" | "fs=ntfs" | "fs=exfat" | "fs=refs") {
             return false;
         }
         return match (parts.next(), parts.next()) {
@@ -447,6 +447,7 @@ pub enum DiskPartFs {
     Fat32,
     Ntfs,
     ExFat,
+    Refs,
 }
 
 /// Typed, parsed representation of a single Windows deployment DiskPart directive.
@@ -563,6 +564,7 @@ fn parse_single_diskpart_op(raw: &str) -> Result<DiskPartOperation, PortableOsEr
                 "fs=fat32" => DiskPartFs::Fat32,
                 "fs=ntfs" => DiskPartFs::Ntfs,
                 "fs=exfat" => DiskPartFs::ExFat,
+                "fs=refs" => DiskPartFs::Refs,
                 _ => {
                     return Err(PortableOsError::SafetyViolation(format!(
                         "Unsupported filesystem in `{}`",

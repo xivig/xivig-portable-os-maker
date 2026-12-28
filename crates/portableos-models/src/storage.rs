@@ -63,7 +63,7 @@ pub enum PartitionStyle {
     Unknown,
 }
 
-/// Detected filesystem format on a partition.
+/// Detected filesystem format on a partition across Windows, macOS, Linux, and ARM/embedded media.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum FilesystemType {
@@ -71,9 +71,19 @@ pub enum FilesystemType {
     Fat32,
     Ntfs,
     ExFat,
+    Refs,
+    Apfs,
+    #[serde(rename = "HFS_PLUS")]
+    HfsPlus,
+    Ext2,
+    Ext3,
     Ext4,
     Btrfs,
+    Xfs,
+    Zfs,
     Swap,
+    F2fs,
+    SquashFs,
     Raw,
     Unallocated,
     Unknown,
