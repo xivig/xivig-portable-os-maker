@@ -15,7 +15,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (!id.includes("node_modules")) return undefined;
+          if (!id.includes("node_modules") || id.endsWith(".css")) return undefined;
           if (id.includes("sweetalert2")) return "vendor-sweetalert2";
           if (id.includes("@tauri-apps")) return "vendor-tauri";
           if (

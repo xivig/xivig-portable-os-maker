@@ -18,9 +18,11 @@ const NAV_ICONS: Record<NavSection, ReactNode> = {
   ),
   deploy: (
     <svg className="xv-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 3v12" />
-      <path d="m7 10 5 5 5-5" />
-      <path d="M5 21h14" />
+      <rect x="2" y="3" width="20" height="14" rx="2" />
+      <path d="M12 7v6" />
+      <path d="m9 10 3 3 3-3" />
+      <path d="M8 21h8" />
+      <path d="M12 17v4" />
     </svg>
   ),
   clone: (
@@ -45,9 +47,9 @@ const NAV_ICONS: Record<NavSection, ReactNode> = {
   ),
   backup: (
     <svg className="xv-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-      <path d="M7 10l5 5 5-5" />
-      <path d="M12 15V3" />
+      <rect x="2" y="3" width="20" height="5" rx="1.4" />
+      <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
+      <path d="M9.5 12.5h5" />
     </svg>
   ),
   images: (
@@ -187,9 +189,11 @@ export function Sidebar({ version }: SidebarProps) {
               <div key={menuId} className="d-flex flex-column gap-1">
                 <button
                   type="button"
-                  className={`xv-nav-item ${active ? "xv-nav-item--active" : ""}`}
+                  className={`xv-nav-item ${active ? "xv-nav-item--active" : ""} ${
+                    isOpen ? "xv-nav-item--expanded" : ""
+                  }`}
                   aria-expanded={isOpen}
-                  aria-current={active ? "page" : undefined}
+                  aria-current={active && !isOpen ? "page" : undefined}
                   onClick={() => toggleParentMenu(menuId)}
                 >
                   <span className="xv-nav-icon-box">{NAV_ICONS[menuId]}</span>
@@ -199,7 +203,7 @@ export function Sidebar({ version }: SidebarProps) {
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
-                    strokeWidth="2.2"
+                    strokeWidth="2.1"
                     strokeLinecap="round"
                     strokeLinejoin="round"
                   >
@@ -226,8 +230,7 @@ export function Sidebar({ version }: SidebarProps) {
                               : setBackupSubTab(sub.id as BackupSubTab)
                           }
                         >
-                          <span className="xv-nav-subdot" />
-                          <span className="text-truncate">{sub.label}</span>
+                          <span className="xv-nav-sublabel">{sub.label}</span>
                         </button>
                       );
                     })}

@@ -99,7 +99,7 @@ export function ActivityProgressBar({
             <strong>Elapsed:</strong> ${formatElapsed(elapsed)}
           </div>
           <div class="mb-2 text-secondary">${escapeHtml(text)}</div>
-          <pre style="max-height:200px;overflow:auto;font-size:0.72rem;padding:0.5rem;border-radius:8px;background:rgba(15,23,42,0.08);white-space:pre-wrap;word-break:break-word;">${escapeHtml(logPreview)}</pre>
+          <pre style="max-height:200px;overflow:auto;font-size:0.72rem;padding:0.5rem;border-radius:6px;background:rgba(15,23,42,0.08);white-space:pre-wrap;word-break:break-word;">${escapeHtml(logPreview)}</pre>
           <div class="text-secondary mt-2" style="font-size:0.74rem;">
             Keeping this view open so the running operation continues uninterrupted.
           </div>

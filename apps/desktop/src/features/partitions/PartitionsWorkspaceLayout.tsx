@@ -184,10 +184,11 @@ function freeBytes(p: PartitionInfo): number | null {
 function DriveGlyph({ badge }: { badge: { tag: string; tone: "hdd" | "ssd" | "nvme" | "usb" } }) {
   return (
     <span className={`xv-pm-drive-glyph xv-pm-drive-glyph--${badge.tone}`} aria-hidden="true">
-      <svg width="20" height="16" viewBox="0 0 20 16" fill="none">
-        <rect x="1.5" y="2.5" width="17" height="11" rx="2.5" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.2" />
-        <path d="M1.5 9.5h17" stroke="currentColor" strokeWidth="1.1" strokeOpacity="0.55" />
-        <circle cx="5" cy="11.5" r="1" fill="currentColor" />
+      <svg width="22" height="13" viewBox="0 0 22 13" fill="none">
+        <rect x="1.2" y="1" width="19.6" height="11" rx="2.2" fill="currentColor" fillOpacity="0.16" stroke="currentColor" strokeWidth="1.25" />
+        <path d="M1.5 7.6h19" stroke="currentColor" strokeWidth="1" strokeOpacity="0.5" />
+        <circle cx="5" cy="9.8" r="0.95" fill="currentColor" />
+        <path d="M8.5 9.8h8" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeOpacity="0.4" />
       </svg>
       <span className="xv-pm-drive-tag">{badge.tag}</span>
     </span>
@@ -197,11 +198,11 @@ function DriveGlyph({ badge }: { badge: { tag: string; tone: "hdd" | "ssd" | "nv
 function DriveGlyphLarge({ badge }: { badge: { tag: string; tone: "hdd" | "ssd" | "nvme" | "usb" } }) {
   return (
     <span className={`xv-pm-drive-hero xv-pm-drive-glyph--${badge.tone}`} aria-hidden="true">
-      <svg width="56" height="42" viewBox="0 0 56 42" fill="none">
-        <path d="M11 6h34l6 18H5L11 6Z" fill="currentColor" fillOpacity="0.14" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
-        <rect x="5" y="24" width="46" height="13" rx="3" fill="currentColor" fillOpacity="0.22" stroke="currentColor" strokeWidth="1.8" />
-        <circle cx="14" cy="30.5" r="2.2" fill="currentColor" />
-        <path d="M24 30.5h19" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeOpacity="0.5" />
+      <svg width="56" height="38" viewBox="0 0 56 38" fill="none">
+        <path d="M11 3h34l6 17H5L11 3Z" fill="currentColor" fillOpacity="0.14" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+        <rect x="5" y="20" width="46" height="14" rx="3.2" fill="currentColor" fillOpacity="0.22" stroke="currentColor" strokeWidth="1.8" />
+        <circle cx="14" cy="27" r="2.2" fill="currentColor" />
+        <path d="M24 27h19" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeOpacity="0.5" />
       </svg>
       <span className="xv-pm-drive-hero-tag">{badge.tag}</span>
     </span>
