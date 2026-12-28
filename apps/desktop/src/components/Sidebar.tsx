@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import packageJson from "../../package.json";
 import {
   useAppStore,
   type BackupSubTab,
@@ -168,7 +169,7 @@ export function Sidebar({ version }: SidebarProps) {
           <div className="xv-brand-title">Xivig</div>
           <div className="xv-brand-sub">
             <span>OS Studio</span>
-            <span className="xv-version-pill">v{version ?? "1.3.10"}</span>
+            <span className="xv-version-pill">v{version ?? packageJson.version}</span>
           </div>
         </div>
       </div>
