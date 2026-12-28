@@ -382,10 +382,10 @@ export function PartitionsWorkspaceLayout({
             <table className="xv-pm-table" aria-label="Disk and partition inventory">
               <thead>
                 <tr>
-                  <th>Disk / Volume</th>
-                  <th>Filesystem</th>
-                  <th>Capacity</th>
-                  <th>Free Space</th>
+                  <th>Volume</th>
+                  <th>FS</th>
+                  <th>Size</th>
+                  <th>Free</th>
                   <th>Style</th>
                   <th>Status</th>
                   <th>Bus</th>
