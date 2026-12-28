@@ -3304,8 +3304,8 @@ pre,
 
 .xv-pm-shell {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 182px;
-  gap: 0.5rem;
+  grid-template-columns: minmax(0, 1fr) 228px;
+  gap: 0.65rem;
   align-items: start;
 }
 
@@ -3678,10 +3678,10 @@ pre,
   background: var(--xv-surface-panel);
   border: 1px solid var(--xv-border-subtle);
   border-radius: 6px;
-  padding: 0.58rem 0.46rem;
+  padding: 0.72rem 0.62rem;
   display: flex;
   flex-direction: column;
-  gap: 0.46rem;
+  gap: 0.55rem;
   position: sticky;
   top: 0.5rem;
   box-shadow: var(--xv-shadow-card);
@@ -3823,14 +3823,14 @@ pre,
 .xv-pm-action-item {
   display: flex;
   align-items: center;
-  gap: 0.42rem;
+  gap: 0.5rem;
   width: 100%;
-  padding: 0.32rem 0.46rem;
+  padding: 0.38rem 0.58rem;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--xv-text-primary);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
