@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DeploymentProgressCard } from "../../components/DeploymentProgressCard";
+import { FormattedErrorCard } from "../../components/FormattedErrorCard";
 import { PartitionsWorkspaceLayout } from "./PartitionsWorkspaceLayout";
 import {
   confirmPartitionActionAlert,
@@ -429,6 +430,16 @@ export function PartitionsView() {
         selectedDisk={selectedDisk}
         selectedPartNum={selectedPartNum}
         activeTab={tab}
+        resizePreview={
+          tab === "resize-partition" && selectedDisk
+            ? {
+                deviceId: selectedDisk.fingerprint.deviceId,
+                partitionNumber: selectedPartNum,
+                mode: extendMode ? "extend" : "shrink",
+                amountMiB: Math.max(0, Number(shrinkMb) || 0),
+              }
+            : null
+        }
         onSelectDisk={(id) => {
           setDeviceId(id);
           setPlan(null);
@@ -455,10 +466,10 @@ export function PartitionsView() {
         onOpenClone={() => setActiveSection("clone")}
       />
 
-      {/* Action Selector + Parameters */}
-      <div ref={actionPanelRef} className="xv-panel d-flex flex-column gap-3">
+      {/* Action Selector + Parameters (themed to match Pro Disk Manager above) */}
+      <div ref={actionPanelRef} className="xv-pm-action-panel">
         <div
-          className="xv-segmented xv-segmented--wrap gap-1"
+          className="xv-pm-tablist"
           role="tablist"
           aria-label="Partition actions"
         >
@@ -471,11 +482,11 @@ export function PartitionsView() {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                className={`xv-segmented-btn ${
+                className={`xv-pm-tab ${
                   active
                     ? isDestructive
-                      ? "xv-segmented-btn--active-danger"
-                      : "xv-segmented-btn--active-safe"
+                      ? "xv-pm-tab--active-danger"
+                      : "xv-pm-tab--active"
                     : ""
                 }`}
                 onClick={() => {
@@ -491,7 +502,7 @@ export function PartitionsView() {
           })}
         </div>
 
-        <div className="border-top pt-3" style={{ borderColor: "var(--xv-border-subtle)" }}>
+        <div className="xv-pm-action-body">
           {tab === "create-partition" && (
             <div className="row g-3 align-items-end">
               <div className="col-md-2">
@@ -641,17 +652,17 @@ export function PartitionsView() {
               </div>
               <div className="col-md-4">
                 <label className="form-label small xv-text-secondary">Mode</label>
-                <div className="xv-segmented">
+                <div className="xv-pm-mode-toggle">
                   <button
                     type="button"
-                    className={`xv-segmented-btn ${!extendMode ? "xv-segmented-btn--active-safe" : ""}`}
+                    className={`xv-pm-tab ${!extendMode ? "xv-pm-tab--active" : ""}`}
                     onClick={() => setExtendMode(false)}
                   >
                     Shrink
                   </button>
                   <button
                     type="button"
-                    className={`xv-segmented-btn ${extendMode ? "xv-segmented-btn--active-safe" : ""}`}
+                    className={`xv-pm-tab ${extendMode ? "xv-pm-tab--active" : ""}`}
                     onClick={() => setExtendMode(true)}
                   >
                     Extend
@@ -659,14 +670,20 @@ export function PartitionsView() {
                 </div>
               </div>
               {!extendMode && (
-                <div className="col-md-3">
+                <div className="col-md-5">
                   <label className="form-label small xv-text-secondary">
                     Shrink By (MiB)
+                    {Number(shrinkMb) >= 16 && (
+                      <span className="ms-2 font-monospace" style={{ color: "var(--xv-accent)" }}>
+                        ≈ {(Number(shrinkMb) / 1024).toFixed(2)} GiB preview above
+                      </span>
+                    )}
                   </label>
                   <input
                     type="number"
                     min={16}
                     className="form-control form-control-sm font-monospace"
+                    placeholder="e.g. 4096"
                     value={shrinkMb}
                     onChange={(e) => setShrinkMb(e.target.value)}
                   />
@@ -795,10 +812,15 @@ export function PartitionsView() {
           )}
         </div>
 
-        <div className="d-flex justify-content-end">
+        <div className="xv-pm-action-footer">
+          <span className="small xv-text-secondary">
+            {tab === "resize-partition"
+              ? "Changes preview live on the disk map above before any DiskPart script runs."
+              : "Right-click any disk or partition above for quick actions."}
+          </span>
           <button
             type="button"
-            className="btn btn-sm xv-btn-primary-glow px-4"
+            className="xv-pm-preview-btn"
             disabled={busy || !selectedDisk}
             onClick={() => void handlePreview()}
           >
@@ -807,11 +829,7 @@ export function PartitionsView() {
         </div>
       </div>
 
-      {error && (
-        <div className="alert alert-danger py-2 small mb-0" role="alert">
-          {error}
-        </div>
-      )}
+      {error && <FormattedErrorCard raw={error} compact />}
 
       {plan && (
         <div className="xv-panel d-flex flex-column gap-3">
