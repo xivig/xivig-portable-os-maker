@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { formatBusLabel, formatDiskSerial, isSelectableTarget } from "../../lib/format";
 import type { DiskInfo, PartitionInfo, PartitionRole } from "../../types";
 
@@ -831,42 +832,44 @@ export function PartitionsWorkspaceLayout({
         )}
       </aside>
 
-      {/* Custom Right-Click Context Menu */}
-      {ctxMenu && (
-        <div
-          className="xv-pm-ctx-menu"
-          style={{ left: ctxMenu.x, top: ctxMenu.y }}
-          role="menu"
-          aria-label={`Actions for ${ctxMenu.label}`}
-          onClick={(e) => e.stopPropagation()}
-          onContextMenu={(e) => e.preventDefault()}
-        >
-          <div className="xv-pm-ctx-header">{ctxMenu.label}</div>
-          {CONTEXT_MENU_GROUPS.map((item) => (
-            <div key={item.id}>
-              {item.dividerBefore && <div className="xv-pm-ctx-divider" />}
-              <button
-                type="button"
-                role="menuitem"
-                disabled={ctxMenu.locked}
-                className={`xv-pm-ctx-item ${
-                  item.destructive ? "xv-pm-ctx-item--danger" : ""
-                }`}
-                onClick={() => {
-                  setCtxMenu(null);
-                  onChooseAction(item.id);
-                }}
-              >
-                <span className="xv-pm-ctx-icon" aria-hidden="true">
-                  {item.icon}
-                </span>
-                <span className="flex-grow-1 text-start">{item.label}</span>
-                {ctxMenu.locked && <span className="xv-pm-lock-pill">LOCK</span>}
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      {/* Custom Right-Click Context Menu (portaled to document.body so transforms never clip or shift it) */}
+      {ctxMenu &&
+        createPortal(
+          <div
+            className="xv-pm-ctx-menu"
+            style={{ left: ctxMenu.x, top: ctxMenu.y }}
+            role="menu"
+            aria-label={`Actions for ${ctxMenu.label}`}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="xv-pm-ctx-header">{ctxMenu.label}</div>
+            {CONTEXT_MENU_GROUPS.map((item) => (
+              <div key={item.id}>
+                {item.dividerBefore && <div className="xv-pm-ctx-divider" />}
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={ctxMenu.locked}
+                  className={`xv-pm-ctx-item ${
+                    item.destructive ? "xv-pm-ctx-item--danger" : ""
+                  }`}
+                  onClick={() => {
+                    setCtxMenu(null);
+                    onChooseAction(item.id);
+                  }}
+                >
+                  <span className="xv-pm-ctx-icon" aria-hidden="true">
+                    {item.icon}
+                  </span>
+                  <span className="flex-grow-1 text-start">{item.label}</span>
+                  {ctxMenu.locked && <span className="xv-pm-lock-pill">LOCK</span>}
+                </button>
+              </div>
+            ))}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

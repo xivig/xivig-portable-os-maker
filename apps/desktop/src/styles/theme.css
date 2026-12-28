@@ -3268,7 +3268,7 @@ pre,
 
 .xv-err-copy-btn {
   border: 1px solid var(--xv-border-subtle);
-  background: var(--xv-surface);
+  background: var(--xv-surface-panel);
   color: var(--xv-text-secondary);
   border-radius: var(--xv-radius-pill);
   padding: 0.14rem 0.58rem;
@@ -3304,14 +3304,22 @@ pre,
 
 .xv-pm-shell {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 252px;
+  grid-template-columns: minmax(0, 1fr) 236px;
   gap: 0.9rem;
   align-items: start;
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 900px) {
   .xv-pm-shell {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .xv-pm-sidebar {
+    position: static !important;
+  }
+  .xv-pm-action-list {
+    display: grid !important;
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 0.35rem !important;
   }
 }
 
@@ -3323,11 +3331,11 @@ pre,
 }
 
 .xv-pm-table-card {
-  background: var(--xv-surface);
+  background: var(--xv-surface-panel);
   border: 1px solid var(--xv-border-subtle);
   border-radius: 14px;
   overflow: hidden;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  box-shadow: var(--xv-shadow-card);
 }
 
 .xv-pm-table-scroll {
@@ -3369,7 +3377,7 @@ pre,
 
 .xv-pm-row-disk {
   cursor: pointer;
-  background: var(--xv-surface);
+  background: var(--xv-surface-panel);
   transition: background-color 0.12s ease;
 }
 
@@ -3475,7 +3483,7 @@ pre,
 }
 
 .xv-pm-drive-glyph .xv-pm-drive-tag {
-  color: var(--xv-surface);
+  color: #ffffff;
 }
 
 .xv-pm-lock-pill {
@@ -3505,7 +3513,7 @@ pre,
 .xv-pm-map-card {
   display: grid;
   grid-template-columns: 118px minmax(0, 1fr);
-  background: var(--xv-surface);
+  background: var(--xv-surface-panel);
   border: 1.5px solid var(--xv-border-subtle);
   border-radius: 12px;
   overflow: hidden;
@@ -3562,7 +3570,7 @@ pre,
   padding: 0.46rem 0.62rem;
   border-radius: 9px;
   border: 1px solid var(--xv-border-subtle);
-  background: var(--xv-surface);
+  background: var(--xv-surface-card);
   cursor: pointer;
   text-align: left;
   transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
@@ -3634,7 +3642,7 @@ pre,
 
 /* Right Contextual Sidebar */
 .xv-pm-sidebar {
-  background: var(--xv-surface);
+  background: var(--xv-surface-panel);
   border: 1px solid var(--xv-border-subtle);
   border-radius: 14px;
   padding: 0.9rem 0.75rem;
@@ -3643,7 +3651,7 @@ pre,
   gap: 0.75rem;
   position: sticky;
   top: 0.75rem;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  box-shadow: var(--xv-shadow-card);
 }
 
 .xv-pm-hero {
@@ -3666,15 +3674,17 @@ pre,
 
 .xv-pm-drive-hero-tag {
   position: absolute;
-  bottom: 2px;
-  left: 6px;
-  padding: 0.04rem 0.34rem;
+  bottom: -4px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0.05rem 0.4rem;
   border-radius: 4px;
   font-size: 0.56rem;
   font-weight: 800;
   letter-spacing: 0.04em;
   background: currentColor;
-  color: var(--xv-surface);
+  color: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
 }
 
 .xv-pm-hero-title {
@@ -3707,7 +3717,7 @@ pre,
   padding: 0.36rem 0.75rem;
   border-radius: 9px;
   border: 1px solid var(--xv-border-subtle);
-  background: var(--xv-surface);
+  background: var(--xv-surface-card);
   color: var(--xv-text-primary);
   font-size: 0.74rem;
   font-weight: 600;
@@ -3723,10 +3733,14 @@ pre,
   height: 15px;
   border-radius: 50%;
   background: var(--xv-text-primary);
-  color: var(--xv-surface);
+  color: #ffffff;
   font-size: 0.62rem;
   font-weight: 800;
   font-style: italic;
+}
+
+[data-bs-theme="dark"] .xv-pm-props-btn > span:first-child {
+  color: #0f172a;
 }
 
 .xv-pm-props-btn:hover {
@@ -3897,14 +3911,14 @@ pre,
 
 /* Bottom Action Panel — aligned 1:1 with Pro Disk Manager aesthetic */
 .xv-pm-action-panel {
-  background: var(--xv-surface);
+  background: var(--xv-surface-panel);
   border: 1px solid var(--xv-border-subtle);
   border-radius: 14px;
   padding: 0.85rem 1rem 0.95rem;
   display: flex;
   flex-direction: column;
   gap: 0.85rem;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  box-shadow: var(--xv-shadow-card);
 }
 
 .xv-pm-tablist {
@@ -3932,7 +3946,7 @@ pre,
 
 .xv-pm-tab:hover {
   color: var(--xv-text-primary);
-  background: var(--xv-surface);
+  background: var(--xv-surface-panel);
 }
 
 .xv-pm-tab--active {
@@ -4001,27 +4015,29 @@ pre,
   cursor: not-allowed;
 }
 
-/* Custom Right-Click Context Menu */
+/* Custom Right-Click Context Menu — 100% opaque floating surface */
 .xv-pm-ctx-menu {
   position: fixed;
-  z-index: 1080;
+  z-index: 9999;
   width: 204px;
   padding: 0.35rem;
   border-radius: 12px;
-  background: var(--xv-surface);
-  border: 1px solid var(--xv-border-subtle);
+  background: #ffffff;
+  border: 1px solid #d1d5db;
   box-shadow:
-    0 12px 28px rgba(15, 23, 42, 0.14),
-    0 2px 6px rgba(15, 23, 42, 0.06);
+    0 18px 40px rgba(15, 23, 42, 0.2),
+    0 4px 10px rgba(15, 23, 42, 0.08);
   display: flex;
   flex-direction: column;
   gap: 0.08rem;
 }
 
 [data-bs-theme="dark"] .xv-pm-ctx-menu {
+  background: #171226;
+  border-color: rgba(216, 180, 254, 0.24);
   box-shadow:
-    0 16px 34px rgba(0, 0, 0, 0.48),
-    0 2px 8px rgba(0, 0, 0, 0.28);
+    0 20px 44px rgba(0, 0, 0, 0.62),
+    0 4px 12px rgba(0, 0, 0, 0.36);
 }
 
 .xv-pm-ctx-header {
