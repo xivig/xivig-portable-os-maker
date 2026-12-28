@@ -649,7 +649,7 @@ export function PartitionsView() {
 
           {tab === "format-partition" && (
             <div className="row g-3 align-items-end">
-              <div className="col-md-3">
+              <div className="col-md-2">
                 <label className="form-label small xv-text-secondary">
                   Partition #
                 </label>
@@ -661,7 +661,7 @@ export function PartitionsView() {
                   onChange={(e) => setSelectedPartNum(Number(e.target.value))}
                 />
               </div>
-              <div className="col-md-4">
+              <div className="col-md-6">
                 <label className="form-label small xv-text-secondary">Filesystem</label>
                 <select
                   className="form-select xv-select"
