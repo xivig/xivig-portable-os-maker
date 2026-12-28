@@ -42,23 +42,25 @@ export function ImagesView() {
 
   return (
     <div className="d-flex flex-column gap-3">
-      <div className="d-flex flex-wrap justify-content-between align-items-end gap-3">
-        <div>
-          <div className="xv-eyebrow">Media Library</div>
-          <h1 className="xv-page-title">Installation Images &amp; Editions</h1>
-          <p className="small xv-text-secondary mb-0 mt-1">
-            Select a real local Windows or Linux ISO (or WIM/ESD/SWM) to mount read-only
-            and inspect editions via <code>Dism.exe /Get-WimInfo</code>.
-          </p>
+      <div className="xv-deploy-hero">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-3">
+          <div className="min-w-0" style={{ flex: "1 1 320px" }}>
+            <div className="xv-eyebrow mb-1">Media Library</div>
+            <h1 className="xv-page-title mb-1">Installation Images &amp; Editions</h1>
+            <p className="small xv-text-secondary mb-0">
+              Select a real local Windows or Linux ISO (or WIM/ESD/SWM) to mount read-only
+              and inspect editions via <code>Dism.exe /Get-WimInfo</code>.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm xv-btn-primary-glow px-3 flex-shrink-0 ms-auto"
+            disabled={busy}
+            onClick={() => void handleBrowseIso()}
+          >
+            {busy ? "Inspecting ISO…" : "Browse Local ISO / WIM / ESD"}
+          </button>
         </div>
-        <button
-          type="button"
-          className="btn btn-sm xv-btn-primary-glow px-3"
-          disabled={busy}
-          onClick={() => void handleBrowseIso()}
-        >
-          {busy ? "Inspecting ISO…" : "Browse Local ISO / WIM / ESD"}
-        </button>
       </div>
 
       {error && (

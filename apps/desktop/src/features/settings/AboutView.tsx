@@ -1,3 +1,4 @@
+import packageJson from "../../../package.json";
 import type { AppInfo } from "../../types";
 
 interface AboutViewProps {
@@ -7,9 +8,12 @@ interface AboutViewProps {
 export function AboutView({ appInfo }: AboutViewProps) {
   return (
     <div className="d-flex flex-column gap-3">
-      <div>
-        <div className="xv-eyebrow">Platform</div>
-        <h1 className="xv-page-title">About Xivig OS Studio</h1>
+      <div className="xv-deploy-hero">
+        <div className="xv-eyebrow mb-1">Platform</div>
+        <h1 className="xv-page-title mb-1">About Xivig OS Studio</h1>
+        <p className="small xv-text-secondary mb-0">
+          Build metadata, architecture stack &amp; enforced safety posture.
+        </p>
       </div>
 
       <div className="xv-hero-card d-flex flex-column gap-3">
@@ -25,7 +29,7 @@ export function AboutView({ appInfo }: AboutViewProps) {
             <div className="fw-bold fs-4 lh-1">
               Xivig OS Studio{" "}
               <span className="xv-version-pill align-middle">
-                v{appInfo?.version ?? "1.3.10"}
+                v{appInfo?.version ?? packageJson.version}
               </span>
             </div>
             <div className="small xv-text-secondary mt-1">

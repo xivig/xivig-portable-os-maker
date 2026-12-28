@@ -123,24 +123,61 @@ export function DashboardView() {
     <div className="d-flex flex-column gap-3">
       {/* Steady, non-shifting Host Cockpit Banner */}
       <div className="xv-hero-card">
-        <div className="d-flex flex-wrap flex-md-nowrap justify-content-between align-items-center gap-3">
-          <div className="min-w-0">
-            <div className="xv-eyebrow">
-              <span
-                className="xv-status-dot xv-status-dot--live"
-                style={{ backgroundColor: "var(--xv-accent-bright)" }}
-              />
-              Live Host Telemetry
+        <div className="d-flex flex-wrap flex-lg-nowrap justify-content-between align-items-center gap-3">
+          <div className="d-flex align-items-center gap-3 min-w-0">
+            <div className="xv-host-icon" aria-hidden="true">
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <rect x="2" y="3" width="20" height="14" rx="2" />
+                <path d="M8 21h8" />
+                <path d="M12 17v4" />
+                <path d="M6 10h2.5l1.5-2.5 2.5 5 1.5-2.5H18" />
+              </svg>
             </div>
-            <h1 className="xv-page-title text-truncate">
-              {telemetry ? telemetry.hostname : "Host System Telemetry"}
-            </h1>
-            <div className="small xv-text-secondary mt-1">
-              {telemetry
-                ? `${telemetry.osName} (${telemetry.osVersion}) · Uptime ${formatUptime(telemetry.uptimeSeconds)} · Updated ${formatSampleTime(telemetry.sampledAtUtc)}`
-                : tauriAvailable
-                  ? "Sampling live Windows CIM telemetry…"
-                  : "Browser preview has no OS access — launch the desktop .exe for real-time telemetry."}
+            <div className="min-w-0">
+              <div className="xv-eyebrow mb-1">
+                <span
+                  className="xv-status-dot xv-status-dot--live"
+                  style={{ backgroundColor: "var(--xv-accent-bright)" }}
+                />
+                Live Host Telemetry
+              </div>
+              <h1 className="xv-page-title text-truncate mb-1">
+                {telemetry ? telemetry.hostname : "Host System Telemetry"}
+              </h1>
+              {telemetry ? (
+                <div className="xv-host-meta-row">
+                  <span className="xv-host-chip">
+                    {telemetry.osName}
+                    <span className="xv-host-chip-muted">({telemetry.osVersion})</span>
+                  </span>
+                  <span className="xv-host-chip xv-host-chip--mono">
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9" />
+                      <path d="M12 7v5l3 2" />
+                    </svg>
+                    Uptime {formatUptime(telemetry.uptimeSeconds)}
+                  </span>
+                  <span className="xv-host-chip xv-host-chip--mono">
+                    <span className="xv-host-sync-dot" aria-hidden="true" />
+                    {formatSampleTime(telemetry.sampledAtUtc)}
+                  </span>
+                </div>
+              ) : (
+                <div className="small xv-text-secondary">
+                  {tauriAvailable
+                    ? "Sampling live Windows CIM telemetry…"
+                    : "Browser preview has no OS access — launch the desktop .exe for real-time telemetry."}
+                </div>
+              )}
             </div>
           </div>
 
@@ -462,7 +499,7 @@ export function DashboardView() {
             </div>
             <button
               type="button"
-              className="btn btn-sm xv-btn-primary-glow align-self-start px-3"
+              className="btn btn-sm xv-btn-primary-glow align-self-center px-3"
               onClick={() => setActiveSection("deploy")}
             >
               Open Wizard
@@ -483,7 +520,7 @@ export function DashboardView() {
             </div>
             <button
               type="button"
-              className="btn btn-sm xv-btn-ghost align-self-start px-3"
+              className="btn btn-sm xv-btn-ghost align-self-center px-3"
               onClick={() => setMultibootSubTab("bootloader")}
             >
               Open Multiboot →
@@ -504,7 +541,7 @@ export function DashboardView() {
             </div>
             <button
               type="button"
-              className="btn btn-sm xv-btn-ghost align-self-start px-3"
+              className="btn btn-sm xv-btn-ghost align-self-center px-3"
               onClick={() => setBackupSubTab("overview")}
             >
               Drive Tools →
@@ -521,7 +558,7 @@ export function DashboardView() {
                 File-level OS migration, audit chain &amp; interrupted checkpoints.
               </p>
             </div>
-            <div className="d-flex flex-wrap gap-2">
+            <div className="d-flex flex-wrap justify-content-center gap-2">
               <button
                 type="button"
                 className="btn btn-sm xv-btn-ghost px-3"

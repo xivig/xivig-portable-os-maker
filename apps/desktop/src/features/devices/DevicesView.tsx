@@ -14,29 +14,31 @@ export function DevicesView() {
   const lockedCount = disks.filter((d) => d.isSystemDisk || d.isBootDisk || d.isReadOnly).length;
 
   return (
-    <div className="d-flex flex-column gap-2">
-      <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
-        <div className="min-w-0">
-          <div className="xv-eyebrow">Storage Engine</div>
-          <h1 className="xv-page-title mb-0">Devices &amp; Storage Health</h1>
-          <p className="xv-text-secondary mb-0" style={{ fontSize: "0.76rem" }}>
-            Read-only CIM enumeration bound by model, serial, capacity, bus &amp; GUID.
-          </p>
-        </div>
-        <div className="d-flex flex-wrap align-items-center gap-2">
-          <span className="xv-dt-pill xv-dt-pill--info">{disks.length} Disks</span>
-          <span className="xv-dt-pill xv-dt-pill--safe">{eligibleCount} Eligible</span>
-          {lockedCount > 0 && (
-            <span className="xv-dt-pill xv-dt-pill--danger">{lockedCount} Locked</span>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm xv-btn-ghost px-3 text-nowrap"
-            disabled={isScanningDisks}
-            onClick={() => void refreshDisks()}
-          >
-            {isScanningDisks ? "Scanning…" : "↻ Refresh Scan"}
-          </button>
+    <div className="d-flex flex-column gap-3">
+      <div className="xv-deploy-hero">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-3">
+          <div className="min-w-0" style={{ flex: "1 1 320px" }}>
+            <div className="xv-eyebrow mb-1">Storage Engine</div>
+            <h1 className="xv-page-title mb-1">Devices &amp; Storage Health</h1>
+            <p className="small xv-text-secondary mb-0">
+              Read-only CIM enumeration bound by model, serial, capacity, bus &amp; GUID.
+            </p>
+          </div>
+          <div className="d-flex flex-wrap align-items-center justify-content-end gap-2 flex-shrink-0 ms-auto">
+            <span className="xv-dt-pill xv-dt-pill--info">{disks.length} Disks</span>
+            <span className="xv-dt-pill xv-dt-pill--safe">{eligibleCount} Eligible</span>
+            {lockedCount > 0 && (
+              <span className="xv-dt-pill xv-dt-pill--danger">{lockedCount} Locked</span>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm xv-btn-ghost px-3 text-nowrap"
+              disabled={isScanningDisks}
+              onClick={() => void refreshDisks()}
+            >
+              {isScanningDisks ? "Scanning…" : "↻ Refresh Scan"}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -54,7 +56,21 @@ export function DevicesView() {
           </span>
         </div>
         <div className="table-responsive">
-          <table className="table xv-table align-middle">
+          <table
+            className="table xv-table align-middle mb-0"
+            style={{ tableLayout: "fixed", width: "100%", fontSize: "0.78rem" }}
+          >
+            <colgroup>
+              <col style={{ width: "48px" }} />
+              <col style={{ width: "21%" }} />
+              <col style={{ width: "86px" }} />
+              <col />
+              <col style={{ width: "92px" }} />
+              <col style={{ width: "64px" }} />
+              <col style={{ width: "80px" }} />
+              <col style={{ width: "78px" }} />
+              <col style={{ width: "88px" }} />
+            </colgroup>
             <thead>
               <tr>
                 <th>Disk</th>
@@ -64,8 +80,8 @@ export function DevicesView() {
                 <th>Size</th>
                 <th>Table</th>
                 <th>Health</th>
-                <th>Temp / Wear</th>
-                <th>Policy</th>
+                <th>Temp</th>
+                <th className="text-end">Policy</th>
               </tr>
             </thead>
             <tbody>
@@ -79,20 +95,18 @@ export function DevicesView() {
                   </td>
                   <td
                     className="fw-semibold text-truncate"
-                    style={{ maxWidth: 165 }}
                     title={disk.fingerprint.model}
                   >
                     {disk.fingerprint.model}
                   </td>
                   <td className="text-nowrap">
                     <span>{formatBusLabel(disk.fingerprint.busType)}</span>
-                    <span className="xv-text-muted ms-1 text-uppercase" style={{ fontSize: "0.66rem" }}>
+                    <span className="xv-text-muted ms-1 text-uppercase" style={{ fontSize: "0.64rem" }}>
                       {disk.mediaType === "unknown" ? "—" : disk.mediaType}
                     </span>
                   </td>
                   <td
                     className="font-monospace small xv-text-secondary text-truncate"
-                    style={{ maxWidth: 130 }}
                     title={disk.fingerprint.serial ?? "N/A"}
                   >
                     {formatDiskSerial(disk.fingerprint.serial)}
@@ -114,7 +128,7 @@ export function DevicesView() {
                       {disk.healthStatus}
                     </span>
                   </td>
-                  <td className="text-nowrap" style={{ minWidth: 96 }}>
+                  <td className="text-nowrap">
                     {disk.tempCelsius === null && disk.wearPercent === null ? (
                       <span className="small xv-text-secondary">—</span>
                     ) : (
@@ -123,28 +137,14 @@ export function DevicesView() {
                           <span className="font-monospace small">{disk.tempCelsius}°C</span>
                         )}
                         {disk.wearPercent !== null && (
-                          <div className="d-flex align-items-center gap-1 flex-grow-1">
-                            <div className="xv-meter flex-grow-1" style={{ height: 5, minWidth: 32 }}>
-                              <div
-                                className="xv-meter-fill"
-                                style={{
-                                  width: `${disk.wearPercent}%`,
-                                  backgroundColor:
-                                    disk.wearPercent > 60
-                                      ? "var(--xv-amber)"
-                                      : "var(--xv-accent)",
-                                }}
-                              />
-                            </div>
-                            <span className="xv-text-secondary font-monospace" style={{ fontSize: "0.7rem" }}>
-                              {disk.wearPercent}%
-                            </span>
-                          </div>
+                          <span className="xv-text-secondary font-monospace" style={{ fontSize: "0.7rem" }}>
+                            {disk.wearPercent}%
+                          </span>
                         )}
                       </div>
                     )}
                   </td>
-                  <td className="text-nowrap">
+                  <td className="text-end text-nowrap">
                     {disk.isSystemDisk ? (
                       <span className="xv-badge xv-badge--danger">System</span>
                     ) : disk.isBootDisk ? (

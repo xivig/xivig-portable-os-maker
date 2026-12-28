@@ -12,11 +12,11 @@ export function SettingsView() {
   const setSoundEnabled = useAppStore((s) => s.setSoundEnabled);
 
   return (
-    <div className="d-flex flex-column gap-2">
-      <div>
-        <div className="xv-eyebrow">Preferences</div>
-        <h1 className="xv-page-title mb-0">Settings</h1>
-        <p className="xv-text-secondary mb-0" style={{ fontSize: "0.76rem" }}>
+    <div className="d-flex flex-column gap-3">
+      <div className="xv-deploy-hero">
+        <div className="xv-eyebrow mb-1">Preferences</div>
+        <h1 className="xv-page-title mb-1">Settings</h1>
+        <p className="small xv-text-secondary mb-0">
           Appearance, audio feedback &amp; enforced safety guardrails.
         </p>
       </div>

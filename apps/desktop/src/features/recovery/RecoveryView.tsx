@@ -38,38 +38,40 @@ export function RecoveryView() {
   }, [refreshAuditData]);
 
   return (
-    <div className="d-flex flex-column gap-2">
-      <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
-        <div className="min-w-0">
-          <div className="xv-eyebrow">Checkpoints &amp; Safety</div>
-          <h1 className="xv-page-title mb-0">Recovery &amp; Interrupted Jobs</h1>
-          <p className="xv-text-secondary mb-0" style={{ fontSize: "0.76rem" }}>
-            Checkpoint monitor — interrupted writes flag affected disks automatically.
-          </p>
-        </div>
-        <div className="d-flex align-items-center gap-2">
-          {recoveryItems.length > 0 && (
-            <span className="xv-dt-pill xv-dt-pill--danger">
-              {recoveryItems.length} Pending
-            </span>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm xv-btn-ghost px-3 text-nowrap"
-            disabled={cleaningMounts || isDeploying}
-            onClick={() => void handleCleanStaleMounts()}
-            title="Removes orphaned ghost drive letters (like leftover S:/W:/R:) that are no longer mounted"
-          >
-            {cleaningMounts ? "Cleaning…" : "Clean Stale Letters"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm xv-btn-ghost px-3 text-nowrap"
-            disabled={isRefreshingAudit}
-            onClick={() => void refreshAuditData()}
-          >
-            {isRefreshingAudit ? "Refreshing…" : "↻ Refresh"}
-          </button>
+    <div className="d-flex flex-column gap-3">
+      <div className="xv-deploy-hero">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-3">
+          <div className="min-w-0" style={{ flex: "1 1 320px" }}>
+            <div className="xv-eyebrow mb-1">Checkpoints &amp; Safety</div>
+            <h1 className="xv-page-title mb-1">Recovery &amp; Interrupted Jobs</h1>
+            <p className="small xv-text-secondary mb-0">
+              Checkpoint monitor — interrupted writes flag affected disks automatically.
+            </p>
+          </div>
+          <div className="d-flex flex-wrap align-items-center justify-content-end gap-2 flex-shrink-0 ms-auto">
+            {recoveryItems.length > 0 && (
+              <span className="xv-dt-pill xv-dt-pill--danger">
+                {recoveryItems.length} Pending
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm xv-btn-ghost px-3 text-nowrap"
+              disabled={cleaningMounts || isDeploying}
+              onClick={() => void handleCleanStaleMounts()}
+              title="Removes orphaned ghost drive letters (like leftover S:/W:/R:) that are no longer mounted"
+            >
+              {cleaningMounts ? "Cleaning…" : "Clean Stale Letters"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm xv-btn-ghost px-3 text-nowrap"
+              disabled={isRefreshingAudit}
+              onClick={() => void refreshAuditData()}
+            >
+              {isRefreshingAudit ? "Refreshing…" : "↻ Refresh"}
+            </button>
+          </div>
         </div>
       </div>
 

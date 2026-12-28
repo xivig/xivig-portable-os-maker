@@ -106,7 +106,7 @@ const ADDITIONAL_NAV: { id: NavSection; label: string }[] = [
   { id: "history", label: "Deployment History" },
   { id: "recovery", label: "Recovery" },
   { id: "settings", label: "Settings" },
-  { id: "about", label: "About Xivig OS Studio" },
+  { id: "about", label: "About" },
 ];
 
 const MULTIBOOT_SUBITEMS: { id: MultibootSubTab; label: string }[] = [

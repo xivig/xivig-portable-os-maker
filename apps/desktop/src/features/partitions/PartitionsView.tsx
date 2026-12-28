@@ -410,47 +410,49 @@ export function PartitionsView() {
 
   return (
     <div className="d-flex flex-column gap-3">
-      <div className="d-flex flex-wrap justify-content-between align-items-end gap-3">
-        <div>
-          <div className="xv-eyebrow">Storage Studio</div>
-          <h1 className="xv-page-title">Partition Utility</h1>
-          <p className="small xv-text-secondary mb-0 mt-1">
-            Inspect, create, format, resize, delete, convert (GPT/MBR), assign letters,
-            or clean non-system disks with identity revalidation and exact DiskPart
-            script preview.
-          </p>
-        </div>
+      <div className="xv-deploy-hero">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-3">
+          <div className="min-w-0" style={{ flex: "1 1 320px" }}>
+            <div className="xv-eyebrow mb-1">Storage Studio</div>
+            <h1 className="xv-page-title mb-1">Partition Utility</h1>
+            <p className="small xv-text-secondary mb-0">
+              Inspect, create, format, resize, delete, convert (GPT/MBR), assign letters,
+              or clean non-system disks with identity revalidation and exact DiskPart
+              script preview.
+            </p>
+          </div>
 
-        <div className="d-flex flex-wrap align-items-center gap-2">
-          <div className="xv-segmented" role="group" aria-label="Partition execution mode">
+          <div className="d-flex flex-wrap align-items-center justify-content-end gap-2 flex-shrink-0 ms-auto">
+            <div className="xv-segmented xv-segmented--mode" role="group" aria-label="Partition execution mode">
+              <button
+                type="button"
+                className={`xv-segmented-btn ${dryRun ? "xv-segmented-btn--active-safe" : ""}`}
+                onClick={() => setDryRun(true)}
+              >
+                Dry-Run
+              </button>
+              <button
+                type="button"
+                className={`xv-segmented-btn ${!dryRun ? "xv-segmented-btn--active-danger" : ""}`}
+                disabled={!realModeEnabled}
+                title={
+                  realModeEnabled
+                    ? "Enable real DiskPart execution via signed privileged worker"
+                    : "Disabled in this build (compile with --features partition-utility-real)"
+                }
+                onClick={() => setDryRun(false)}
+              >
+                Real Mode
+              </button>
+            </div>
             <button
               type="button"
-              className={`xv-segmented-btn ${dryRun ? "xv-segmented-btn--active-safe" : ""}`}
-              onClick={() => setDryRun(true)}
+              className="btn btn-sm xv-btn-ghost px-3"
+              onClick={() => void refreshDisks()}
             >
-              Dry-Run (Safe)
-            </button>
-            <button
-              type="button"
-              className={`xv-segmented-btn ${!dryRun ? "xv-segmented-btn--active-danger" : ""}`}
-              disabled={!realModeEnabled}
-              title={
-                realModeEnabled
-                  ? "Enable real DiskPart execution via signed privileged worker"
-                  : "Disabled in this build (compile with --features partition-utility-real)"
-              }
-              onClick={() => setDryRun(false)}
-            >
-              Real Mode
+              Refresh Disks
             </button>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm xv-btn-ghost px-3"
-            onClick={() => void refreshDisks()}
-          >
-            Refresh Disks
-          </button>
         </div>
       </div>
 

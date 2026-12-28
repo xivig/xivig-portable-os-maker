@@ -557,49 +557,51 @@ export function CloneMigrateView() {
 
   return (
     <div className="d-flex flex-column gap-3 xv-view-enter">
-      <div className="d-flex flex-wrap justify-content-between align-items-start align-items-md-center gap-2">
-        <div className="min-w-0">
-          <div className="xv-eyebrow">Migration Studio · Multi-Disk</div>
-          <h1 className="xv-page-title mb-1">Concurrent Disk Clone &amp; OS Migration</h1>
-          <p className="small xv-text-secondary mb-0">
-            {mode === "disk-clone" ? (
-              <>
-                Raw sector-by-sector copy (<code>4 MiB</code> aligned) · streaming{" "}
-                <code>SHA-256</code> verify · automatic Backup GPT relocation.
-              </>
-            ) : (
-              <>
-                Sequential <code>diskpart.exe</code> partitioning · concurrent{" "}
-                <code>robocopy.exe</code> &amp; <code>bcdboot.exe /p</code> across targets.
-              </>
-            )}
-          </p>
-        </div>
-        <div className="xv-segmented flex-shrink-0" role="group" aria-label="Execution mode">
-          <button
-            type="button"
-            className={`xv-segmented-btn ${dryRun ? "xv-segmented-btn--active-safe" : ""}`}
-            onClick={() => setDryRun(true)}
-          >
-            Dry-Run (Safe)
-          </button>
-          <button
-            type="button"
-            className={`xv-segmented-btn ${!dryRun ? "xv-segmented-btn--active-danger" : ""}`}
-            disabled={mode === "disk-clone" ? !experimentalEnabled : !osMigrationEnabled}
-            title={
-              mode === "disk-clone"
-                ? experimentalEnabled
-                  ? "Enable real raw sector-by-sector disk clone"
-                  : "Raw Disk Clone is gated behind -IncludeExperimentalClone (--features experimental-destructive-tools)"
-                : osMigrationEnabled
-                  ? "Enable real OS migration via signed privileged worker"
-                  : "Disabled in this build (requires os-migration-real feature)"
-            }
-            onClick={() => setDryRun(false)}
-          >
-            Real Execution
-          </button>
+      <div className="xv-deploy-hero">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-3">
+          <div className="min-w-0" style={{ flex: "1 1 320px" }}>
+            <div className="xv-eyebrow mb-1">Migration Studio · Multi-Disk</div>
+            <h1 className="xv-page-title mb-1">Concurrent Disk Clone &amp; OS Migration</h1>
+            <p className="small xv-text-secondary mb-0">
+              {mode === "disk-clone" ? (
+                <>
+                  Raw sector-by-sector copy (<code>4 MiB</code> aligned) · streaming{" "}
+                  <code>SHA-256</code> verify · automatic Backup GPT relocation.
+                </>
+              ) : (
+                <>
+                  Sequential <code>diskpart.exe</code> partitioning · concurrent{" "}
+                  <code>robocopy.exe</code> &amp; <code>bcdboot.exe /p</code> across targets.
+                </>
+              )}
+            </p>
+          </div>
+          <div className="xv-segmented xv-segmented--mode flex-shrink-0 ms-auto" role="group" aria-label="Execution mode">
+            <button
+              type="button"
+              className={`xv-segmented-btn ${dryRun ? "xv-segmented-btn--active-safe" : ""}`}
+              onClick={() => setDryRun(true)}
+            >
+              Dry-Run
+            </button>
+            <button
+              type="button"
+              className={`xv-segmented-btn ${!dryRun ? "xv-segmented-btn--active-danger" : ""}`}
+              disabled={mode === "disk-clone" ? !experimentalEnabled : !osMigrationEnabled}
+              title={
+                mode === "disk-clone"
+                  ? experimentalEnabled
+                    ? "Enable real raw sector-by-sector disk clone"
+                    : "Raw Disk Clone is gated behind -IncludeExperimentalClone (--features experimental-destructive-tools)"
+                  : osMigrationEnabled
+                    ? "Enable real OS migration via signed privileged worker"
+                    : "Disabled in this build (requires os-migration-real feature)"
+              }
+              onClick={() => setDryRun(false)}
+            >
+              Real Mode
+            </button>
+          </div>
         </div>
       </div>
 

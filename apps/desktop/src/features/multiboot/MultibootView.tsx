@@ -5,18 +5,19 @@ import {
   ActivityProgressBar,
   type ActivityBarState,
 } from "../../components/ActivityProgressBar";
+import { TargetDriveSelect } from "../../components/TargetDriveSelect";
+import { WindowsOobeOptionsCard } from "../../components/WindowsOobeOptionsCard";
 import {
   DEFAULT_WINDOWS_OOBE_STATE,
   toWindowsOobePayload,
-  WindowsOobeOptionsCard,
   type WindowsOobeFormState,
-} from "../../components/WindowsOobeOptionsCard";
+} from "../../lib/windowsOobe";
 import distroCatalogJson from "../../data/distros.json";
 import {
   showDeploySuccessAlert,
   showErrorAlert,
 } from "../../lib/alerts";
-import { formatBytesGiB, isSelectableTarget } from "../../lib/format";
+import { formatBusLabel, formatBytesGiB, formatDiskSerial, isSelectableTarget } from "../../lib/format";
 import {
   addMultibootImages,
   checkVentoyStatus,
@@ -74,6 +75,10 @@ interface MountedDriveOption {
   sizeBytes: number;
   usedBytes: number;
   busLabel: string;
+  busType: string;
+  mediaType: string;
+  partitionStyle: string;
+  serial: string;
   isReadOnly: boolean;
 }
 
@@ -136,6 +141,10 @@ export function MultibootView() {
           sizeBytes: p.sizeBytes,
           usedBytes: p.usedBytes ?? 0,
           busLabel: `${busKind} / ${busLoc}`,
+          busType: formatBusLabel(d.fingerprint.busType),
+          mediaType: d.mediaType.toUpperCase(),
+          partitionStyle: d.partitionStyle,
+          serial: formatDiskSerial(d.fingerprint.serial),
           isReadOnly: d.isReadOnly,
         });
       }
@@ -925,8 +934,13 @@ export function MultibootView() {
             return (
               <div className={needsSetup ? "col-12 col-lg-5" : "col-12"}>
                 <div className="xv-drive-spec-card h-100 d-flex flex-column">
-                  <div className="d-flex align-items-center justify-content-between gap-2 pb-2 mb-1" style={{ borderBottom: "1px solid var(--xv-border-subtle)" }}>
-                    <span className="xv-section-label mb-0">Drive Summary</span>
+                  <div className="d-flex flex-column gap-2 pb-2 mb-1" style={{ borderBottom: "1px solid var(--xv-border-subtle)" }}>
+                    <div className="d-flex align-items-center justify-content-between gap-2">
+                      <span className="xv-section-label mb-0 text-nowrap">Drive Summary</span>
+                      <span className="small font-monospace xv-text-muted text-nowrap">
+                        {selectedDriveInfo.root.slice(0, 2)} · Disk {selectedDriveInfo.diskNumber}
+                      </span>
+                    </div>
                     <div className="d-flex flex-wrap align-items-center gap-1">
                       <span className={`xv-dt-pill ${hasBootloader ? "xv-dt-pill--safe" : "xv-dt-pill--danger"}`}>
                         Boot: {hasBootloader ? "Ready" : "Missing"}
@@ -1112,7 +1126,7 @@ export function MultibootView() {
             )}
           </div>
 
-          <div className="d-flex flex-wrap align-items-center gap-2">
+          <div className="d-flex flex-wrap align-items-center justify-content-center gap-2">
             <button
               type="button"
               className="xv-dt-btn-primary px-4 py-2"
@@ -1224,7 +1238,7 @@ export function MultibootView() {
       <div className="xv-mb-list-wrap">
         <div className="xv-mb-list-head">
           <span>Distribution</span>
-          <span>Persistence</span>
+          <span className="text-center">Persistence</span>
           <span className="text-end">Category</span>
         </div>
         <div className="xv-mb-list-scroll" role="listbox" aria-label="Supported distributions">
@@ -1235,6 +1249,7 @@ export function MultibootView() {
           ) : (
             filteredDistros.map((d) => {
               const catMeta = CATALOG.categories[d.cat];
+              const catColor = catMeta?.color ?? "#64748b";
               const isSelected = selectedDistro?.name === d.name && selectedDistro?.cat === d.cat;
               const supportsPersist = d.persist && d.persist !== "NULL";
               return (
@@ -1249,20 +1264,23 @@ export function MultibootView() {
                   <span className="d-flex align-items-center gap-2 min-w-0">
                     <span
                       className="xv-mb-cat-dot"
-                      style={{ backgroundColor: "var(--xv-text-primary)" }}
+                      style={{
+                        backgroundColor: catColor,
+                        boxShadow: `0 0 0 3px color-mix(in srgb, ${catColor} 20%, transparent)`,
+                      }}
                     />
-                    <span className="text-truncate fw-medium">{d.name}</span>
+                    <span className="text-truncate fw-semibold">{d.name}</span>
                   </span>
-                  <span className="small xv-text-secondary d-flex align-items-center gap-1">
+                  <span className="xv-mb-persist-cell">
                     {supportsPersist ? (
-                      <>
+                      <span className="xv-mb-persist-pill">
                         <svg
-                          width="13"
-                          height="13"
+                          width="12"
+                          height="12"
                           viewBox="0 0 24 24"
                           fill="none"
                           stroke="currentColor"
-                          strokeWidth="2"
+                          strokeWidth="2.1"
                           strokeLinecap="round"
                           strokeLinejoin="round"
                           aria-hidden="true"
@@ -1271,12 +1289,17 @@ export function MultibootView() {
                           <polyline points="17 21 17 13 7 13 7 21" />
                           <polyline points="7 3 7 8 15 8" />
                         </svg>
-                        <span>Persistence</span>
-                      </>
-                    ) : null}
+                        <span>Supported</span>
+                      </span>
+                    ) : (
+                      <span className="xv-mb-persist-none">—</span>
+                    )}
                   </span>
-                  <span className="text-end small fw-medium xv-text-primary">
-                    {catMeta?.label ?? d.cat}
+                  <span className="text-end">
+                    <span className={`xv-cat-pill ${categoryPillClass(d.cat)}`}>
+                      <span className="xv-cat-pill-dot" />
+                      {catMeta?.label ?? d.cat}
+                    </span>
                   </span>
                 </button>
               );
@@ -1372,30 +1395,56 @@ export function MultibootView() {
             <label className="form-label small fw-semibold xv-text-secondary mb-1">
               Target Multiboot Drive (System Drives A–C Blocked)
             </label>
-            <div className="d-flex gap-2">
-              <select
-                className="form-select form-select-sm xv-select"
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <TargetDriveSelect
+                options={mountedDrives.map((d) => ({
+                  value: d.root,
+                  root: d.root,
+                  label: d.label,
+                  sizeText: formatBytesGiB(d.sizeBytes),
+                  freeText:
+                    d.usedBytes > 0 && d.usedBytes <= d.sizeBytes
+                      ? formatBytesGiB(d.sizeBytes - d.usedBytes)
+                      : undefined,
+                  freePercent:
+                    d.sizeBytes > 0 && d.usedBytes >= 0 && d.usedBytes <= d.sizeBytes
+                      ? Math.round(((d.sizeBytes - d.usedBytes) / d.sizeBytes) * 100)
+                      : undefined,
+                  filesystem: d.filesystem,
+                  diskNumber: d.diskNumber,
+                  model: d.model,
+                  busText: d.busType,
+                  mediaText: d.mediaType,
+                  partitionStyle: d.partitionStyle,
+                  serial: d.serial,
+                  isReadOnly: d.isReadOnly,
+                }))}
                 value={selectedRoot}
-                onChange={(e) => setSelectedRoot(e.target.value)}
+                onChange={setSelectedRoot}
                 disabled={busy}
-              >
-                {mountedDrives.length === 0 && (
-                  <option value="">No mounted non-system volumes detected</option>
-                )}
-                {mountedDrives.map((d) => (
-                  <option key={d.root} value={d.root}>
-                    {d.root} — {d.label} ({formatBytesGiB(d.sizeBytes)}, {d.filesystem}) · Disk{" "}
-                    {d.diskNumber}
-                  </option>
-                ))}
-              </select>
+                ariaLabel="Target Multiboot Drive"
+              />
               <button
                 type="button"
-                className="btn btn-sm btn-outline-secondary"
+                className="btn btn-sm btn-outline-secondary xv-dp-rescan-btn"
                 onClick={handleScan}
                 disabled={busy || !selectedRoot || !isTauriRuntime()}
               >
-                Rescan
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+                  <path d="M21 3v5h-5" />
+                </svg>
+                <span>Rescan</span>
               </button>
             </div>
           </div>

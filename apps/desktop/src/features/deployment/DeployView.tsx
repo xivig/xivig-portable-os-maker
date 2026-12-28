@@ -1,12 +1,13 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useState } from "react";
+import packageJson from "../../../package.json";
 import { DeploymentProgressCard } from "../../components/DeploymentProgressCard";
+import { WindowsOobeOptionsCard } from "../../components/WindowsOobeOptionsCard";
 import {
   DEFAULT_WINDOWS_OOBE_STATE,
   toWindowsOobePayload,
-  WindowsOobeOptionsCard,
   type WindowsOobeFormState,
-} from "../../components/WindowsOobeOptionsCard";
+} from "../../lib/windowsOobe";
 import { formatExecutionNote } from "../../lib/noteFormatter";
 import {
   confirmRealDeployAlert,
@@ -70,6 +71,10 @@ const METHOD_OPTIONS: {
     destructive: false,
   },
 ];
+
+function formatPlanDisplayText(text: string): string {
+  return text.replace(/\\\\\.\\PHYSICALDRIVE(\d+)/gi, "Disk $1");
+}
 
 function partitionColor(role: PartitionInfo["role"]): string {
   switch (role) {
@@ -225,7 +230,7 @@ export function DeployView() {
           <h1 className="xv-page-title mb-1">OS Deployment Planner</h1>
           <p className="small xv-text-secondary mb-0">
             This page requires the native desktop runtime to inspect physical disks and local
-            ISO/WIM media. Launch <code>Xivig-OS-Studio-1.3.10.exe</code> (or run{" "}
+            ISO/WIM media. Launch <code>Xivig-OS-Studio-{packageJson.version}.exe</code> (or run{" "}
             <code>pnpm tauri dev</code>) instead of opening the frontend in a browser.
           </p>
         </div>
@@ -440,17 +445,17 @@ export function DeployView() {
 
   return (
     <div className="d-flex flex-column gap-3">
-      <div className="d-flex flex-wrap align-items-end justify-content-between gap-3">
-        <div>
-          <div className="xv-eyebrow">Deployment Studio</div>
-          <h1 className="xv-page-title">OS Deployment Planner</h1>
-          <p className="small xv-text-secondary mb-0 mt-1">
-            Two-phase workflow: inspect media &amp; disk, verify compatibility, review the
-            Before / After layout, explicitly approve, then revalidate identity.
-          </p>
-        </div>
-        <div className="d-flex flex-wrap align-items-center gap-2">
-          <div className="xv-segmented" role="group" aria-label="Deployment execution mode">
+      <div className="xv-deploy-hero">
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-3">
+          <div className="min-w-0" style={{ flex: "1 1 320px" }}>
+            <div className="xv-eyebrow mb-1">Deployment Studio</div>
+            <h1 className="xv-page-title mb-1">OS Deployment Planner</h1>
+            <p className="small xv-text-secondary mb-0">
+              Two-phase workflow: inspect media &amp; disk, verify compatibility, review the
+              Before / After layout, explicitly approve, then revalidate identity.
+            </p>
+          </div>
+          <div className="xv-segmented xv-segmented--mode flex-shrink-0 ms-auto" role="group" aria-label="Deployment execution mode">
             <button
               type="button"
               className={`xv-segmented-btn ${dryRunMode ? "xv-segmented-btn--active-safe" : ""}`}
@@ -466,6 +471,9 @@ export function DeployView() {
               Real Mode
             </button>
           </div>
+        </div>
+
+        <div className="xv-deploy-hero-meta">
           <span className="xv-badge xv-badge--safe">UEFI</span>
           <span
             className={`xv-badge ${
@@ -474,7 +482,12 @@ export function DeployView() {
           >
             {selectedDisk.partitionStyle} → GPT
           </span>
-          <span className="xv-badge font-monospace">Plan: {plan.planId}</span>
+          <span className="xv-plan-chip" title={`Full Plan ID: ${plan.planId}`}>
+            <span className="xv-plan-chip-key">Plan</span>
+            <code className="xv-plan-chip-val">
+              {plan.planId.length > 26 ? `${plan.planId.slice(0, 22)}…${plan.planId.slice(-4)}` : plan.planId}
+            </code>
+          </span>
         </div>
       </div>
 
@@ -494,15 +507,19 @@ export function DeployView() {
         </div>
       )}
 
-      <div className="d-flex flex-wrap gap-2" aria-label="Deployment workflow stages">
-        {DEPLOYMENT_WORKFLOW_STEPS.map((step, index) => (
-          <span
-            key={step}
-            className={`xv-workflow-pill ${index <= 6 ? "xv-workflow-pill--active" : ""}`}
-          >
-            {index + 1}. {step}
-          </span>
-        ))}
+      <div className="xv-step-grid" aria-label="Deployment workflow stages">
+        {DEPLOYMENT_WORKFLOW_STEPS.map((step, index) => {
+          const isReady = index <= 6;
+          return (
+            <div
+              key={step}
+              className={`xv-step-item ${isReady ? "xv-step-item--ready" : ""}`}
+            >
+              <span className="xv-step-num">{index + 1}</span>
+              <span className="xv-step-label">{step}</span>
+            </div>
+          );
+        })}
       </div>
 
       <div className="xv-panel d-flex flex-column gap-3">
@@ -873,7 +890,7 @@ export function DeployView() {
         </div>
 
         <div className="row g-3 align-items-stretch">
-          <div className="col-lg-7 d-flex flex-column gap-3">
+          <div className="col-lg-6 d-flex flex-column gap-3">
             {selectedPartition ? (
               <div className="xv-card p-2 px-3">
                 <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
@@ -893,44 +910,38 @@ export function DeployView() {
                   </span>
                 </div>
                 <div className="xv-part-inspector-grid">
-                  <div style={{ minWidth: 0 }}>
-                    <div className="small xv-text-secondary text-nowrap">Label</div>
-                    <div className="fw-bold" style={{ overflowWrap: "anywhere" }}>
+                  <div className="xv-part-inspector-cell">
+                    <div className="xv-part-inspector-key">Label</div>
+                    <div className="xv-part-inspector-val text-truncate" title={selectedPartition.label}>
                       {selectedPartition.label}
                     </div>
                   </div>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="small xv-text-secondary text-nowrap">Filesystem</div>
-                    <div
-                      className="fw-semibold font-monospace"
-                      style={{ overflowWrap: "anywhere" }}
-                    >
+                  <div className="xv-part-inspector-cell">
+                    <div className="xv-part-inspector-key">Filesystem</div>
+                    <div className="xv-part-inspector-val font-monospace text-truncate">
                       {selectedPartition.filesystem}
                     </div>
                   </div>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="small xv-text-secondary text-nowrap">Role</div>
-                    <div className="text-uppercase fw-semibold">
+                  <div className="xv-part-inspector-cell">
+                    <div className="xv-part-inspector-key">Role</div>
+                    <div className="xv-part-inspector-val text-uppercase text-truncate">
                       {selectedPartition.role}
                     </div>
                   </div>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="small xv-text-secondary text-nowrap">Exact Size</div>
-                    <div className="fw-bold font-monospace text-nowrap">
+                  <div className="xv-part-inspector-cell">
+                    <div className="xv-part-inspector-key">Exact Size</div>
+                    <div className="xv-part-inspector-val font-monospace">
                       {formatBytesGiB(selectedPartition.sizeBytes)}
-                      {selectedPartition.sizeBytes >= 1024 ** 3 && (
-                        <>
-                          {" "}
-                          <span className="fw-normal xv-text-secondary small">
-                            ({Math.round(selectedPartition.sizeBytes / 1024 ** 2)} MiB)
-                          </span>
-                        </>
-                      )}
                     </div>
+                    {selectedPartition.sizeBytes >= 1024 ** 3 && (
+                      <div className="xv-part-inspector-sub font-monospace">
+                        {Math.round(selectedPartition.sizeBytes / 1024 ** 2).toLocaleString()} MiB
+                      </div>
+                    )}
                   </div>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="small xv-text-secondary text-nowrap">Disk Share</div>
-                    <div className="fw-semibold font-monospace text-nowrap">
+                  <div className="xv-part-inspector-cell">
+                    <div className="xv-part-inspector-key">Disk Share</div>
+                    <div className="xv-part-inspector-val font-monospace">
                       {(
                         (selectedPartition.sizeBytes /
                           Math.max(selectedDisk.fingerprint.capacityBytes, 1)) *
@@ -943,7 +954,7 @@ export function DeployView() {
               </div>
             ) : null}
 
-            <div className="xv-card p-2 px-3">
+            <div className="xv-card p-3 flex-grow-1 d-flex flex-column">
               <div className="small fw-semibold mb-2">
                 Planned Execution Steps ({plan.steps.length})
               </div>
@@ -958,8 +969,8 @@ export function DeployView() {
                 }}
               >
                 {plan.steps.map((step) => (
-                  <li key={step.order} style={{ minWidth: 0 }}>
-                    {step.description}{" "}
+                  <li key={step.order} style={{ minWidth: 0 }} title={step.description}>
+                    {formatPlanDisplayText(step.description)}{" "}
                     {step.destructive && (
                       <span className="xv-badge xv-badge--warn ms-1">Destructive</span>
                     )}
@@ -979,14 +990,76 @@ export function DeployView() {
             )}
           </div>
 
-          <div className="col-lg-5">
-            <div className="xv-card p-2 px-3 h-100 d-flex flex-column">
+          <div className="col-lg-6 d-flex flex-column gap-3">
+            <div className="xv-card p-3 d-flex flex-column gap-2" aria-label="Target disk planned layout summary">
+              <div className="d-flex flex-nowrap justify-content-between align-items-center gap-2 pb-2" style={{ borderBottom: "1px solid var(--xv-border-subtle)" }}>
+                <span className="small fw-semibold xv-text-primary text-truncate">
+                  Target Disk · Planned Layout
+                </span>
+                <span className="xv-badge xv-badge--safe flex-shrink-0 text-nowrap">
+                  AFTER · Planned
+                </span>
+              </div>
+
+              <div className="xv-after-disk-meta">
+                <div className="d-flex align-items-center justify-content-between gap-2 min-w-0">
+                  <span className="fw-bold text-truncate xv-text-primary">
+                    Disk {selectedDisk.fingerprint.diskNumber} · {selectedDisk.fingerprint.model}
+                  </span>
+                  <span className="font-monospace small fw-semibold xv-text-secondary text-nowrap">
+                    {formatBytesGiB(selectedDisk.fingerprint.capacityBytes)}
+                  </span>
+                </div>
+                <div
+                  className="small xv-text-muted font-monospace text-truncate"
+                  title={selectedDisk.fingerprint.deviceId}
+                >
+                  Physical Disk {selectedDisk.fingerprint.diskNumber} · {selectedDisk.partitionStyle} → GPT
+                </div>
+              </div>
+
+              <div className="d-flex flex-column gap-1">
+                {plan.afterPartitions.map((part) => {
+                  const isSelected =
+                    selectedPartitionSource === "after" && part.id === selectedPartition?.id;
+                  const sizeLabel =
+                    part.sizeBytes >= 1024 ** 3
+                      ? formatBytesGiB(part.sizeBytes)
+                      : `${Math.max(1, Math.round(part.sizeBytes / 1024 ** 2))} MiB`;
+                  return (
+                    <button
+                      key={part.id}
+                      type="button"
+                      className={`xv-after-part-row ${isSelected ? "xv-after-part-row--active" : ""}`}
+                      onClick={() => setSelectedPartitionId(part.id)}
+                    >
+                      <span
+                        className="xv-after-part-dot"
+                        style={{ backgroundColor: partitionColor(part.role) }}
+                        aria-hidden="true"
+                      />
+                      <span className="xv-after-part-label text-truncate">{part.label}</span>
+                      <span className="xv-after-part-fs">{part.filesystem}</span>
+                      <span className="xv-after-part-size">{sizeLabel}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="small xv-text-muted pt-1" style={{ borderTop: "1px solid var(--xv-border-subtle)" }}>
+                {selectedDisk.partitions.length} current → {plan.afterPartitions.length} planned partitions · Click any row to inspect
+              </div>
+            </div>
+
+            <div className="xv-card p-3 d-flex flex-column flex-grow-1">
               <div className="small fw-semibold text-warning mb-2">
                 Destructive Changes ({plan.destructiveSummary.length})
               </div>
               <ul className="small xv-text-secondary ps-3 mb-2">
                 {plan.destructiveSummary.map((line) => (
-                  <li key={line}>{line}</li>
+                  <li key={line} title={line}>
+                    {formatPlanDisplayText(line)}
+                  </li>
                 ))}
               </ul>
               <div className="form-check mb-2">
@@ -1111,7 +1184,7 @@ export function DeployView() {
               )}
               <button
                 type="button"
-                className={`btn btn-sm w-100 fw-semibold text-nowrap ${
+                className={`btn btn-sm w-100 fw-semibold text-nowrap mt-auto ${
                   dryRunMode ? "btn-success" : "btn-danger"
                 }`}
                 disabled={

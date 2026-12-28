@@ -3,6 +3,10 @@ import { getAuditChainStatus } from "../../lib/ipc";
 import { useAppStore } from "../../stores/appStore";
 import type { AuditChainStatus } from "../../types";
 
+function formatHistorySummary(text: string): string {
+  return text.replace(/^([^:]{6,60}:\s*)\1+/i, "$1");
+}
+
 export function HistoryView() {
   const history = useAppStore((s) => s.history);
   const refreshAuditData = useAppStore((s) => s.refreshAuditData);
@@ -16,42 +20,44 @@ export function HistoryView() {
 
   return (
     <div className="d-flex flex-column gap-3">
-      <div className="d-flex flex-wrap justify-content-between align-items-end gap-3">
-        <div>
-          <div className="xv-eyebrow">Audit Trail</div>
-          <h1 className="xv-page-title">Deployment History</h1>
-          <p className="small xv-text-secondary mb-0 mt-1">
-            Live records loaded from <code>%LOCALAPPDATA%\XivigOSStudio\jobs.jsonl</code>.
-          </p>
-        </div>
-        <div className="d-flex align-items-center gap-2">
-          {chain && (
-            <span
-              className={`xv-badge ${
-                chain.valid ? "xv-badge--safe" : "xv-badge--danger"
-              }`}
-              title={
-                chain.error ??
-                `${chain.chainedRecords} SHA-256 chained, ${chain.legacyUnhashedRecords} legacy records`
-              }
+      <div className="xv-deploy-hero">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-3">
+          <div className="min-w-0" style={{ flex: "1 1 320px" }}>
+            <div className="xv-eyebrow mb-1">Audit Trail</div>
+            <h1 className="xv-page-title mb-1">Deployment History</h1>
+            <p className="small xv-text-secondary mb-0">
+              Live records loaded from <code>%LOCALAPPDATA%\XivigOSStudio\jobs.jsonl</code>.
+            </p>
+          </div>
+          <div className="d-flex flex-wrap align-items-center justify-content-end gap-2 flex-shrink-0 ms-auto">
+            {chain && (
+              <span
+                className={`xv-badge ${
+                  chain.valid ? "xv-badge--safe" : "xv-badge--danger"
+                }`}
+                title={
+                  chain.error ??
+                  `${chain.chainedRecords} SHA-256 chained, ${chain.legacyUnhashedRecords} legacy records`
+                }
+              >
+                {chain.valid
+                  ? chain.chainedRecords > 0
+                    ? `Chain Verified (${chain.chainedRecords})`
+                    : "Chain Ready"
+                  : "Chain Tampered!"}
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm xv-btn-ghost px-3"
+              onClick={() => {
+                void refreshAuditData();
+                void getAuditChainStatus().then(setChain).catch(() => {});
+              }}
             >
-              {chain.valid
-                ? chain.chainedRecords > 0
-                  ? `Chain Verified (${chain.chainedRecords})`
-                  : "Chain Ready"
-                : "Chain Tampered!"}
-            </span>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm xv-btn-ghost px-3"
-            onClick={() => {
-              void refreshAuditData();
-              void getAuditChainStatus().then(setChain).catch(() => {});
-            }}
-          >
-            Refresh
-          </button>
+              Refresh
+            </button>
+          </div>
         </div>
       </div>
 
@@ -73,7 +79,18 @@ export function HistoryView() {
           </div>
         ) : (
           <div className="table-responsive">
-            <table className="table xv-table align-middle">
+            <table
+              className="table xv-table align-middle mb-0"
+              style={{ tableLayout: "fixed", width: "100%" }}
+            >
+              <colgroup>
+                <col style={{ width: "21%" }} />
+                <col style={{ width: "15%" }} />
+                <col style={{ width: "74px" }} />
+                <col style={{ width: "132px" }} />
+                <col />
+                <col style={{ width: "72px" }} />
+              </colgroup>
               <thead>
                 <tr>
                   <th>Target Disk</th>
@@ -93,16 +110,21 @@ export function HistoryView() {
                   return (
                     <Fragment key={rowKey}>
                       <tr>
-                        <td style={{ minWidth: 150 }}>
-                          <div className="fw-semibold text-nowrap">{r.targetModel}</div>
+                        <td style={{ minWidth: 0 }}>
+                          <div className="fw-semibold text-truncate" title={r.targetModel}>
+                            {r.targetModel}
+                          </div>
                           <div
-                            className="font-monospace xv-text-secondary"
+                            className="font-monospace xv-text-secondary text-truncate"
                             style={{ fontSize: "0.7rem" }}
+                            title={r.targetSerial ?? "N/A"}
                           >
                             {r.targetSerial ?? "N/A"}
                           </div>
                         </td>
-                        <td className="text-nowrap">{r.editionName}</td>
+                        <td className="text-truncate" title={r.editionName}>
+                          {r.editionName}
+                        </td>
                         <td>
                           <span
                             className={`xv-badge ${
@@ -121,12 +143,12 @@ export function HistoryView() {
                             {r.status}
                           </span>
                         </td>
-                        <td style={{ minWidth: 220, maxWidth: 380 }}>
+                        <td style={{ minWidth: 0 }}>
                           <div
                             className="small xv-text-secondary xv-summary-clamp"
                             title={r.summary}
                           >
-                            {r.summary}
+                            {formatHistorySummary(r.summary)}
                           </div>
                         </td>
                         <td className="text-end text-nowrap">

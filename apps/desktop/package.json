@@ -1,6 +1,6 @@
 {
   "name": "@xivig/desktop",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
   "type": "module",
   "description": "Xivig OS Studio desktop application (Tauri 2 + React + TypeScript)",

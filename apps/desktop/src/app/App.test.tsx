@@ -72,7 +72,7 @@ describe("Xivig OS Studio live telemetry & planner shell", () => {
 
     const editionSelect = screen.getByLabelText(/edition & index/i) as HTMLSelectElement;
     fireEvent.change(editionSelect, { target: { value: "1" } });
-    expect(screen.getByText(/plan: plan-d1-img-win11-idx1/i)).toBeInTheDocument();
+    expect(screen.getByText(/plan-d1-img-win11-idx1/i)).toBeInTheDocument();
 
     const diskSelect = screen.getByLabelText(/destination disk/i) as HTMLSelectElement;
     const systemOption = Array.from(diskSelect.options).find((o) =>
@@ -112,6 +112,6 @@ describe("Xivig OS Studio live telemetry & planner shell", () => {
     expect(
       screen.getByRole("heading", { name: /disk clone & os migration/i })
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /real execution/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /real mode/i })).toBeInTheDocument();
   });
 });
