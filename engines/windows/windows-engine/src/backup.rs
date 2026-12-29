@@ -20,6 +20,18 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_BACKUP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn unique_backup_nonce() -> String {
+    let seq = NEXT_BACKUP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -669,13 +681,7 @@ where
     // Write manifest and a bsdtar `-T` list file using embedded `-C` lines so
     // archives work for unlimited file counts and filenames with spaces without
     // hitting bsdtar 3.8.9's `-C ... -T ...` ordering bug on Windows.
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "xivig-bk-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("xivig-bk-{}", unique_backup_nonce()));
     fs::create_dir_all(&tmp_dir).map_err(|e| {
         PortableOsError::StorageReadError(format!("Failed to create temp dir: {e}"))
     })?;
@@ -779,13 +785,8 @@ where
         };
         // P0 Finding 4: Actually extract archive payload into a temp directory and verify
         // EVERY file's SHA-256 hash against the manifest before renaming stage_zip -> dest_zip!
-        let verify_dir = std::env::temp_dir().join(format!(
-            "xivig-bk-verify-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let verify_dir =
+            std::env::temp_dir().join(format!("xivig-bk-verify-{}", unique_backup_nonce()));
         fs::create_dir_all(&verify_dir).map_err(|e| {
             let _ = fs::remove_file(&stage_zip);
             PortableOsError::StorageReadError(format!(
@@ -2236,13 +2237,7 @@ where
 
     // P0 Finding 3: Transactional staged restore — extract into a staging directory,
     // verify EVERY file's SHA-256 inside staging, and only THEN commit into dst_root!
-    let stage_dir = dst_root.join(format!(
-        ".xivig-restore-stage-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let stage_dir = dst_root.join(format!(".xivig-restore-stage-{}", unique_backup_nonce()));
     fs::create_dir_all(&stage_dir).map_err(|e| {
         PortableOsError::StorageReadError(format!("Target staging dir is not writable: {e}"))
     })?;
@@ -2367,13 +2362,7 @@ where
             dst_root.display()
         ),
     ));
-    let tx_dir = dst_root.join(format!(
-        ".xivig-restore-tx-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let tx_dir = dst_root.join(format!(".xivig-restore-tx-{}", unique_backup_nonce()));
     let tx_backup_dir = tx_dir.join("backup");
     let journal_path = tx_dir.join("journal.jsonl");
     let mut journal_seq: u64 = 0;
@@ -2388,6 +2377,14 @@ where
             ))
         })?;
         let (_, staged_files) = collect_backup_tree(&stage_dir)?;
+        if staged_files.len() != summary.file_count {
+            let found: Vec<&str> = staged_files.iter().map(|(r, _)| r.as_str()).collect();
+            return Err(PortableOsError::SafetyViolation(format!(
+                "Staged restore file count mismatch before commit (staged={}, archive={}, found={found:?}).",
+                staged_files.len(),
+                summary.file_count
+            )));
+        }
         // P1 Findings 1, 2 & 4: Compute pre-restore original & replacement hashes and persist
         // durable `tx-meta.json` BEFORE moving a single file!
         let mut orig_hashes = BTreeMap::new();
@@ -2985,13 +2982,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "xivig-bk-test-{tag}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let p = std::env::temp_dir().join(format!("xivig-bk-test-{tag}-{}", unique_backup_nonce()));
         fs::create_dir_all(&p).unwrap();
         p
     }
@@ -3085,16 +3076,18 @@ mod tests {
         assert_eq!(restore.verified_files, 2);
         assert!(restore.mismatched_files.is_empty());
         assert!(!restore_dir.join(BACKUP_MANIFEST_NAME).exists());
-        assert_eq!(
-            fs::read(
-                restore_dir
-                    .join("XIVIG")
-                    .join("Linux-ISOs")
-                    .join("demo.iso")
-            )
-            .unwrap(),
-            b"HELLO-XIVIG-BACKUP-CONTENT"
-        );
+        let demo_path = restore_dir
+            .join("XIVIG")
+            .join("Linux-ISOs")
+            .join("demo.iso");
+        let demo_bytes = fs::read(&demo_path).unwrap_or_else(|e| {
+            let tree = collect_backup_tree(&restore_dir);
+            panic!(
+                "failed reading restored `{}` ({e}); restore_dir tree={tree:?}",
+                demo_path.display()
+            );
+        });
+        assert_eq!(demo_bytes, b"HELLO-XIVIG-BACKUP-CONTENT");
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst_zip_dir);
