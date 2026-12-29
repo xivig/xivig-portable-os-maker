@@ -75,6 +75,7 @@ jobs:
           cargo fmt --all -- --check
           cargo test --workspace --exclude xivig-os-studio-desktop --offline
           cargo clippy --workspace --exclude xivig-os-studio-desktop --all-targets --offline -- -D warnings
+          cargo build --release -p xivig-os-worker --offline
           cargo clippy -p xivig-os-worker -p xivig-os-studio-desktop --all-targets --offline -- -D warnings
           cargo test -p xivig-os-worker --offline
           cargo test -p xivig-os-studio-desktop --lib --offline

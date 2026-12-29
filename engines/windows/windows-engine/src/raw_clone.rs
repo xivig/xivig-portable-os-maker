@@ -458,6 +458,27 @@ pub fn build_raw_disk_clone_plan(
     env: WinPeEnvironmentStatus,
     verify_readback: bool,
 ) -> Result<RawDiskClonePlan, PortableOsError> {
+    build_raw_disk_clone_plan_with_geometry(
+        source,
+        target,
+        env,
+        verify_readback,
+        query_disk_sector_geometry,
+    )
+}
+
+fn build_raw_disk_clone_plan_with_geometry<F>(
+    source: &DiskInfo,
+    target: &DiskInfo,
+    env: WinPeEnvironmentStatus,
+    verify_readback: bool,
+    mut geometry_probe: F,
+) -> Result<RawDiskClonePlan, PortableOsError>
+where
+    F: FnMut(u32) -> Result<DiskSectorGeometry, PortableOsError>,
+{
+    #[cfg(not(windows))]
+    let _ = &mut geometry_probe;
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
@@ -529,7 +550,7 @@ pub fn build_raw_disk_clone_plan(
                 .to_ascii_uppercase()
                 .starts_with(r"\\.\PHYSICALDRIVE");
         if is_real_pair {
-            let sg = match query_disk_sector_geometry(source.fingerprint.disk_number) {
+            let sg = match geometry_probe(source.fingerprint.disk_number) {
                 Ok(g) => Some(g),
                 Err(err) => {
                     errors.push(format!(
@@ -539,7 +560,7 @@ pub fn build_raw_disk_clone_plan(
                     None
                 }
             };
-            let dg = match query_disk_sector_geometry(target.fingerprint.disk_number) {
+            let dg = match geometry_probe(target.fingerprint.disk_number) {
                 Ok(g) => Some(g),
                 Err(err) => {
                     errors.push(format!(
@@ -2034,14 +2055,32 @@ mod tests {
         let small = mk_disk(1, "uid-1", cap_1g / 2, PartitionStyle::Gpt, false, false);
         let large_usb = mk_disk(2, "uid-2", cap_1g * 2, PartitionStyle::Gpt, false, true);
 
-        let self_plan = build_raw_disk_clone_plan(&sys, &sys, offline_env(), true).unwrap();
+        let mock_geom = |_disk_num: u32| {
+            Ok(DiskSectorGeometry {
+                logical_sector_size: 512,
+                physical_sector_size: 4096,
+            })
+        };
+
+        let self_plan =
+            build_raw_disk_clone_plan_with_geometry(&sys, &sys, offline_env(), true, mock_geom)
+                .unwrap();
         assert!(!self_plan.compatible);
 
-        let small_plan = build_raw_disk_clone_plan(&sys, &small, offline_env(), true).unwrap();
+        let small_plan =
+            build_raw_disk_clone_plan_with_geometry(&sys, &small, offline_env(), true, mock_geom)
+                .unwrap();
         assert!(!small_plan.compatible);
         assert!(small_plan.errors.iter().any(|e| e.contains("smaller")));
 
-        let ok_plan = build_raw_disk_clone_plan(&sys, &large_usb, offline_env(), true).unwrap();
+        let ok_plan = build_raw_disk_clone_plan_with_geometry(
+            &sys,
+            &large_usb,
+            offline_env(),
+            true,
+            mock_geom,
+        )
+        .unwrap();
         assert!(ok_plan.compatible);
         assert!(ok_plan.requires_gpt_relocation);
         assert!(ok_plan.requires_live_os_ack);
