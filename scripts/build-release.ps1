@@ -198,9 +198,9 @@ function Invoke-CodeSign {
         throw "RELEASE BLOCKED: signtool.exe not found; install Windows SDK Signing Tools."
     }
     if ($UseCertStore) {
-        $signArgs = @("sign", "/fd", "SHA256", "/tr", "http://timestamp.digicert.com", "/td", "SHA256", "/sha1", $CertThumbprint.Trim(), $TargetPath)
+        $signArgs = @("sign", "/fd", "SHA256", "/tr", "http://timestamp.digicert.com", "/td", "SHA256", "/d", "Xivig OS Studio", "/du", "https://github.com/xivig/xivig-portable-os-maker", "/sha1", $CertThumbprint.Trim(), $TargetPath)
     } else {
-        $signArgs = @("sign", "/fd", "SHA256", "/tr", "http://timestamp.digicert.com", "/td", "SHA256", "/f", $SignCertPfx)
+        $signArgs = @("sign", "/fd", "SHA256", "/tr", "http://timestamp.digicert.com", "/td", "SHA256", "/d", "Xivig OS Studio", "/du", "https://github.com/xivig/xivig-portable-os-maker", "/f", $SignCertPfx)
         if (-not [string]::IsNullOrWhiteSpace($env:XIVIG_SIGN_PFX_PASSWORD)) {
             Write-Warning "Using PFX password from XIVIG_SIGN_PFX_PASSWORD env var; prefer -UseCertStore/HSM for production."
             $signArgs += @("/p", $env:XIVIG_SIGN_PFX_PASSWORD)
